@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 from scipy.signal import lfilter as _lfilter
 
-from nihai.signals.strategy import _rma, atr, bollinger_bands, ema, last_valid, note3, vote
+from nihai.signals.strategy import _rma, atr, bollinger_bands, ema, note3, son_bar, vote
 
 
 # ----------------------------------------------------------------- yardımcılar
@@ -40,6 +40,8 @@ def _windows(s: pd.Series, p: int) -> tuple[np.ndarray, np.ndarray] | None:
 
 
 def wma(s: pd.Series, p: int) -> pd.Series:
+    if isinstance(p, bool) or p < 1:
+        return pd.Series(np.full(len(s), np.nan), index=s.index, name=s.name)
     w = np.arange(1, p + 1)
     built = _windows(s, p)
     if built is None:
@@ -65,10 +67,17 @@ def tema(s: pd.Series, p: int) -> pd.Series:
 
 
 def tma(s: pd.Series, p: int) -> pd.Series:
-    return sma(sma(s, p), p)
+    """Üçgensel MA(p): toplam pencere TAM p bar (⌈p/2⌉ + ⌊p/2⌋+1 − 1).
+
+    Tur-131 (BULGU-131-M1, Gemini 4. denetim): eski `sma(sma(s, p), p)` aslında TMA(2p−1) idi — p=20'de 39 bar pencere,
+    19 bar gecikme (doğrusal 1..50'de 31,0 ↔ gerçek 40,5); 30 barlık seride hiç değer üretmiyordu."""
+    p = max(1, int(p))
+    return sma(sma(s, (p + 1) // 2), p // 2 + 1)
 
 
 def hma(s: pd.Series, p: int) -> pd.Series:
+    if isinstance(p, bool) or p < 2:
+        return pd.Series(np.full(len(s), np.nan), index=s.index, name=s.name)
     return wma(2 * wma(s, p // 2) - wma(s, p), max(int(round(p ** 0.5)), 1))
 
 
@@ -79,17 +88,25 @@ def kama(s: pd.Series, p: int = 10, fast: int = 2, slow: int = 30) -> pd.Series:
     sc = (er * (2 / (fast + 1) - 2 / (slow + 1)) + 2 / (slow + 1)) ** 2
     vals = s.to_numpy(dtype=float)
     scv = sc.to_numpy(dtype=float)
-    k = vals[0]
     res = np.full(len(vals), np.nan)
+    if len(vals) == 0:                       # Tur-131 (BULGU-131-M1): boş seri IndexError veriyordu
+        return pd.Series(res, index=s.index)
+    k = vals[0]
     # Tur-34: uyarlanabilir düzgünleştirme ÖZYİNELEMELİDİR (k her adımda bir öncekine
     # bağlı) → vektörleştirilemez. Skaler `np.isnan(x)` yerine IEEE denkliği `x != x`
     # kullanılır (aynı test, ufunc gönderimi yok). Aritmetik DEĞİŞMEZ.
+    # Tur-131 (BULGU-131-M1): `sc` `.fillna(0)` yüzünden hiç NaN olmaz; NaN olan FİYATTI ve tek bir NaN bar `k`yı
+    # kalıcı NaN yapıp serinin kalanını siliyordu. NaN fiyat barı durumu ilerletmez (son değer taşınır); `k` henüz
+    # tanımsızsa ilk sonlu fiyattan başlar. Sonlu seride aritmetik DEĞİŞMEZ (bit-denk).
     for i in range(len(vals)):
         sc_i = scv[i]
-        if sc_i != sc_i:
+        v_i = vals[i]
+        if sc_i != sc_i or v_i != v_i:
             res[i] = k
             continue
-        k = k + sc_i * (vals[i] - k)
+        if k != k:
+            k = v_i
+        k = k + sc_i * (v_i - k)
         res[i] = k
     return pd.Series(res, index=s.index)
 
@@ -101,6 +118,9 @@ def _linreg(s: pd.Series, p: int):
     tamamını yeniden hesaplıyordu — yani aynı regresyon pencere başına iki kez kuruluyordu.
     Ölçüldü: 5.000 barda 68,7 ms → 0,20 ms. Σ(x−x̄)(y−ȳ) = Σ(x−x̄)·y özdeşliği kullanılır
     (Σ(x−x̄)·ȳ = 0 olduğundan) → tek matris-vektör çarpımı."""
+    if isinstance(p, bool) or p < 2:
+        bos = pd.Series(np.full(len(s), np.nan), index=s.index, name=s.name)
+        return bos, bos.copy()
     x = np.arange(p)
     xm = float(x.mean())
     dev = x - xm
@@ -127,15 +147,16 @@ def _median(df):
 
 
 def _last(s) -> float:
-    # Tur-43: gövde `strategy.last_valid`e indi (tek kaynak) — değer birebir aynı.
-    return last_valid(s)
+    return son_bar(s)            # Tur-203: son barda tanımsız gösterge oy vermez (eskiden `last_valid`)
 
 
 def _slope_last(s, n: int = 10) -> float:
+    if isinstance(n, bool) or n < 1:
+        return 0.0
     s = pd.Series(s).dropna()
     if len(s) < n + 1:
         return 0.0
-    return float(s.iloc[-1] - s.iloc[-n])
+    return float(s.iloc[-1] - s.iloc[-1 - n])
 
 
 # ----------------------------------------------------------------- osilatörler
@@ -153,11 +174,16 @@ def demarker(df, p: int = 14) -> pd.Series:
 
 
 def dpo(s: pd.Series, p: int = 20) -> pd.Series:
-    return s - sma(s, p).shift(p // 2 + 1)
+    """Detrended Price Oscillator: (p/2+1) bar ÖNCEKİ kapanış − bugünkü SMA(p) (StockCharts tanımı; nedensel).
+
+    Tur-128 (BULGU-128-17, Gemini 3. tur): eskiden `kapanış − SMA.shift(p/2+1)` (TradingView'in merkezsiz
+    varyantı) hesaplanıyordu; panodaki etiket "trend-arındırılmış" derken doğrusal trendde +20,5 (trendin
+    kendisi) basıyordu. Doğru tanımda doğrusal trend −1,5'lik sabite iner (trend gerçekten arınır)."""
+    return s.shift(p // 2 + 1) - sma(s, p)
 
 
 def ppo(s: pd.Series, fast: int = 12, slow: int = 26) -> pd.Series:
-    return (ema(s, fast) - ema(s, slow)) / ema(s, slow) * 100
+    return (ema(s, fast) - ema(s, slow)) / ema(s, slow).replace(0, np.nan) * 100
 
 
 def tsi(s: pd.Series, r: int = 25, sm: int = 13) -> pd.Series:
@@ -179,11 +205,16 @@ def rvi(df, p: int = 10) -> tuple[pd.Series, pd.Series]:
 
 
 def rvgi_volatility(df, p: int = 10) -> pd.Series:
-    """Relative Volatility Index — RSI'nin std üzerine uygulanışı."""
+    """Relative Volatility Index (Dorsey 1993): RSI yapısı, ama 'kazanç/kayıp' yerine FİYAT YÖNÜNE göre
+    ayrılmış standart sapma — yükselen kapanışların σ'sı `up`'a, düşenlerin `dn`'e. >50 = oynaklık
+    yükselişlerde yoğun (boğa teyidi), <50 = düşüşlerde yoğun (ayı teyidi).
+
+    Tur-127 (BULGU-127-13): eski kod `std.diff()`'in RSI'ını alıyordu — yön değil OYNAKLIĞIN ARTIŞINI ölçer;
+    %35 çöküşte σ yükseldiği için 100 verip panelde +1 (BOĞA) oyu basıyordu. Şimdi çöküşte ~0."""
     std = df["close"].rolling(p).std(ddof=0)
-    d = std.diff()
-    up = _rma(d.clip(lower=0), p)
-    dn = _rma((-d.clip(upper=0)), p)
+    chg = df["close"].diff()
+    up = _rma(std.where(chg > 0, 0.0), p)
+    dn = _rma(std.where(chg < 0, 0.0), p)
     return 100 * up / (up + dn).replace(0, np.nan)
 
 
@@ -213,7 +244,9 @@ def schaff_trend_cycle(s: pd.Series, fast: int = 23, slow: int = 50, cyc: int = 
     k = 100 * (m - ll) / (m.rolling(cyc).max() - ll).replace(0, np.nan)
     d = ema(k, 3)
     ll2 = d.rolling(cyc).min()
-    return 100 * (d - ll2) / (d.rolling(cyc).max() - ll2).replace(0, np.nan)
+    # Tur-131 (BULGU-131-M1, Gemini 4. denetim): Schaff'ın İKİNCİ stokastikten sonraki yumuşatması (faktör 0,5 = EMA(3))
+    # eksikti → değerlerin %67,5'i ham 0/100 uçlarına çakılıyordu.
+    return ema(100 * (d - ll2) / (d.rolling(cyc).max() - ll2).replace(0, np.nan), 3)
 
 
 def cog(s: pd.Series, p: int = 10) -> pd.Series:
@@ -268,6 +301,9 @@ def nvi(df) -> pd.Series:
     pct = df["close"].pct_change().fillna(0.0).to_numpy(dtype=float)
     vol = df["volume"].to_numpy(dtype=float)
     n = pct.size
+    if n == 0:
+        # Tur-166 (12Y-16): boş çerçevede `factors[0]` IndexError atıyordu.
+        return pd.Series(dtype=float, index=df.index)
     factors = np.ones(n, dtype=float)
     if n > 1:
         # i=0 döngüde HİÇ uygulanmıyordu (`i > 0` koruması) → ilk çarpan taban değerdir.
@@ -282,6 +318,8 @@ def swing_index(df, limit: float = 3.0) -> pd.Series:
     # Tur-35: iki `pd.concat(...).max(axis=1)` → `np.fmax` zinciri (Tur-6 deseni). `tr` zaten
     # `k`'nin bir adım genişletilmişiydi: max(a,b,|h−l|) = fmax(k, |h−l|) — eskiden aynı iki
     # terim İKİ KEZ birleştiriliyordu. Ölçüldü: 2,12 → 0,44 ms.
+    if isinstance(limit, bool) or not np.isfinite(float(limit)) or float(limit) <= 0:
+        return pd.Series(0.0, index=df.index)
     o = df["open"].to_numpy(dtype=float)
     h = df["high"].to_numpy(dtype=float)
     l = df["low"].to_numpy(dtype=float)
@@ -297,7 +335,7 @@ def swing_index(df, limit: float = 3.0) -> pd.Series:
 def mass_index(df, p: int = 25) -> pd.Series:
     rng = df["high"] - df["low"]
     e = ema(rng, 9)
-    return (e / ema(e, 9)).rolling(p).sum()
+    return (e / ema(e, 9).replace(0, np.nan)).rolling(p).sum()
 
 
 def vhf(s: pd.Series, p: int = 28) -> pd.Series:
@@ -340,9 +378,15 @@ def spearman(s: pd.Series, p: int = 10) -> pd.Series:
     leq = (w[:, None, :] <= w[:, :, None]).sum(axis=2)
     ranks = (less + leq + 1) / 2.0
 
+    # Tur-127 (BULGU-127-12): 1 − 6Σd²/(n(n²−1)) yalnız BAĞSIZ sıralarda Spearman'dır; sıralar bağ-ortalamalı
+    # olduğu halde bu formül kullanılıyordu → [10,10,10,10,11,10,10,10,10,10] için +33,3 (boğa) ↔ gerçek −5,8.
+    # Bağ-düzeltmeli tam ρ = sıralar ile zaman indeksi arasındaki PEARSON korelasyonudur (bağsızda özdeş).
     idx = np.arange(1.0, p + 1.0)
-    d2 = ((ranks - idx) ** 2).sum(axis=1)
-    rho = 1.0 - 6.0 * d2 / (p * (p * p - 1))
+    rc = ranks - ranks.mean(axis=1, keepdims=True)
+    ic = idx - idx.mean()
+    denom = np.sqrt((rc * rc).sum(axis=1) * float((ic * ic).sum()))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rho = np.where(denom > 0.0, (rc @ ic) / np.where(denom > 0.0, denom, 1.0), np.nan)
     tail = out[p - 1:]
     tail[ok] = rho * 100.0
     return pd.Series(out, index=s.index, name=s.name)
@@ -359,11 +403,12 @@ def williams_fractal(df) -> float:
         return 0.0
     h, l = df["high"].to_numpy(), df["low"].to_numpy()
     i = len(df) - 3
-    if h[i] > h[i - 1] and h[i] > h[i - 2] and h[i] > h[i + 1] and h[i] > h[i + 2]:
-        return 1.0
-    if l[i] < l[i - 1] and l[i] < l[i - 2] and l[i] < l[i + 1] and l[i] < l[i + 2]:
-        return -1.0
-    return 0.0
+    ust = bool(h[i] > h[i - 1] and h[i] > h[i - 2] and h[i] > h[i + 1] and h[i] > h[i + 2])
+    alt = bool(l[i] < l[i - 1] and l[i] < l[i - 2] and l[i] < l[i + 1] and l[i] < l[i + 2])
+    # Tur-131 (BULGU-131-M1): aynı barda hem tepe hem dip fraktali (dış bar) koşulsuz +1 dönüyordu → yön yok (0).
+    if ust and alt:
+        return 0.0
+    return 1.0 if ust else (-1.0 if alt else 0.0)
 
 
 def td_sequential(df) -> dict:
@@ -385,6 +430,10 @@ def td_sequential(df) -> dict:
     cd_dir = None
     cd_count = 0
     for i in range(4, n):
+        # Tur-127: 13'e ulaşan countdown O BARDA tamamlanır (sinyal barı) ve biter. Eskiden 13/13'te
+        # TAKILI kalıyor, karşıt 9-setup gelene dek (haftalarca) ±1 oyu basmaya devam ediyordu.
+        if cd_count == 13:
+            cd_dir, cd_count = None, 0
         # --- TD Setup: close vs 4 bar önceki close
         if c[i] < c[i - 4]:
             buy_s, sell_s = (buy_s + 1 if buy_s else 1), 0
@@ -404,9 +453,15 @@ def td_sequential(df) -> dict:
     setup_dir = "buy" if buy_s else ("sell" if sell_s else None)
     setup_count = min(buy_s or sell_s, 9)
     setup_complete = (buy_s >= 9) or (sell_s >= 9)
-    # Aktif yön: countdown ilerliyorsa o, yoksa mevcut setup yönü
-    active = cd_dir if cd_count > 0 else setup_dir
-    vote = 1 if active == "buy" else (-1 if active == "sell" else 0)
+    # Tur-128 (BULGU-128-16, Gemini 3. tur): DÖNÜŞ oyu yalnız TAMAMLANAN sayımda — setup 9/9 ya da countdown 13/13
+    # (docstring'in söylediği kural). Eskiden "aktif yön" oy veriyordu: tek yükseliş barı (SELL setup 1/9) → −1,
+    # kesintisiz rallinin HER barında ayı, çöküşün her barında boğa oyu (gösterge tam ters işaretle okunuyordu).
+    if (cd_dir == "buy" and cd_count == 13) or buy_s >= 9:
+        vote = 1
+    elif (cd_dir == "sell" and cd_count == 13) or sell_s >= 9:
+        vote = -1
+    else:
+        vote = 0
     if cd_count > 0:
         label = f"{'BUY' if cd_dir == 'buy' else 'SELL'} countdown {cd_count}/13"
     elif setup_dir:
@@ -431,6 +486,8 @@ def td_sequential_series(df) -> list[dict]:
     cd_dir = None
     cd_count = 0
     for i in range(4, n):
+        if cd_count == 13:                 # tamamlanan countdown biter (td_sequential ile aynı kural, Tur-127)
+            cd_dir, cd_count = None, 0
         prev_cd = cd_count
         if c[i] < c[i - 4]:
             buy_s, sell_s = (buy_s + 1 if buy_s else 1), 0
@@ -463,8 +520,20 @@ def _aroon_osc(df, period: int = 25) -> pd.Series:
 
 
 # --------------------------------------------------------- volatilite/fiyat (bilgi)
+def _yilda_bar(ix) -> float:
+    """Yıllıklandırma için yıldaki bar sayısı — barların ortanca aralığından (390 dk'lık seans; tarihsiz indeks → 252)."""
+    if not isinstance(ix, pd.DatetimeIndex) or len(ix) < 3:
+        return 252.0
+    dk = pd.Series(ix).diff().median().total_seconds() / 60.0
+    if not dk > 0 or 390 <= dk < 3 * 1440:
+        return 252.0
+    return 252.0 * 390.0 / dk if dk < 390 else 365.25 * 1440.0 / dk
+
+
 def historical_volatility(s: pd.Series, p: int = 20) -> pd.Series:
-    return np.log(s / s.shift()).rolling(p).std(ddof=0) * np.sqrt(252) * 100
+    s_pos = s.where(np.isfinite(s) & (s > 0))
+    # Tur-203 (BULGU-203-2): her aralıkta √252 kullanılıyordu → varsayılan 1h panelde "yıllık oynaklık" ~2,6× küçüktü.
+    return np.log(s_pos / s_pos.shift()).rolling(p).std(ddof=0) * np.sqrt(_yilda_bar(s.index)) * 100
 
 
 def chaikin_volatility(df, p: int = 10) -> pd.Series:
@@ -531,6 +600,20 @@ def super_smoother(s: pd.Series, p: int = 10) -> pd.Series:
     c2, c3 = b, -a * a
     c1 = 1.0 - c2 - c3
     x = s.to_numpy(dtype=float)
+    # Tur-131 (BULGU-131-M1, Gemini 4. denetim): boş seri `x[0]` IndexError veriyordu; tek bir NaN IIR durumunu kalıcı
+    # NaN yapıp çıktının KALANINI siliyordu. Sonlu olmayan bar filtreye son sonlu değerle girer (ileri doldurma),
+    # çıktıda NaN kalır; baştaki NaN'lar atlanır. Sonlu seride bit-denk.
+    gecerli = np.isfinite(x)
+    if not gecerli.any():
+        return pd.Series(np.full(x.size, np.nan), index=s.index, name=f"ss{per}")
+    if not gecerli.all():
+        ilk = int(np.argmax(gecerli))
+        tam = pd.Series(np.where(gecerli, x, np.nan)).ffill().to_numpy()[ilk:]
+        ic = super_smoother(pd.Series(tam), per).to_numpy()
+        out = np.full(x.size, np.nan)
+        out[ilk:] = ic
+        out[~gecerli] = np.nan
+        return pd.Series(out, index=s.index, name=f"ss{per}")
     # SEVİYE ÇIKARILIP GERİ EKLENİR. İki nedenle:
     #  (1) Sıfır durumdan başlayan bir IIR, sabit girdide bile ilk barlarda sıfırdan
     #      tırmanan SAHTE bir trend üretir (ölçüldü: sabit 42,0 serisinde 2. bar
@@ -574,18 +657,24 @@ def frama(df, p: int = 16) -> pd.Series:
         d = (np.log(n1 + n2) - np.log(n3)) / math.log(2.0)
     alpha = np.exp(-4.6 * (d - 1.0))
     alpha = np.where(np.isfinite(alpha), np.clip(alpha, 0.01, 1.0), np.nan)
-    out = np.empty(c.size)
+    out = np.full(c.size, np.nan)
+    if c.size == 0:                          # Tur-131 (BULGU-131-M1): boş seri IndexError veriyordu
+        return pd.Series(out, index=df.index, name=f"frama{per}")
     onceki = c[0]
     for i in range(c.size):
+        if not np.isfinite(c[i]):
+            # Tur-131 (BULGU-131-M1): NaN kapanış özyinelemeyi kalıcı NaN yapıyordu; bar atlanır, durum korunur.
+            continue
         a = alpha[i]
-        onceki = c[i] if not np.isfinite(a) else a * c[i] + (1.0 - a) * onceki
+        onceki = c[i] if (not np.isfinite(a) or not np.isfinite(onceki)) else a * c[i] + (1.0 - a) * onceki
         out[i] = onceki
     return pd.Series(out, index=df.index, name=f"frama{per}")
 
 
 # ----------------------------------------------------------------- panel satırları
 def _r(name, val, sig, note, rows):
-    v = None if (val is None or (isinstance(val, float) and np.isnan(val))) else round(float(val), 4)
+    # Tur-166 (12Y-16): `np.isnan` ±inf'i geçiriyordu → panel satırına sonsuz değer sızıyordu.
+    v = None if (val is None or not math.isfinite(float(val))) else round(float(val), 4)
     rows.append({"name": name, "value": v, "signal": int(sig), "note": note})
 
 
@@ -636,8 +725,8 @@ def extended_rows(df: pd.DataFrame, price: float) -> list[dict]:
     for nm, valfn, rule, note in osc_defs:
         try:
             val = valfn()
-            if not (isinstance(val, float) and np.isnan(val)):
-                _r(nm, val, rule(val), note, rows)
+            if val is not None and not isinstance(val, bool) and np.isfinite(float(val)):
+                _r(nm, float(val), rule(float(val)), note, rows)
         except Exception:
             pass
 
@@ -746,7 +835,9 @@ def extended_rows(df: pd.DataFrame, price: float) -> list[dict]:
     # --- Williams Fractal
     try:
         fr = williams_fractal(df)
-        _r("Williams Fractal", fr, int(np.sign(fr)),
+        # Tur-131 (BULGU-131-M1, Gemini 4. denetim): tepe (üst) fraktali bir DÖNÜŞ tepesidir (ayı), dip fraktali boğa
+        # (Williams/Investopedia "bearish/bullish fractal"). Panel oyu eskiden ters işaretliydi (zirve → BOĞA).
+        _r("Williams Fractal", fr, -int(np.sign(fr)),
            "son fraktal " + ("zirve" if fr > 0 else ("dip" if fr < 0 else "yok")), rows)
     except Exception:
         pass
@@ -756,7 +847,8 @@ def extended_rows(df: pd.DataFrame, price: float) -> list[dict]:
         td = td_sequential(df)
         # Değer: işaretli sayaç (+ buy/boğa, − sell/ayı) — countdown varsa o, yoksa setup
         cnt = td["countdown_count"] if td["countdown_count"] > 0 else td["setup_count"]
-        signed = cnt * (1 if td["vote"] >= 0 else -1)
+        active_dir = td["countdown_dir"] if td["countdown_count"] > 0 else td["setup_dir"]
+        signed = cnt if active_dir == "buy" else (-cnt if active_dir == "sell" else 0)
         _r("TD Sequential", signed, td["vote"], td["label"], rows)
     except Exception:
         pass
@@ -788,8 +880,8 @@ def extended_rows(df: pd.DataFrame, price: float) -> list[dict]:
     for nm, valfn, note in info_defs:
         try:
             val = valfn()
-            if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                _r(nm, val, 0, note, rows)
+            if val is not None and not isinstance(val, bool) and np.isfinite(float(val)):
+                _r(nm, float(val), 0, note, rows)
         except Exception:
             pass
 

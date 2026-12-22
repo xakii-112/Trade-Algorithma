@@ -150,6 +150,11 @@ def test_ince_defter_makasi_girisi_hayali_kaymayla_bozmaz_ve_boyut_dolumdan(monk
 # ============================================================ BULGU-89-2: toplam alım gücü
 def test_reg_t_alim_gucu_portfoy_toplamidir_ve_2x(monkeypatch):
     monkeypatch.setitem(vars(CONFIG.portfolio), "max_position_notional", 0.0)
+    # Tur-195: yalnız Reg T sınanır. Yama risk_manager'ın OKUDUĞU CONFIG'e: başka testler `nihai.config`'i
+    # importlib.reload ile yeniden yükleyince bu modülün baştaki `CONFIG`'i eski nesne kalır (sıra bağımlılığı).
+    import nihai.risk.risk_manager as _rm
+    monkeypatch.setitem(vars(_rm.CONFIG.portfolio), "max_position_notional", 0.0)
+    monkeypatch.setitem(vars(_rm.CONFIG.portfolio), "max_position_notional_pct", 0.0)
     ps = PortfolioState(equity=100_000, ath_equity=100_000, cash_balance=100_000)
     rm = RiskManager(ps)
     units, why = rm._magnitude_cap_units(unit_notional=100.0, unit_risk=0.1, sign=+1)

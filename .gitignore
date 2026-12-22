@@ -23,10 +23,15 @@ __pycache__/
 # NOT: köke sabitlendi (/) — aksi halde 'data/' deseni KAYNAK paketi nihai/data/'yı da
 # yok sayıyordu (insider.py/sentiment.py/macro_calendar.py vb. git'e hiç girmiyordu).
 /data/*
-# İstisna: ön-kayıtlı iki araştırma karnesi depoda KALIR — testler bunları doğrudan okur
-# (tests/test_tur101_quant_cekirdek.py, tests/test_tur99_karar_mekanizmasi.py).
+# İstisna: ön-kayıtlı araştırma karneleri depoda KALIR — testler bunları doğrudan okur
+# (test_tur99, 101, 117, 119, 177, 178, 180).
 !/data/quant_cekirdek_karnesi.json
 !/data/quant_karar_karnesi.json
+!/data/tur117_colab_karne.json
+!/data/tur119_denetim_karne.json
+!/data/tur177_bilanco_etkisi_karnesi.json
+!/data/tur178_madde26_kollar_karnesi.json
+!/data/tur180_madde26_sepetler_karnesi.json
 /logs/
 *.log
 
@@ -47,6 +52,11 @@ trade/
 .DS_Store
 Thumbs.db
 .coverage
+
+# --- Derlenmiş yerel quant çekirdeği (Tur-129) ---
+# `python -m tools.build_native` her makinede kaynaktan (nihai/native/quant_cekirdek.c) üretir; adı kaynak özetini
+# taşır, bayat ikili yüklenmez. Derlenmezse Python yedeği aynı sonucu verir. İkili izlenmez.
+nihai/native/_quant_cekirdek_*
 
 # --- Geçici dosyalar / araç çıktıları ---
 *.tmp

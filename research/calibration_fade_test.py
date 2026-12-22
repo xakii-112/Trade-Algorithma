@@ -20,7 +20,6 @@ küçüktür; çakışmasız sonuç gürültüye karşı daha sağlam.
 from __future__ import annotations
 
 import argparse
-import csv
 import sys
 
 if sys.platform == "win32":
@@ -38,22 +37,22 @@ def _load() -> list[dict]:
     """Çözülmüş tahminleri (hit ∈ {0,1}) kronolojik sırada yükle."""
     if not PRED_LOG.exists():
         return []
+    from nihai.defter_arsivi import csv_satirlari
     rows: list[dict] = []
-    with PRED_LOG.open(encoding="utf-8", newline="") as f:
-        for r in csv.DictReader(f):
-            if r.get("hit") not in ("0", "1"):
-                continue
-            try:
-                rows.append({
-                    "logged_at": r.get("logged_at") or "",
-                    "symbol": r.get("symbol") or "",
-                    "conf": float(r["confidence"]),
-                    "hit": int(r["hit"]),
-                    "ret": float(r["fwd_ret_pct"]),
-                    "horizon": int(r.get("horizon_bars") or 5),
-                })
-            except (ValueError, TypeError, KeyError):
-                continue
+    for r in csv_satirlari(PRED_LOG):          # Tur-198: arşiv + canlı defter
+        if r.get("hit") not in ("0", "1"):
+            continue
+        try:
+            rows.append({
+                "logged_at": r.get("logged_at") or "",
+                "symbol": r.get("symbol") or "",
+                "conf": float(r["confidence"]),
+                "hit": int(r["hit"]),
+                "ret": float(r["fwd_ret_pct"]),
+                "horizon": int(r.get("horizon_bars") or 5),
+            })
+        except (ValueError, TypeError, KeyError):
+            continue
     rows.sort(key=lambda x: x["logged_at"])
     return rows
 

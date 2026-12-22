@@ -80,6 +80,7 @@ def test_cikarici_sablon_ve_birlestirmeyi_kaliba_cevirir(tmp_path):
         "var re = /'ığ'/;</script>", encoding="utf-8")
     (tmp_path / "lab_dashboard.html").write_text("", encoding="utf-8")
     (tmp_path / "lab_dashboard.js").write_text("", encoding="utf-8")
+    (tmp_path / "pano_3b.js").write_text("", encoding="utf-8")
     b = set(pano_i18n.topla(tmp_path))
     assert {"Açıklama", "Kasa", "değeri", "{0} sn önce", "{0} işlem", "Açık"} <= b
     assert "Toplam: {0}" in b

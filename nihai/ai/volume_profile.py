@@ -42,6 +42,8 @@ istisna YOK. Saf fonksiyonlar, numpy dışında bağımlılık yok.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from numpy.typing import ArrayLike
 
@@ -63,6 +65,14 @@ def _clean_1d(x: ArrayLike, min_len: int = 1) -> np.ndarray | None:
     return arr
 
 
+def _boyut(x: ArrayLike) -> int:
+    """Eleman sayısı; düzensiz/sayısal olmayan girdide 0 (→ `_hlv` None döner; sözleşme: istisna yok)."""
+    try:
+        return int(np.asarray(x, dtype=float).size)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _hlv(high: ArrayLike, low: ArrayLike, volume: ArrayLike,
          min_len: int = 2) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     h = _clean_1d(high, min_len)
@@ -77,9 +87,10 @@ def _hlv(high: ArrayLike, low: ArrayLike, volume: ArrayLike,
 
 def _bin_kenarlari(lo: float, hi: float, bins: int) -> np.ndarray | None:
     """[lo, hi] aralığını `bins` eşit kutuya böl. Dejenere aralıkta (hi==lo) None."""
-    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo or bins < 2:
+    if isinstance(bins, bool) or not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo or bins < 2:
         return None
-    return np.linspace(lo, hi, bins + 1)
+    edges = np.linspace(lo, hi, bins + 1)
+    return edges if np.all(np.isfinite(edges)) else None
 
 
 # ---------------------------------------------------------------------------
@@ -124,11 +135,13 @@ def volume_profile(high: ArrayLike, low: ArrayLike, volume: ArrayLike,
     if hlv is None:
         return None
     h, lo, v = hlv
+    if isinstance(value_area, bool) or isinstance(bins, bool) or not math.isfinite(float(value_area)):
+        return None
     if not (0.0 < value_area <= 1.0):
         return None
     try:
         nb = int(bins)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     edges = _bin_kenarlari(float(lo.min()), float(h.max()), nb)
     if edges is None or float(v.sum()) <= 0.0:
@@ -149,11 +162,13 @@ def volume_profile(high: ArrayLike, low: ArrayLike, volume: ArrayLike,
         np.add.at(hist, idx, v[~genis])
 
     toplam = float(hist.sum())
-    if toplam <= 0.0:
+    if not math.isfinite(toplam) or toplam <= 0.0:
         return None
     poc = int(np.argmax(hist))
     alt, ust = _genislet(hist, poc, value_area * toplam)
-    orta = (edges[:-1] + edges[1:]) / 2.0
+    orta = 0.5 * edges[:-1] + 0.5 * edges[1:]
+    if not np.all(np.isfinite(orta)):
+        return None
     return {
         "poc": float(orta[poc]),
         "poc_bin": poc,
@@ -188,7 +203,7 @@ def cumulative_volume_delta(prices: ArrayLike, volumes: ArrayLike) -> dict | Non
         return None
     signed = np.asarray(bvc["signed"], dtype=float)
     cvd = np.cumsum(signed)
-    p = np.asarray(prices, dtype=float)[1:]        # BVC ilk barı tüketir
+    p = np.asarray(prices, dtype=float).reshape(-1)[1:]   # BVC ilk barı tüketir; Tur-132 (M8): (1, N) girdi de 1B
     if cvd.size < 2:
         return None
     son_p, son_c = float(p[-1]), float(cvd[-1])
@@ -235,9 +250,14 @@ def anchored_vwap(high: ArrayLike, low: ArrayLike, close: ArrayLike,
     if c.size != h.size:
         return None
     n = h.size
+    if isinstance(anchor, bool):
+        return None
     try:
+        af = float(anchor)
         a = int(anchor)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(af) or float(a) != af:
         return None
     if a < 0:
         a += n
@@ -246,13 +266,16 @@ def anchored_vwap(high: ArrayLike, low: ArrayLike, close: ArrayLike,
     tp = (h[a:] + lo[a:] + c[a:]) / 3.0
     vv = v[a:]
     cum_v = np.cumsum(vv)
-    if cum_v[-1] <= 0.0:
+    if not math.isfinite(float(cum_v[-1])) or cum_v[-1] <= 0.0:
         return None
     # cum_v sıfırken VWAP TANIMSIZDIR (0/0); NaN bırakılır, 0 uydurulmaz.
     with np.errstate(invalid="ignore", divide="ignore"):
         vwap = np.cumsum(tp * vv) / cum_v
-        # Hacim-ağırlıklı varyans: E[p²] − (E[p])², kümülatif.
-        var = np.cumsum(tp * tp * vv) / cum_v - vwap * vwap
+        # Hacim-ağırlıklı varyans: E[p²] − (E[p])², kümülatif. Tur-132 (BULGU-132-M8, Gemini 5. denetim): tek geçişli
+        # E[p²] − E[p]² yüksek fiyat / dar aralıkta YIKICI İPTAL yapıyordu (1e5 ± 1e-4'te σ 73× yanlış, 1e8 ± 0,005'te
+        # 0). Kaydırılmış toplam (p − p₀) aynı formülü küçük sayılarla kurar: var = E[(p−p₀)²] − (E[p]−p₀)².
+        kayik = tp - tp[0]
+        var = np.cumsum(kayik * kayik * vv) / cum_v - (vwap - tp[0]) ** 2
     var = np.where(np.isfinite(var), np.clip(var, 0.0, None), np.nan)
     sigma = np.sqrt(var)
     out: dict = {
@@ -265,9 +288,13 @@ def anchored_vwap(high: ArrayLike, low: ArrayLike, close: ArrayLike,
         "bands": {},
     }
     for k in bands:
+        if isinstance(k, bool):
+            continue
         try:
             kf = float(k)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(kf):
             continue
         out["bands"][kf] = {"upper": vwap + kf * sigma, "lower": vwap - kf * sigma}
     if np.isfinite(sigma[-1]) and sigma[-1] > 0.0:
@@ -291,14 +318,16 @@ def tpo_profile(high: ArrayLike, low: ArrayLike, bars_per_bracket: int = 1,
     `single_prints` KENARLARDA da doğar (ilk/son dilimin uçları); bunlar gerçek boşluk
     değil profilin SINIRIDIR ve `single_prints_interior` onları ayıklar.
     """
-    hlv = _hlv(high, low, np.ones(np.asarray(high).size))
+    hlv = _hlv(high, low, np.ones(_boyut(high)))   # Tur-132 (M8): düzensiz girdi → None (ValueError değil)
     if hlv is None:
         return None
     h, lo, _ = hlv
+    if isinstance(bars_per_bracket, bool) or isinstance(bins, bool):
+        return None
     try:
         bpb = max(1, int(bars_per_bracket))
         nb = int(bins)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     edges = _bin_kenarlari(float(lo.min()), float(h.max()), nb)
     if edges is None:
@@ -319,7 +348,9 @@ def tpo_profile(high: ArrayLike, low: ArrayLike, bars_per_bracket: int = 1,
     dolu = np.flatnonzero(sayim > 0)
     tek = np.flatnonzero(sayim == 1)
     ic_tek = tek[(tek > dolu.min()) & (tek < dolu.max())] if dolu.size else tek
-    orta = (edges[:-1] + edges[1:]) / 2.0
+    orta = 0.5 * edges[:-1] + 0.5 * edges[1:]
+    if not np.all(np.isfinite(orta)):
+        return None
     return {
         "tpo_count": sayim,
         "edges": edges,
@@ -348,9 +379,11 @@ def absorption_score(high: ArrayLike, low: ArrayLike, volume: ArrayLike,
     if hlv is None:
         return None
     h, lo, v = hlv
+    if isinstance(window, bool):
+        return None
     try:
         w = int(window)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if w < 3 or h.size < w:
         return None
@@ -362,8 +395,9 @@ def absorption_score(high: ArrayLike, low: ArrayLike, volume: ArrayLike,
         mu = win.mean(axis=1)
         sd = win.std(axis=1, ddof=1)
         z = np.full(x.size, np.nan)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            z[w - 1:] = np.where(sd > 0, (x[w - 1:] - mu) / sd, np.nan)
+        ok = np.isfinite(mu) & np.isfinite(sd) & (sd > 1e-12 * np.maximum(1.0, np.abs(mu)))
+        with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+            z[w - 1:] = np.where(ok, (x[w - 1:] - mu) / np.where(ok, sd, 1.0), np.nan)
         return z
 
     zv, zr = _z(v), _z(rng)
@@ -394,16 +428,18 @@ def liquidity_sweep(high: ArrayLike, low: ArrayLike, close: ArrayLike,
     burada NaN yerine 0'dır çünkü çıktı bir OLAY BAYRAĞIDIR ve "olay olmadı" doğru
     cevaptır (`absorption_score`taki skorla karıştırılmamalı).
     """
-    hlv = _hlv(high, low, np.ones(np.asarray(high).size))
+    hlv = _hlv(high, low, np.ones(_boyut(high)))   # Tur-132 (M8): düzensiz girdi → None (ValueError değil)
     c = _clean_1d(close, 2)
     if hlv is None or c is None:
         return None
     h, lo, _ = hlv
     if c.size != h.size:
         return None
+    if isinstance(lookback, bool):
+        return None
     try:
         lb = int(lookback)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if lb < 1 or h.size <= lb:
         return None
@@ -441,15 +477,19 @@ def fair_value_gaps(high: ArrayLike, low: ArrayLike,
     NEDENSELDİR — yalnız i'den sonraki barlara bakılır; boşluğun kendi barı doldurma
     sayılmaz (aksi hâlde tanım gereği her boşluk kendi barında dolardı).
     """
-    hlv = _hlv(high, low, np.ones(np.asarray(high).size), min_len=3)
+    hlv = _hlv(high, low, np.ones(_boyut(high)), min_len=3)   # Tur-132 (M8)
     if hlv is None:
         return None
     h, lo, _ = hlv
+    if isinstance(min_size, bool):
+        return None
     try:
         ms = float(min_size)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if ms < 0.0:
+    # Tur-166 (12O-8): min_size=NaN `ms < 0` sınavını geçip `boy < nan` hep False olduğu için
+    # filtreyi sessizce KAPATIYORDU (NaN "filtre yok" demek değildir).
+    if not math.isfinite(ms) or ms < 0.0:
         return None
     n = h.size
     kayitlar: list[dict] = []
@@ -495,17 +535,23 @@ def intrabar_moments(returns: ArrayLike) -> dict | None:
         return None
     mu = float(r.mean())
     d = r - mu
-    m2 = float(np.mean(d ** 2))
-    if m2 <= 0.0:
+    with np.errstate(over="ignore", invalid="ignore"):
+        m2 = float(np.mean(d ** 2))
+    sd = float(math.sqrt(m2)) if (math.isfinite(m2) and m2 > 0.0) else 0.0
+    # Tur-166 (12O-8): ±1e80 seride d**4/m2² inf/inf = NaN basıklık sızıyordu; sabit seride
+    # yuvarlama artığı σ'sı "çarpıklık" üretiyordu. Önce standartlaştır (z), sonra moment al.
+    if not math.isfinite(sd) or sd <= 0.0 or sd <= 1e-12 * abs(mu):
         return None
-    m3 = float(np.mean(d ** 3))
-    m4 = float(np.mean(d ** 4))
-    sd = np.sqrt(m2)
+    z = d / sd
+    skew = float(np.mean(z ** 3))
+    kurt = float(np.mean(z ** 4))
+    if not (math.isfinite(skew) and math.isfinite(kurt)):
+        return None
     return {
         "mean": mu,
-        "std": float(sd),
-        "skew": m3 / (sd ** 3),
-        "kurtosis": m4 / (m2 * m2),
-        "excess_kurtosis": m4 / (m2 * m2) - 3.0,
+        "std": sd,
+        "skew": skew,
+        "kurtosis": kurt,
+        "excess_kurtosis": kurt - 3.0,
         "n": int(r.size),
     }

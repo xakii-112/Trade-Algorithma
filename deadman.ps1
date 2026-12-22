@@ -38,9 +38,19 @@ if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir | Out
 $log = Join-Path $logDir "deadman.log"
 
 # 15 dakikada bir kosar -> log sinirsiz buyumemeli.
-if ((Test-Path $log) -and ((Get-Item $log).Length -gt ($MaxLogMB * 1MB))) {
-    Clear-Content -Path $log
+# Tur-134 (BULGU-134-Y32): log kilidinde betik OLMEMELI (ErrorActionPreference=Stop) -> tum log yazimlari denemeli.
+function Write-DmLog([string]$Text) {
+    for ($k = 0; $k -lt 10; $k++) {
+        try { Add-Content -LiteralPath $log -Value $Text -Encoding utf8 -ErrorAction Stop; return }
+        catch { Start-Sleep -Milliseconds 500 }
+    }
+    Add-Content -Path "$log.kilitli" -Value $Text -Encoding utf8 -ErrorAction SilentlyContinue
 }
+try {
+    if ((Test-Path $log) -and ((Get-Item $log).Length -gt ($MaxLogMB * 1MB))) {
+        Clear-Content -Path $log -ErrorAction Stop
+    }
+} catch {}
 
 $pyArgs = @("-m", "nihai.notifier.deadman")
 if ($Send) { $pyArgs += "--send" }
@@ -56,8 +66,10 @@ $code = $LASTEXITCODE
 $ErrorActionPreference = $prevEAP
 
 $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-Add-Content -Path $log -Value "[$stamp] $($out.Trim())" -Encoding utf8
+Write-DmLog "[$stamp] $($out.Trim())"
 Write-Output $out
 if ($code -ne 0) {
-    Add-Content -Path $log -Value "[$stamp] [HATA] deadman cikis kodu: $code" -Encoding utf8
+    Write-DmLog "[$stamp] [HATA] deadman cikis kodu: $code"
 }
+# Tur-134 (BULGU-134-Y32): python'un cikis kodu yutuluyordu -> Gorev Zamanlayici her zaman 0 (basarili) raporluyordu.
+exit $code

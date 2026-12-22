@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 
 from loguru import logger
@@ -58,6 +59,9 @@ _QUOTA_MARKERS = ("429", "resource_exhausted", "quota", "rate_limit",
 
 # Süreç-içi cooldown durumu: sağlayıcı → (bu epoch'a kadar yasak).
 _COOLDOWN: dict[str, float] = {}
+# Tur-130 (BULGU-130-27): web/worker thread'lerinden kilitsiz okunup yazılıyordu (json.dumps sırasında
+# "dictionary changed size during iteration" riski).
+_COOLDOWN_KILIDI = threading.RLock()
 
 
 def _now() -> float:
@@ -107,24 +111,30 @@ def _load_state() -> None:
         except (TypeError, ValueError):
             continue
         if u > now:
-            _COOLDOWN[str(prov)] = u
+            with _COOLDOWN_KILIDI:
+                _COOLDOWN[str(prov)] = u
 
 
 def _save_state() -> None:
     """Cooldown haritasını atomik yaz (OneDrive/AV kilidine dayanıklı). Hata → sessiz-degrade
     (kalıcılık opsiyonel; süreç-içi cooldown yine de çalışır)."""
     try:
-        atomic_write_text(ROUTER_STATE, json.dumps(_COOLDOWN))
+        ROUTER_STATE.parent.mkdir(parents=True, exist_ok=True)   # Tur-130: dizin yoksa yazım hep düşüyordu
+        with _COOLDOWN_KILIDI:
+            metin = json.dumps(_COOLDOWN)
+        atomic_write_text(ROUTER_STATE, metin)
     except OSError as e:
         logger.debug(f"[ai.router] cooldown durumu yazılamadı: {e}")
 
 
 def _in_cooldown(provider: str) -> bool:
-    return _COOLDOWN.get(provider, 0.0) > _now()
+    with _COOLDOWN_KILIDI:
+        return _COOLDOWN.get(provider, 0.0) > _now()
 
 
 def _enter_cooldown(provider: str) -> None:
-    _COOLDOWN[provider] = _now() + COOLDOWN_HOURS * 3600.0
+    with _COOLDOWN_KILIDI:
+        _COOLDOWN[provider] = _now() + COOLDOWN_HOURS * 3600.0
     _save_state()
 
 
@@ -149,11 +159,17 @@ def _call_anthropic(model: str, prompt: str, max_tokens: int, timeout: float) ->
 
 
 def _call_gemini(model: str, prompt: str, max_tokens: int, timeout: float) -> str | None:
-    """Gemini generate_content (ücretsiz katman). timeout Gemini SDK'sında en-iyi-çaba
-    (per-call kısıt sürüm-bağımlı) → burada uygulanmaz; kota koruması cooldown'dadır."""
+    """Gemini generate_content (ücretsiz katman).
+
+    Tur-130 (BULGU-130-27): `max_tokens` ve `timeout` parametreleri alınıp SDK'ya HİÇ geçirilmiyordu (sınırsız çıktı,
+    sonsuz bekleme). google-genai `HttpOptions(timeout=ms)` + `GenerateContentConfig(max_output_tokens)`."""
     from google import genai
-    client = genai.Client(api_key=_gemini_key())
-    resp = client.models.generate_content(model=model, contents=prompt)
+    from google.genai import types
+    client = genai.Client(api_key=_gemini_key(),
+                          http_options=types.HttpOptions(timeout=int(max(1.0, float(timeout)) * 1000)))
+    resp = client.models.generate_content(
+        model=model, contents=prompt,
+        config=types.GenerateContentConfig(max_output_tokens=int(max_tokens)))
     return (getattr(resp, "text", "") or "").strip() or None
 
 

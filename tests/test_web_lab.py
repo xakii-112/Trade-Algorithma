@@ -105,13 +105,17 @@ def test_job_cancel_owns_process_and_redacts_secrets(tmp_path, monkeypatch):
 
 def test_maintenance_exact_preview_and_archive_lifecycle(tmp_path, monkeypatch):
     monkeypatch.setattr(lab, "LOG_DIR", tmp_path)
-    old = tmp_path / f"decision_log_{date.today()-timedelta(days=40):%Y_%m_%d}.txt.gz"
+    # Tur-188 (BULGU-188-2): karar günlükleri artık ASLA silinmez (yalnız sıkıştırılır); silme yaşam döngüsü
+    # silinebilir bir desenle (işlem günlüğü arşivi) sınanır, eski karar günlüğünün KORUNDUĞU ayrıca doğrulanır.
+    old = tmp_path / f"trade_log_{date.today()-timedelta(days=40):%Y%m%d}_120000.txt"
+    karar_eski = tmp_path / f"decision_log_{date.today()-timedelta(days=40):%Y_%m_%d}.txt.gz"
     warm = tmp_path / f"decision_log_{date.today()-timedelta(days=14):%Y_%m_%d}.txt"
     today = tmp_path / f"decision_log_{date.today():%Y_%m_%d}.txt"
-    for path in (old, warm, today):
+    for path in (old, karar_eski, warm, today):
         path.write_text("measured evidence", encoding="utf-8")
     plan = lab.maintenance_plan(lab.MaintenanceInput())
-    assert old.name in [p["file"] for p in plan["delete"]]
+    silinecek = [p["file"] for p in plan["delete"]]
+    assert old.name in silinecek and karar_eski.name not in silinecek
     assert old.exists() and warm.exists()
     params = {"apply": True, "confirmed": True, "plan_token": plan["plan_token"]}
     warm.write_text("changed evidence", encoding="utf-8")
@@ -120,7 +124,7 @@ def test_maintenance_exact_preview_and_archive_lifecycle(tmp_path, monkeypatch):
     assert old.exists()
     params["plan_token"] = lab.maintenance_plan(lab.MaintenanceInput())["plan_token"]
     lab.execute("maintenance", params, tmp_path)
-    assert not old.exists() and not warm.exists()
+    assert not old.exists() and not warm.exists() and karar_eski.exists()
     assert warm.with_suffix(".txt.gz").exists() and today.exists()
 
 
@@ -249,7 +253,9 @@ def test_mc_bands_include_path_ruin_without_changing_legacy_metrics():
     assert all(expanded[key] == value for key, value in base.items())
     assert expanded["ruin_during_path_probability"] > 0
     for curve in expanded["bands"].values():
-        assert curve[0] == 100 and curve[-1] == 180
+        assert curve[0] == 100
+    # Tur-157 (BULGU-157-Y6): iflas eden yol 0'da kalır (eskiden −20 → 180 "kurtuluyordu")
+    assert expanded["bands"]["p95"][-1] == 180 and expanded["bands"]["p05"][-1] == 0
 
 
 def test_stale_dolt_and_failed_ping_are_not_success(tmp_path, monkeypatch):

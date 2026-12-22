@@ -29,13 +29,18 @@ def _ee(**kw):
 
 
 def test_ekstrinsik_temettunun_altinda_risk_var():
-    """Ekstrinsik 0.60 > D 0.50 → risk YOK; 0.20 < 0.50 → risk VAR."""
-    yok = _ee(option_mid=10.60)          # içsel 10.0 → ekstrinsik 0.60 > 0.50
+    """Tur-128 (BULGU-128-25): ex-günden önceki ortası temettü düşüşünü ZATEN fiyatlar → kullanım ancak ortası ≈ içsel
+    iken optimaldir (tutmanın sonraki zaman değeri = ekstrinsik + D < D). Eski kural (ekstrinsik < D) D'yi iki kez
+    düşüyordu: ekstrinsik 0,20 olan kontratı tutmak (değer 10,20) kullanmaktan (10,00) İYİ iken işaretliyordu."""
+    yok = _ee(option_mid=10.60)          # içsel 10.0 → ekstrinsik 0.60: tut
     assert yok["risk"] is False and yok["reason"] == "EXDIV_EXTRINSIC_COVERS_DIV"
-    var = _ee(option_mid=10.20)          # ekstrinsik 0.20 < 0.50
+    tut = _ee(option_mid=10.20)          # ekstrinsik 0.20 > tolerans max(1¢, 0,05·D) → tutmak hâlâ değerli
+    assert tut["risk"] is False and tut["extrinsic"] == pytest.approx(0.20)
+    assert tut["tutma_zaman_degeri"] == pytest.approx(0.70)
+    var = _ee(option_mid=10.01)          # ortası içselde → piyasa kullanımı fiyatlıyor
     assert var["risk"] is True and var["measured"] is True
     assert var["reason"] == "EXDIV_EXTRINSIC_BELOW_DIV"
-    assert var["extrinsic"] == pytest.approx(0.20)
+    assert var["extrinsic"] == pytest.approx(0.01)
 
 
 def test_temettu_tutari_yoksa_olculmedi_bayragi():
@@ -166,7 +171,7 @@ def test_gorev_scripti_saati_olcumden_turetiyor():
     from pathlib import Path
     ps1 = (Path(__file__).resolve().parents[1] / "tur17-shadow-gorev.ps1").read_text(
         encoding="utf-8", errors="replace")
-    assert "market_calendar --at" in ps1
+    assert "market_calendar --dst-kapsayan" in ps1   # Tur-109: yaz+kış penceresi (yalnız bugünün değil)
     assert '$At = "09:30"' not in ps1, "sabit yerel saat geri geldi (ABD seansı TR 16:30/17:30)"
 
 

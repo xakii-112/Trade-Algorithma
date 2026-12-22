@@ -43,7 +43,14 @@ function Write-WdLog([string]$msg) {
     $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $line  = "$stamp | $msg"
     Write-Output $line
-    Add-Content -Path $wdLog -Value $line -Encoding utf8
+    # Tur-134 (BULGU-134-Y32, Gemini 7. denetim): ErrorActionPreference=Stop altinda ciplak Add-Content, log baska bir
+    # surecte (OneDrive/AV/pano okumasi) acikken watchdog'u OLDURUYORDU (forward-harness.ps1 Tur-88 deseni). 10 x 0,5 sn
+    # dene; olmazsa yan dosyaya yaz. Asla firlatmaz.
+    for ($k = 0; $k -lt 10; $k++) {
+        try { Add-Content -LiteralPath $wdLog -Value $line -Encoding utf8 -ErrorAction Stop; return }
+        catch { Start-Sleep -Milliseconds 500 }
+    }
+    Add-Content -Path "$wdLog.kilitli" -Value $line -Encoding utf8 -ErrorAction SilentlyContinue
 }
 
 # Redirect logları (hub_server.{out,err}.log) rotasyonsuz buyur; uzun saglikli kosuda
@@ -60,6 +67,29 @@ function Limit-LogSize([string]$path, [int]$maxMB) {
         # Denetim Tur-11: sessiz catch truncate'in hic calismadigini gizliyordu.
         Write-WdLog ("WARN: truncate FAILED ({0}): {1}" -f (Split-Path $path -Leaf), $_.Exception.Message)
     }
+}
+
+# Tur-198 (N27): TEK 1 sn'lik deneme basarisiz olunca yasayan sureci OLDURUYORDUK. 18.12 19:35 ve 19.12 06:14'te
+# "process alive but port closed" ile oldurme oldu; her biri bellek icindeki izleyicileri sifirlar, pozisyonlar kesinti
+# telafisiyle yeniden kurulur. Artik hub portu ancak 3 ardisik denemenin (2 sn zaman asimi, 5 sn arayla) HEPSI basarisizsa
+# KAPALI sayilir; ara basarisizlik "flaky" diye loglanir (gecici kacirma olculur).
+function Test-HubUpDayanikli([int]$p) {
+    for ($k = 1; $k -le 3; $k++) {
+        $client = New-Object System.Net.Sockets.TcpClient
+        try {
+            $iar = $client.BeginConnect("127.0.0.1", $p, $null, $null)
+            $ok  = $iar.AsyncWaitHandle.WaitOne(2000, $false)
+            if ($ok -and $client.Connected) {
+                if ($k -gt 1) { Write-WdLog ("port {0} flaky: {1}/3 deneme basarisiz, sonra ACIK (oldurulmedi)" -f $p, ($k - 1)) }
+                return $true
+            }
+        } catch {
+        } finally {
+            $client.Close()
+        }
+        if ($k -lt 3) { Start-Sleep -Seconds 5 }
+    }
+    return $false
 }
 
 # Fast port check (Test-NetConnection is slow; use raw TcpClient with 1s timeout)
@@ -93,6 +123,9 @@ function Start-Hub {
     $env:__PYVENV_LAUNCHER__ = $venvPy
     # Tur-106 (BULGU-106-19): Start-Process yonlendirmesi err.log'u SIFIRLAR; asili/coken surecin
     # stderr'i (uvicorn kapanisi, Traceback) tek kanittir. 2026-10-02 23:39 asili hub'in nedeni boyle silindi.
+    # Tur-188 (BULGU-188-4): .prev.log dolu ise once zaman damgali arsive (son 10 tutulur); 14.12'de iki
+    # baslatma art arda gelince olen surecin stderr'i tek .prev yuvasinda ezildi (olum nedeni kayboldu).
+    if ((Test-Path $hubErr) -and (Get-Item $hubErr).Length -gt 0 -and (Test-Path ($hubErr -replace '\.log$', '.prev.log'))) { Move-Item -LiteralPath ($hubErr -replace '\.log$', '.prev.log') -Destination ($hubErr -replace '\.log$', ('.prev.' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.log')) -Force -ErrorAction SilentlyContinue; Get-ChildItem -Path ($hubErr -replace '\.log$', '.prev.*.log') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 10 | Remove-Item -Force -ErrorAction SilentlyContinue }
     if ((Test-Path $hubErr) -and (Get-Item $hubErr).Length -gt 0) { Move-Item -LiteralPath $hubErr -Destination ($hubErr -replace '\.log$', '.prev.log') -Force -ErrorAction SilentlyContinue }
     $proc = Start-Process -FilePath $basePy -ArgumentList "-m","nihai.data.hub_server" -WorkingDirectory $PSScriptRoot -PassThru -WindowStyle Hidden -RedirectStandardOutput $hubOut -RedirectStandardError $hubErr
     Write-WdLog "hub started (PID $($proc.Id)) - waiting for it to come up..."
@@ -120,7 +153,7 @@ while ($true) {
         $stopped = $false
         $wasUp = $true
     }
-    if (Test-HubUp $Port) {
+    if (Test-HubUpDayanikli $Port) {
         if (-not $wasUp) { Write-WdLog "hub back UP OK" }
         $wasUp = $true
     } else {

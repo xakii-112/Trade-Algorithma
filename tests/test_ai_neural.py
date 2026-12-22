@@ -68,9 +68,13 @@ def test_neural_tiers_sabiti():
     # v6 (Tur-34): ≈284M parametreli İNCE-TANELİ + PAYLAŞIMLI MoE basamağı.
     # v7 (Tur-35): ≈772M parametreli ULTRA basamağı (40 uzman + dağılımsal `vol_q` başlığı).
     # v8 (Tur-36): ≈2,01 MİLYAR parametreli MEGA basamağı (80 uzman + kanıt-temelli yön).
+    # v10 (Tur-114): ≈5,1 MİLYAR parametreli GIGA (128 uzman top-4 + sapma dengesi).
+    # v11 (Tur-115): ≈27 MİLYAR parametreli TERA (256 gruplu uzman top-8).
     assert neural.NEURAL_TIERS == ["deep_mlp", "quant_transformer", "quant_transformer_xl",
                                    "quant_transformer_moe", "quant_transformer_moe_xl",
-                                   "quant_transformer_ultra", "quant_transformer_mega"]
+                                   "quant_transformer_ultra", "quant_transformer_mega",
+                                   "quant_transformer_giga", "quant_transformer_tera",
+                                   "quant_transformer_peta"]
     # `deep_mlp` dışındakiler token tabanlıdır (maskeli ön-eğitim + attention rollout orada).
     assert neural.TOKENIZED_TIERS == neural.NEURAL_TIERS[1:]
 

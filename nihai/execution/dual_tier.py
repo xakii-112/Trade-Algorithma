@@ -76,10 +76,18 @@ class TierScanner(threading.Thread):
     def run(self) -> None:
         logger.info(f"[tier:{self.tier_name}] başladı | sağlayıcı={getattr(self.provider, 'name', '?')}")
         while not self._stop_event.is_set():
-            if self.gate is not None and not self.gate()[0]:
+            # Tur-130 (BULGU-130-59): `gate()`/`get_symbols()` try DIŞINDAYDI → tek geçici kilit/IO hatası "odak"/"genis"
+            # tarama thread'ini süreç ömrü boyunca SESSİZCE öldürüyordu. Hata loglanır, tur atlanır, döngü sürer.
+            try:
+                kapali = self.gate is not None and not self.gate()[0]
+                symbols = [] if kapali else self.get_symbols()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[tier:{self.tier_name}] sembol/kapı okunamadı ({type(e).__name__}: {e}) — tur atlandı")
+                self._stop_event.wait(max(self.cycle_gap, 5.0))
+                continue
+            if kapali:
                 self._stop_event.wait(max(self.cycle_gap, 30.0))
                 continue
-            symbols = self.get_symbols()
             if not symbols:
                 # Henüz watchlist dolmadı (ör. ilk tarama sürüyor) → kısa bekle
                 self._stop_event.wait(self.cycle_gap)

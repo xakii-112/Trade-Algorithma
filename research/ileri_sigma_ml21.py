@@ -5,6 +5,7 @@ Bu dosya yalnız ölçer; hiçbir parametre sonuç görüldükten sonra değişm
 
     python -m research.ileri_sigma_ml21 kilitle    # BİR KEZ (2026-09-27 UTC'ye kadar): veri, evren, 2026 modeli, kanarya
     python -m research.ileri_sigma_ml21 guncelle   # veri yenile → kilidi doğrula → defterlere yeni ileri günler → rapor
+    python -m research.ileri_sigma_ml21 guncelle --en-az-gun 6   # gece görevi: defterler 6 günden tazeyse atla
     python -m research.ileri_sigma_ml21 rapor      # yalnız defterlerden rapor (önbellekteki veriyle)
 
 Kilit DAVRANIŞSALDIR: her piyasanın ilk sembolünün kilit günü verisi KOPYALANIR (kanarya) ve iki kolun 2026-01-01 →
@@ -146,12 +147,15 @@ def ongoru(P: pd.DataFrame, modeller: dict[int, dict]) -> np.ndarray:
 
 # ── kollar ─────────────────────────────────────────────────────────────────────────────────────────
 def kos(sym: str, df: pd.DataFrame, f_ml21: pd.Series) -> dict[str, pd.Series]:
-    """İki kol, aynı motor, aynı başlangıç; tek değişken σ kaynağı (Tur-98 yama kuralı)."""
+    """İki kol, aynı motor, aynı başlangıç; tek değişken σ kaynağı (Tur-98 yama kuralı). Motor KİLİT ANINDAKİ sürümdür
+    (Tur-136, BULGU-136-O4: boyut kayma öncesi açılışla — ön-kayıt §4, `backtest.onkayit_boyutu`)."""
+    from nihai.execution import backtest as B
     from research import quant_ml_motor as QMM
     t0 = int((df.index < MOTOR_BAS).sum())
-    out = {"ewma": QK._kos(sym, df, t0, "quant_trend")["s"]}
-    with QMM.yama(sigma=np.sqrt(f_ml21)):
-        out["ml21"] = QK._kos(sym, df, t0, "quant_trend")["s"]
+    with B.onkayit_boyutu():
+        out = {"ewma": QK._kos(sym, df, t0, "quant_trend")["s"]}
+        with QMM.yama(sigma=np.sqrt(f_ml21)):
+            out["ml21"] = QK._kos(sym, df, t0, "quant_trend")["s"]
     return {k: v.astype(float) for k, v in out.items()}
 
 
@@ -412,6 +416,23 @@ def guncelle() -> int:
     return 0
 
 
+def taze_mi(en_az_gun: float, defterler: list[Path] | None = None) -> bool:
+    """`--en-az-gun N` (2026-12-16, gece görevi haftalık): defterin son yazımından N gün geçmediyse True → `guncelle`
+    atlanır. Defter yoksa ya da N<=0 ise False (çalış). Ön-kayıt kuralını değiştirmez; yalnız ne sıklıkla koşulacağını."""
+    if not en_az_gun or en_az_gun <= 0:
+        return False
+    import time
+    zamanlar = [p.stat().st_mtime for p in (defterler if defterler is not None else [DEFTER_R, DEFTER_T]) if p.exists()]
+    return bool(zamanlar) and (time.time() - max(zamanlar)) < en_az_gun * 86400
+
+
+def _en_az_gun(argv: list[str]) -> float:
+    import argparse
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--en-az-gun", type=float, default=0.0, help="defter bu kadar gün içinde yazıldıysa atla")
+    return float(ap.parse_known_args(argv[1:])[0].en_az_gun)
+
+
 if __name__ == "__main__":
     from nihai.console import ensure_utf8_stdout
     ensure_utf8_stdout()
@@ -419,6 +440,9 @@ if __name__ == "__main__":
     if komut == "kilitle":
         kilitle()
     elif komut == "guncelle":
+        if taze_mi(_en_az_gun(sys.argv)):
+            print(f"atlandı: defter son {_en_az_gun(sys.argv):g} günde yazıldı")
+            raise SystemExit(0)
         raise SystemExit(guncelle())
     else:
         _veri_kaynak(VERI)

@@ -128,7 +128,7 @@ def triple_barrier_labels(prices: ArrayLike, events: ArrayLike | None = None,
         up, dn = float(upper), float(lower)
     except (TypeError, ValueError):
         return None
-    if vb < 1 or up <= 0.0 or dn <= 0.0:
+    if vb < 1 or not math.isfinite(up) or not math.isfinite(dn) or up <= 0.0 or dn <= 0.0:
         return None
     n = p.size
     logp = np.log(p)
@@ -147,6 +147,7 @@ def triple_barrier_labels(prices: ArrayLike, events: ArrayLike | None = None,
             return None
         sig = np.where(v > 0, v, np.nan)
 
+    _tut: np.ndarray | None = None
     if events is None:
         ev = np.flatnonzero(np.isfinite(sig))
     else:
@@ -158,7 +159,8 @@ def triple_barrier_labels(prices: ArrayLike, events: ArrayLike | None = None,
                 ev = np.asarray(e, dtype=int)
             except (TypeError, ValueError):
                 return None
-        ev = ev[(ev >= 0) & (ev < n) & np.isfinite(sig[np.clip(ev, 0, n - 1)])]
+        _tut = (ev >= 0) & (ev < n) & np.isfinite(sig[np.clip(ev, 0, n - 1)])
+        ev = ev[_tut]
     if ev.size == 0:
         return None
 
@@ -166,6 +168,10 @@ def triple_barrier_labels(prices: ArrayLike, events: ArrayLike | None = None,
         yon = np.ones(ev.size)
     else:
         s = _clean_1d(side, 1)
+        if s is not None and _tut is not None and s.size == _tut.size and s.size != ev.size:
+            # Tur-131 (BULGU-131-O4, Gemini 4. denetim): olay süzgeci (ısınma/geçersiz σ) yön dizisine de uygulanır;
+            # eskiden tek ısınma olayı boyutları ayırıp TÜM çağrıyı None yapıyordu.
+            s = s[_tut]
         if s is None or s.size != ev.size:
             return None
         yon = np.sign(s)
@@ -223,14 +229,26 @@ def cpcv_splits(n: int, n_groups: int = 6, n_test: int = 2,
     hesaplar, blok blok değil (blok blok yapan bir uygulama iç sınırı gereksiz yere
     keser ve eğitim verisini sessizce küçültür).
     """
+    # Tur-166 (12O-7): bool girdi int'e sessizce 0/1 olarak çevriliyordu; purge="bad" ise
+    # try bloğunun DIŞINDA `int(purge)` ile ValueError atıyordu ("geçersiz → None" sözleşmesi).
+    if any(isinstance(v, bool) for v in (n, n_groups, n_test, embargo)):
+        return None
     try:
         N, k, emb = int(n), int(n_groups), int(embargo)
         kt = int(n_test)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if N < k or k < 2 or kt < 1 or kt >= k or emb < 0:
         return None
-    sol = emb if purge is None else max(int(purge), 0)
+    if purge is not None:
+        if isinstance(purge, bool):
+            return None
+        try:
+            sol = max(int(purge), 0)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        sol = emb
     sinir = np.linspace(0, N, k + 1).astype(int)
     bolmeler = []
     for kombo in itertools.combinations(range(k), kt):
@@ -242,8 +260,14 @@ def cpcv_splits(n: int, n_groups: int = 6, n_test: int = 2,
         idx = np.flatnonzero(maske_test)
         for i in idx:
             yasak[max(0, i - sol): i] = True
-            yasak[i + 1: min(N, i + 1 + max(emb, sol))] = True
+            # Tur-128 (BULGU-128-54): sağda etiket örtüşmesi (purge) VE embargo birlikte — eskiden max(emb, sol): açık
+            # purge ≥ embargo iken embargo tamamen yutuluyordu. purge verilmemişse (sol = emb, simetrik) eskisi gibi.
+            yasak[i + 1: min(N, i + 1 + (sol + emb if purge is not None else emb))] = True
         train = np.flatnonzero(~yasak)
+        if train.size == 0:
+            # Tur-165 (BULGU-165-1): embargo/purge eğitimi tamamen boşaltınca bölme yine dönüyordu (n=12, N=6, k=2,
+            # embargo=10 → 15/15 boş eğitim). Geçersiz kısıt sözleşmesi: None.
+            return None
         bolmeler.append((train, np.flatnonzero(maske_test), tuple(kombo)))
     return bolmeler
 
@@ -357,7 +381,9 @@ def _corr_clusters(X: np.ndarray, n_clusters: int) -> np.ndarray:
     p = X.shape[1]
     c = np.corrcoef(X.T)
     c = np.where(np.isfinite(c), c, 0.0)
-    d = np.sqrt(np.clip(2.0 * (1.0 - c), 0.0, None))
+    # Tur-128 (BULGU-128-53, Gemini 3. tur): ikame etkisi İŞARETTEN bağımsızdır — X ile −X aynı bilgidir ve aynı kümeye
+    # düşmelidir (López de Prado). 2(1−ρ) uzaklığı ρ = −1'i bağımsız gürültüden (√2) bile uzak (2) sayıyordu.
+    d = np.sqrt(np.clip(1.0 - np.abs(c), 0.0, None))
     np.fill_diagonal(d, np.inf)
     etiket = np.arange(p)
     for _ in range(max(0, p - n_clusters)):
@@ -470,10 +496,18 @@ def mahalanobis_ood(reference: ArrayLike, query: ArrayLike,
     S = np.cov(R.T, ddof=1)
     S = np.atleast_2d(S)
     iz = float(np.trace(S)) / p if p > 0 else 0.0
+    # Tur-166 (12O-7): 1e200 ölçekli referansta kovaryans taşıp inf/NaN oluyor, `np.linalg.cond`
+    # LinAlgError atıyor ya da NaN eşik döndürüyordu. Taşan moment bir ölçüm değildir.
+    if not (np.all(np.isfinite(mu)) and np.all(np.isfinite(S)) and math.isfinite(iz)):
+        return None
     buzme = 0.0
     for lam in (0.0, 0.01, 0.1, 0.3, 0.6, 0.9):
         Sl = (1.0 - lam) * S + lam * iz * np.eye(p)
-        if np.linalg.cond(Sl) < 1e10:
+        try:
+            cond_ok = bool(np.linalg.cond(Sl) < 1e10)
+        except np.linalg.LinAlgError:
+            continue
+        if cond_ok:
             buzme = lam
             S = Sl
             break
@@ -484,11 +518,18 @@ def mahalanobis_ood(reference: ArrayLike, query: ArrayLike,
     except np.linalg.LinAlgError:                # pragma: no cover - fail-soft
         return None
     d = Q - mu
-    d2 = np.einsum("ij,jk,ik->i", d, Sinv, d)
-    # χ² kuantili: Wilson-Hilferty yaklaşımı (scipy'siz, p≥1 için ≤%1 hata).
-    from statistics import NormalDist
-    z = NormalDist().inv_cdf(1.0 - a)
-    esik = p * (1.0 - 2.0 / (9.0 * p) + z * math.sqrt(2.0 / (9.0 * p))) ** 3
+    with np.errstate(over="ignore", invalid="ignore"):
+        d2 = np.einsum("ij,jk,ik->i", d, Sinv, d)
+    # Tur-166 (12O-7): uç sorgu (1e200) d² taşıyıp inf/NaN "is_ood" hükmü üretiyordu.
+    if not np.all(np.isfinite(d2)):
+        return None
+    # Kesin χ² kuantili (`scipy.stats.chi2.ppf`): Wilson-Hilferty p=1'de alpha=0.96 için negatif eşik ve
+    # alpha=0.001'de %3.04 hata üretiyordu (Tur-159 10O-9).
+    from scipy.stats import chi2
+
+    esik = float(chi2.ppf(1.0 - a, df=p))
+    if not math.isfinite(esik) or esik < 0.0:
+        return None
     return {
         "d2": d2,
         "distance": np.sqrt(np.clip(d2, 0.0, None)),
@@ -524,7 +565,12 @@ def neutralize(features: ArrayLike, exposures: ArrayLike,
     F = _clean_2d(features, 3, 1)
     if F is None:
         return None
-    E_ham = np.asarray(exposures, dtype=float)
+    if isinstance(proportion, bool):
+        return None
+    try:
+        E_ham = np.asarray(exposures, dtype=float)
+    except (TypeError, ValueError):
+        return None
     if E_ham.ndim == 1:
         E_ham = E_ham.reshape(-1, 1)
     E = _clean_2d(E_ham, 3, 1)
@@ -532,9 +578,9 @@ def neutralize(features: ArrayLike, exposures: ArrayLike,
         return None
     try:
         pr = float(proportion)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if not (0.0 <= pr <= 1.0):
+    if not (math.isfinite(pr) and 0.0 <= pr <= 1.0):
         return None
     X = np.column_stack([np.ones(E.shape[0]), E])
     try:
@@ -545,13 +591,16 @@ def neutralize(features: ArrayLike, exposures: ArrayLike,
     # Sabit terim korunur: yalnız MARUZİYET bileşeni çıkarılır, ortalama değil.
     sabit = beta[0][None, :]
     out = F - pr * (uyum - sabit)
+    # Tur-131 (BULGU-131-O4): sabit kolonda (var=0) payda 1 alınıp "tamamı açıklandı" (1,0) deniyordu; açıklanacak
+    # varyans yok → ortalamaya girmez (hepsi sabitse 0,0). Sabit kolon yoksa bit-denk.
+    _vf = np.var(F, axis=0)
+    _canli = _vf > 0
+    _acik = (float(np.mean(1.0 - np.var(F - uyum, axis=0)[_canli] / _vf[_canli])) if np.any(_canli) else 0.0)
     return {
         "neutral": out,
         "beta": np.asarray(beta[1:], dtype=float),
         "proportion": pr,
-        "explained_var": float(np.mean(1.0 - np.var(F - uyum, axis=0)
-                                       / np.where(np.var(F, axis=0) > 0,
-                                                  np.var(F, axis=0), 1.0))),
+        "explained_var": _acik,
         "n": int(F.shape[0]), "n_features": int(F.shape[1]),
     }
 
@@ -601,8 +650,14 @@ def fbm_paths(n: int, hurst: float = 0.5, n_paths: int = 1,
 # Madde 147 — Katman-dışı hedef kodlama
 # ---------------------------------------------------------------------------
 def oof_target_encode(categories: ArrayLike, target: ArrayLike, n_folds: int = 5,
-                      smoothing: float = 10.0, seed: int = 0) -> dict | None:
+                      smoothing: float = 10.0, seed: int = 0, *,
+                      zamansal: bool = False, embargo: int = 0) -> dict | None:
     """Kategorik değişkeni hedef ortalamasıyla kodla — SIZINTISIZ (Madde 147).
+
+    `zamansal=True` (Tur-127, BULGU-127-27): satırlar ZAMAN SIRALIYSA (finansal panel) rastgele katlar
+    komşu — otokorelasyonlu — satırları eğitim/test arasında böler; kod, test satırının dünkü/yarınki
+    etiketinden beslenir. Zamansal kipte katlar BİTİŞİK bloklardır ve test bloğunun iki yanındaki `embargo`
+    satır eğitimden çıkarılır (López de Prado purged K-fold). Varsayılan rastgele kip (çapraz-kesit/iid) bit-denk.
 
     Her satırın kodu, o satırın BULUNMADIĞI katlardan hesaplanır. Naif kodlama
     (tüm veriden ortalama) satırın KENDİ etiketini kendi özelliğine yazar; nadir bir
@@ -623,18 +678,26 @@ def oof_target_encode(categories: ArrayLike, target: ArrayLike, n_folds: int = 5
     try:
         kf = int(n_folds)
         sm = float(smoothing)
+        emb = int(embargo)
     except (TypeError, ValueError):
         return None
-    if kf < 2 or sm < 0.0 or y.size < kf:
+    if kf < 2 or not math.isfinite(sm) or sm < 0.0 or y.size < kf or emb < 0:
         return None
     kodlar, ters = np.unique(c, return_inverse=True)
     genel = float(y.mean())
-    rng = np.random.default_rng(seed)
-    katlar = np.array_split(rng.permutation(y.size), kf)
+    if zamansal:
+        katlar = np.array_split(np.arange(y.size), kf)
+    else:
+        rng = np.random.default_rng(seed)
+        katlar = np.array_split(rng.permutation(y.size), kf)
     kodlanmis = np.full(y.size, genel)
     for t in range(kf):
         te = katlar[t]
         tr = np.concatenate([katlar[j] for j in range(kf) if j != t])
+        if zamansal and emb and te.size:
+            tr = tr[(tr < te.min() - emb) | (tr > te.max() + emb)]
+        if tr.size == 0:
+            continue                                   # embargo eğitimi tüketti → genel ortalama kalır
         toplam = np.bincount(ters[tr], weights=y[tr], minlength=kodlar.size)
         sayim = np.bincount(ters[tr], minlength=kodlar.size).astype(float)
         tr_ort = float(y[tr].mean())

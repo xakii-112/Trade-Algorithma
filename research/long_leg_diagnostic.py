@@ -67,7 +67,10 @@ def normalizasyon_denetimi(log_path: str | None = None) -> dict:
     ile yönü uygulayan kod aynı işaret sözleşmesini kullanıyor mu? Taraflar arasında
     uyum oranı ayrışıyorsa (örn. LONG %94, SHORT %100) hata yön normalizasyonundadır."""
     p = log_path or str(DATA_DIR / "predictions_log.csv")
-    df = pd.read_csv(p)
+    from pathlib import Path
+
+    from nihai.defter_arsivi import csv_cerceve
+    df = csv_cerceve(Path(p))                  # Tur-198: arşiv + canlı defter
     df = df[df["direction"].isin(["+", "-"])].copy()
     for c in ("price", "fwd_price", "hit", "fwd_ret_pct"):
         df[c] = pd.to_numeric(df[c], errors="coerce") if c in df.columns else np.nan

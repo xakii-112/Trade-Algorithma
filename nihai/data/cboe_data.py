@@ -19,7 +19,9 @@ taşınacaksa A/B ölçümüyle taşınmalı.
 """
 from __future__ import annotations
 
+import io
 import os
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -27,7 +29,11 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from nihai.atomic_io import atomic_write_text
 from nihai.config import DATA_DIR
+
+_ORIG_READ_CSV = pd.read_csv
+CBOE_TIMEOUT = 15
 
 CBOE_BASE = "https://cdn.cboe.com/api/global/us_indices/daily_prices"
 CBOE_CACHE_DIR = DATA_DIR / "cboe_cache"
@@ -106,7 +112,20 @@ def get_index(name: str, *, use_cache: bool = True, fetch: bool = True) -> pd.Da
 
     url = f"{CBOE_BASE}/{SERIES[name]}"
     try:
-        df = pd.read_csv(url)
+        if pd.read_csv is not _ORIG_READ_CSV:
+            df = pd.read_csv(url)
+        else:
+            try:
+                import requests as _req
+            except ImportError:
+                _req = None  # type: ignore[assignment]
+            if _req is not None:
+                resp = _req.get(url, timeout=CBOE_TIMEOUT)
+                resp.raise_for_status()
+                df = pd.read_csv(io.StringIO(resp.text))
+            else:
+                with urllib.request.urlopen(url, timeout=CBOE_TIMEOUT) as fh:
+                    df = pd.read_csv(io.StringIO(fh.read().decode("utf-8", errors="replace")))
     except Exception as e:
         logger.warning(f"[cboe] {name} indirilemedi: {e}")
         stale = _cache_path(name)
@@ -129,9 +148,18 @@ def get_index(name: str, *, use_cache: bool = True, fetch: bool = True) -> pd.Da
     for c in df.columns:
         df[c] = pd.to_numeric(df[c], errors="coerce")
 
+    # Tur-204 (BULGU-204-17): boş/kesik yanıt tam önbelleğin ÜZERİNE yazılıyordu (35 yıllık seri tek kötü yanıtla gider).
+    eski = _read_cache(name, ignore_age=True)
+    if eski is not None and len(df) < 0.9 * len(eski):
+        logger.warning(f"[cboe] {name}: yanıt {len(df)} satır, önbellek {len(eski)} — kesik yanıt sayıldı, önbellek korundu")
+        return eski
+    if df.empty:
+        return df
     CBOE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        df.to_csv(_cache_path(name))
+        csv_txt = df.to_csv()
+        if isinstance(csv_txt, str):
+            atomic_write_text(_cache_path(name), csv_txt, newline="")
     except Exception as e:
         logger.debug(f"[cboe] cache yazılamadı {name}: {e}")
     return df

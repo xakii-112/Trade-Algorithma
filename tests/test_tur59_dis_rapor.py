@@ -467,9 +467,13 @@ def test_opsiyon_arsivi_gun_ici_KESIT_ekler_ve_geri_okunur(tmp_path):
     assert len(rows) == 1 and rows[0]["cp"] == "C" and rows[0]["open_interest"] == "500"
     OA.write_rows(rows, out_dir=tmp_path)
     OA.write_rows(rows, out_dir=tmp_path)
-    back = OA.read_day(date.today(), out_dir=tmp_path)
+    # Tur-132: yazım Tur-130'dan beri ET gününe (`now_et`); `date.today()` TR'de 00:00–07:00 arası bir gün ilerideydi →
+    # test saate bağlı kırmızıydı. Okuma da ET günü.
+    from nihai.data.market_calendar import now_et
+    gun = now_et().date()
+    back = OA.read_day(gun, out_dir=tmp_path)
     assert len(back) == 2                     # gzip ÇOKLU ÜYE append okunabiliyor
-    p = tmp_path / f"option_chain_{date.today().isoformat()}.csv.gz"
+    p = tmp_path / f"option_chain_{gun.isoformat()}.csv.gz"
     with gzip.open(p, "rt", encoding="utf-8") as f:
         assert f.readline().startswith("asof,")
 
@@ -511,8 +515,12 @@ def test_deadman_dosya_YOKLUGU_bayatlik_DEGIL(monkeypatch, tmp_path):
     """Hiç koşmamış bir kurulumu 'öldü' diye raporlamak yanlış alarmdır (Tur-31)."""
     from nihai.notifier import deadman as DM
     monkeypatch.setattr(DM, "_market_open", lambda: True)
+    # Tur-131: seans-açılış kırpması (Tur-130 BULGU-130-23) GERÇEK saati okur; seans öncesi koşuda 0 dk verip
+    # bayat dosyayı gizliyordu (duvar saatine bağlı test). Açık seans varsayımıyla tutarlı: kırpma yok.
+    monkeypatch.setattr(DM, "_seans_acilisindan_dk", lambda: None)
     res = DM.check(data_dir=tmp_path)
-    assert res["verdict"] == "SAGLIKLI"
+    # Tur-130 (BULGU-130-23): yokluk hâlâ BAYATLIK değil (alarm yok) ama SAGLIKLI da değil → KANIT_YOK, dış ping gitmez.
+    assert res["verdict"] == "KANIT_YOK" and res["stale"] == []
     assert all(d["stale"] is None for d in res["files"].values())
 
 
@@ -521,6 +529,9 @@ def test_deadman_bayat_dosyayi_seans_acikken_YAKALAR(monkeypatch, tmp_path):
 
     from nihai.notifier import deadman as DM
     monkeypatch.setattr(DM, "_market_open", lambda: True)
+    # Tur-131: seans-açılış kırpması (Tur-130 BULGU-130-23) GERÇEK saati okur; seans öncesi koşuda 0 dk verip
+    # bayat dosyayı gizliyordu (duvar saatine bağlı test). Açık seans varsayımıyla tutarlı: kırpma yok.
+    monkeypatch.setattr(DM, "_seans_acilisindan_dk", lambda: None)
     p = tmp_path / "predictions_log.csv"
     p.write_text("x", encoding="utf-8")
     eski = datetime.now().timestamp() - 3600 * 5
@@ -535,12 +546,16 @@ def test_deadman_grace_toleransi_uygulanir(monkeypatch, tmp_path):
 
     from nihai.notifier import deadman as DM
     monkeypatch.setattr(DM, "_market_open", lambda: True)
+    # Tur-131: seans-açılış kırpması (Tur-130 BULGU-130-23) GERÇEK saati okur; seans öncesi koşuda 0 dk verip
+    # bayat dosyayı gizliyordu (duvar saatine bağlı test). Açık seans varsayımıyla tutarlı: kırpma yok.
+    monkeypatch.setattr(DM, "_seans_acilisindan_dk", lambda: None)
     p = tmp_path / "state.json"
     p.write_text("{}", encoding="utf-8")
     eski = datetime.now().timestamp() - 60 * 35      # sınır 30 dk
     _os.utime(p, (eski, eski))
     assert DM.check(data_dir=tmp_path)["verdict"] == "BAYAT"
-    assert DM.check(grace_min=15, data_dir=tmp_path)["verdict"] == "SAGLIKLI"
+    # Tur-130: tolerans bayatlığı kaldırır; diğer canlı dosyalar YOK olduğundan hüküm EKSIK_KANIT (alarm değil, ping yok).
+    assert DM.check(grace_min=15, data_dir=tmp_path)["verdict"] == "EKSIK_KANIT"
 
 
 # ===========================================================================

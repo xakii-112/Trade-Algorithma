@@ -22,11 +22,27 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from loguru import logger
 from pydantic import BaseModel, Field
 
 from nihai.config import CONFIG, DATA_DIR, LOG_DIR
+
+
+def _bugun_et():
+    """NYSE (ET) günü. Tur-132 (BULGU-132-M21): `date.today()` makinenin yerel (TR, UTC+3) tarihidir."""
+    from nihai.data.market_calendar import now_et_naive
+    return now_et_naive().date()
+
+
+def _sonlu(v: Any, varsayilan: float = 0.0) -> float:
+    """Sonlu float; None/NaN/inf/dönüştürülemez → varsayılan (Tur-132 Y14)."""
+    import math
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return varsayilan
+    return x if math.isfinite(x) else varsayilan
 
 router = APIRouter()
 
@@ -48,6 +64,11 @@ def _safe(fn, *args, **kwargs) -> Any:
         return fn(*args, **kwargs)
     except Exception as e:  # noqa: BLE001 — bilinçli geniş yakalama (rapor katmanı)
         return {"ok": False, "error": f"{type(e).__name__}: {e}"[:220]}
+
+
+def _fail(reason: str, **extra: Any) -> dict:
+    """Doğrulama reddi (api_3b/api_quant ile aynı biçim): {'ok': False, 'reason': ...}."""
+    return {"ok": False, "reason": reason, **extra}
 
 
 def _provider():
@@ -181,7 +202,7 @@ _BRIEF_CACHE: dict[str, Any] = {"ts": 0.0, "text": None}
 
 
 @router.get("/api/ai/brief")
-def ai_brief(refresh: bool = False) -> dict:
+def ai_brief(request: Request, refresh: bool = False) -> dict:
     """`brain.daily_brief()` — günlük beyin brifi (deterministik + opsiyonel LLM).
 
     10 dakika önbellekli: brif dosya okur ve (varsa) LLM çağırır; pano her 5sn'de
@@ -190,6 +211,13 @@ def ai_brief(refresh: bool = False) -> dict:
     if not refresh and _BRIEF_CACHE["text"] is not None and (now - _BRIEF_CACHE["ts"]) < 600:
         return {"ok": True, "cached": True, "age_sec": round(now - _BRIEF_CACHE["ts"]),
                 "text": _BRIEF_CACHE["text"]}
+    # Tur-134 (BULGU-134-Y31): soğuk/bayat önbellekte brif (dosya + LLM) kimliksiz üretiliyordu.
+    from nihai.web.web_dashboard import istek_yetkili
+    if not refresh and not istek_yetkili(request):
+        if _BRIEF_CACHE["text"] is not None:
+            return {"ok": True, "cached": True, "age_sec": round(now - _BRIEF_CACHE["ts"]),
+                    "text": _BRIEF_CACHE["text"]}
+        return {"ok": False, "reason": "YETKI_GEREKLI", "error": "brif önbellekte yok; token'lı istek gerekir"}
     try:
         from nihai.ai.brain import daily_brief
         text = daily_brief()
@@ -201,11 +229,15 @@ def ai_brief(refresh: bool = False) -> dict:
 
 
 @router.get("/api/ai/learning")
-def ai_learning(tail: int = 5000) -> dict:
+def ai_learning(tail: int | None = None) -> dict:
     """Öğrenme döngüsü: Beta posterior (GLOBAL/LONG/SHORT), Brier, güvenilirlik kovaları, drift.
 
     DÜRÜST: bu bir kenar İDDİASI değil, kalibrasyon ÖLÇÜMÜdür — ~%50 taban 'öngörü gücü
-    yok' demektir."""
+    yok' demektir.
+
+    Tur-113 (BULGU-113-1): varsayılan, karar motorunun OKUDUĞU kayıtlı durumdur (gece görevi, son 20 seans). Eskiden
+    her pano ziyareti son 5.000 SATIRDAN yeniden hesaplıyordu (≈ tek seans) → panoda motorunkinden farklı bir prior
+    görünürdü. `tail` açıkça verilirse o kadar ham satırla salt-okunur önizleme kurulur."""
     out: dict[str, Any] = {"ok": True}
 
     def _state():
@@ -214,10 +246,10 @@ def ai_learning(tail: int = 5000) -> dict:
 
     def _fresh():
         from nihai.ai.learning import update_from_predictions
-        return update_from_predictions(tail_n=max(200, min(int(tail), 50000)), persist=False)
+        return update_from_predictions(tail_n=max(200, min(int(tail or 0), 50000)), persist=False)
 
-    # Salt-okunur önizleme; kalıcı öğrenme günlük harness'in sabit penceresinden gelir.
-    fresh = _safe(_fresh)
+    # Salt-okunur önizleme yalnız istenince; kalıcı öğrenme günlük harness'in seans penceresinden gelir.
+    fresh = _safe(_fresh) if tail is not None else None
     state = fresh if isinstance(fresh, dict) and fresh.get("ok") is not False else _safe(_state)
     out["state"] = state
 
@@ -359,7 +391,10 @@ def ai_registry() -> dict:
         return list(list_models(include_deprecated=True))
 
     cards = _safe(_list)
-    ab = _tail_jsonl(DATA_DIR / "ai_models_artifacts" / "ab_log.jsonl", limit=20)
+    # Tur-130 (BULGU-130-35): `registry.shadow_ab_log` `<AI_MODELS_DIR>/ab_log.jsonl`'e yazar; burası hiç yazılmayan
+    # `ai_models_artifacts/ab_log.jsonl`'i okuyordu → pano A/B tablosu KALICI boştu. Yol tek kaynaktan.
+    from nihai.ai.registry import AB_LOG_FILENAME, AI_MODELS_DIR
+    ab = _tail_jsonl(AI_MODELS_DIR / AB_LOG_FILENAME, limit=20)
     n_dep = (sum(1 for c in cards if isinstance(c, dict) and c.get("deprecated"))
              if isinstance(cards, list) else 0)
     return {"ok": True, "cards": cards, "ab_log_tail": ab,
@@ -469,7 +504,15 @@ def ai_capacity(n_features: int = 25, include_neural: bool = True) -> dict:
 
     'Kaç parametrelik model bu veri hacmine dürüst gelir?' sorusunun cevabı — az veriyle
     yüksek kapasite = ezberleme (ACI DERS #2/#5)."""
-    n_features = max(1, min(int(n_features), 512))
+    # Tur-200 (17Y-4): eskiden 1..512 arası her değer kabul edilip parametre merdiveni (nöral dahil) o boyutla
+    # yeniden kuruluyordu → anlamsız özellik sayısıyla CPU tüketimi. Yalnız gerçek şema boyutları (eski 19,
+    # 25 ve canlı FEATURE_NAMES uzunluğu) geçerli; bool (`True` = 1) tamsayı sayılmaz.
+    from nihai.signals.meta_features import FEATURE_NAMES
+
+    izinli = {19, 25, len(FEATURE_NAMES)}
+    if isinstance(n_features, bool) or int(n_features) not in izinli:
+        return _fail(f"Desteklenen n_features değerleri: {sorted(izinli)}.")
+    n_features = int(n_features)
 
     def _ladder():
         from nihai.ai.models import param_ladder_report
@@ -519,8 +562,8 @@ class PortfolioProposeRequest(BaseModel):
     symbols: list[str] = []
     lookback: int = 250
     interval: str = "1d"
-    max_weight: float = 0.30
-    kelly_fraction: float = 0.25
+    max_weight: float = Field(default=0.30, gt=0, le=1)
+    kelly_fraction: float = Field(default=0.25, gt=0, le=1)
     covariance_model: Literal["ledoit_wolf", "rmt"] = "ledoit_wolf"
     herc_clusters: int = Field(default=0, ge=0, le=20)
 
@@ -532,6 +575,8 @@ def ai_portfolio_propose(req: PortfolioProposeRequest) -> dict:
 
     KARAR-DIŞI (spec §3.10): emir/pozisyon sistemine BAĞLANMAZ, yalnız `propose()`
     çıktısını raporlar ve gölge JSONL'e yazar. Sembol verilmezse canlı watchlist kullanılır."""
+    if req.interval != "1d":       # Tur-203 (BULGU-203-28): öneri günlük bar varsayar (yıllıklandırma 252)
+        return {"ok": False, "reason": "Portföy önerisi yalnız günlük (1d) barla hesaplanır."}
     syms = [s.upper().strip() for s in (req.symbols or []) if s and s.strip()]
     if not syms:
         try:
@@ -631,6 +676,21 @@ def intel_symbol(symbol: str, interval: str = "1d") -> dict:
 
     out["iv_history"] = _safe(_iv)
 
+    # Tur-204 (BULGU-204-6): sinyal işlevleri "ÖNCEKİ GÜNLÜK BAR olay günü müydü?" diye sorar (motor:
+    # `strategy.detect_insider/detect_sentiment`). Uç son OLAYIN kendi tarihini veriyordu → aylar önceki küme alımı
+    # bugünkü LONG görünüyordu. Günlük bar yoksa sinyal ölçülemez.
+    def _onceki_gun():
+        g = _bars(sym, "1d", 30)
+        if g is None or len(g) < 2:
+            return None
+        t = g.index[-2]
+        return t.date() if hasattr(t, "date") else t
+
+    try:
+        onceki = _onceki_gun()
+    except Exception:  # noqa: BLE001
+        onceki = None
+
     # --- Insider (SEC Form 4) ADAY sinyali
     def _ins():
         from nihai.data.insider import insider_events, insider_signal
@@ -638,7 +698,7 @@ def intel_symbol(symbol: str, interval: str = "1d") -> dict:
         if ev is None or getattr(ev, "empty", True):
             return {"n_events": 0, "signal": "WAIT", "reasons": ["kayıt yok / kapalı"]}
         last_idx = ev.index[-1]
-        sig, reasons = insider_signal(ev, last_idx)
+        sig, reasons = (insider_signal(ev, onceki) if onceki is not None else ("WAIT", ["GUNLUK_BAR_YOK"]))
         return {"n_events": int(len(ev)), "last_filing": str(last_idx),
                 "signal": sig, "reasons": reasons[:4]}
 
@@ -651,25 +711,37 @@ def intel_symbol(symbol: str, interval: str = "1d") -> dict:
         if hist is None or getattr(hist, "empty", True):
             return {"n_days": 0, "signal": "WAIT", "reasons": ["geçmiş yok / kapalı"]}
         last_idx = hist.index[-1]
-        sig, reasons = sentiment_signal(hist, last_idx)
+        sig, reasons = (sentiment_signal(hist, onceki) if onceki is not None else ("WAIT", ["GUNLUK_BAR_YOK"]))
         last_row = hist.iloc[-1].to_dict()
         return {"n_days": int(len(hist)), "last_date": str(last_idx),
-                "last_score": round(float(last_row.get("score", 0.0)), 3),
+                "last_score": round(_sonlu(last_row.get("score", 0.0)), 3),
                 "signal": sig, "reasons": reasons[:4]}
 
     out["sentiment"] = _safe(_sent)
 
     # --- Piyasa yapısı (halt/LULD, SSR)
     def _struct():
-        from nihai.data.market_structure import halt_or_luld_guard, ssr_active, ssr_short_guard
+        from nihai.data.market_structure import (
+            halt_or_luld_guard,
+            onceki_seans_kapanisi,
+            ssr_active,
+            ssr_short_guard,
+        )
         if df is None or df.empty:
             return {"reason": "bar yok"}
         halted, hreason = halt_or_luld_guard(df)
-        prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else float(df["close"].iloc[-1])
-        price = float(df["close"].iloc[-1])
+        price = _sonlu(df["close"].iloc[-1])
+        if price <= 0:
+            return {"halt_or_luld": {"blocked": halted, "reason": hreason},
+                    "ssr_active": None, "ssr_short_guard": {"blocked": False, "reason": "FIYAT_GECERSIZ"}}
+        # Tur-172 (BULGU-172-2): SSR referansı ÖNCEKİ SEANSIN kapanışı (Rule 201) — gün içi aralıkta önceki bar değil.
+        prev_close = onceki_seans_kapanisi(df)
+        if prev_close is None:
+            return {"halt_or_luld": {"blocked": halted, "reason": hreason},
+                    "ssr_active": None, "ssr_short_guard": {"blocked": False, "reason": "ONCEKI_SEANS_YOK"}}
         ssr_block, ssr_reason = ssr_short_guard(prev_close, price)
         return {"halt_or_luld": {"blocked": halted, "reason": hreason},
-                "ssr_active": bool(ssr_active(prev_close, price)),
+                "ssr_active": bool(ssr_active(prev_close, price)), "ssr_prev_close": prev_close,
                 "ssr_short_guard": {"blocked": ssr_block, "reason": ssr_reason}}
 
     out["market_structure"] = _safe(_struct)
@@ -714,10 +786,8 @@ def intel_symbol(symbol: str, interval: str = "1d") -> dict:
 
     # --- Metin/takvim zekâsı (OPEX haftası, çeyrek sonu, bilanço yakınlığı)
     def _text():
-        from datetime import date
-
         from nihai.ai.text_intel import earnings_proximity, opex_week, quarter_end
-        today = date.today()
+        today = _bugun_et()                     # Tur-132 (M21): yerel TR tarihi değil, NYSE (ET) günü
         return {"opex_week": bool(opex_week(today)), "quarter_end": bool(quarter_end(today)),
                 "earnings_proximity": earnings_proximity(sym, today)}
 
@@ -739,10 +809,8 @@ def intel_macro() -> dict:
     out["snapshot"] = _safe(_snap)
 
     def _events():
-        from datetime import date
-
         from nihai.ai.text_intel import next_macro_events, opex_week, quarter_end
-        today = date.today()
+        today = _bugun_et()                     # Tur-132 (M21)
         return {"next": next_macro_events(today, n=6),
                 "opex_week": bool(opex_week(today)), "quarter_end": bool(quarter_end(today))}
 
@@ -769,11 +837,11 @@ def options_chain(symbol: str, expiry: str | None = None, limit: int = 24) -> di
         if not expiry:
             # yfinance vade listesi her zaman kronolojik gelmiyor; vadesi GEÇMİŞ bir zincir
             # DTE<0 → Greek/IV hesabını anlamsız kılar. İlk çağrıda en yakın GELECEK vadeyi seç.
-            from datetime import date as _date
             probe = prov.get_option_chain(sym, None) or {}
             exps = sorted(str(e) for e in (probe.get("all_expiries") or []))
-            today_iso = _date.today().isoformat()
-            future = [e for e in exps if e >= today_iso]
+            today_iso = _bugun_et().isoformat()     # Tur-132 (M21): TR 00:00–07:00 bir gün ilerideydi
+            # Tur-202 (BULGU-202-17): bugünkü vade varsayılan DEĞİLDİR — ATM IV ve IV Rank 0 günde ölçülemez (boş panel).
+            future = [e for e in exps if e > today_iso]
             expiry = future[0] if future else (exps[-1] if exps else None)
         chain = prov.get_option_chain(sym, expiry)
     except Exception as e:  # noqa: BLE001
@@ -784,7 +852,7 @@ def options_chain(symbol: str, expiry: str | None = None, limit: int = 24) -> di
 
     calls = chain.get("calls")
     puts = chain.get("puts")
-    under = float(chain.get("underlying_price") or 0.0)
+    under = _sonlu(chain.get("underlying_price"))   # Tur-132 (Y14): NaN dayanak ham JSON'da HTTP 500'dü
     exp = chain.get("expiry")
     out: dict[str, Any] = {"ok": True, "symbol": sym, "expiry": exp,
                            "all_expiries": chain.get("all_expiries", [])[:24],
@@ -802,13 +870,18 @@ def options_chain(symbol: str, expiry: str | None = None, limit: int = 24) -> di
     out["health"] = {"calls": _safe(_health, calls, "calls"), "puts": _safe(_health, puts, "puts")}
 
     def _atm():
+        import math as _m
+
         from nihai.data.iv_history import get_iv_rank
         from nihai.risk.options_analyzer import days_to_expiry, estimate_atm_iv
         dte = days_to_expiry(exp)
         iv = estimate_atm_iv(calls, under, dte)
-        rank = get_iv_rank(sym, iv) if iv else None
-        return {"dte": dte, "atm_iv": round(float(iv), 4) if iv else None,
-                "iv_rank": round(float(rank.iv_rank), 1) if rank else None,
+        iv_ok = iv if (iv is not None and _m.isfinite(float(iv)) and float(iv) > 0) else None
+        rank = get_iv_rank(sym, iv_ok) if iv_ok else None
+        rank_v = (round(float(rank.iv_rank), 1)
+                  if (rank and rank.iv_rank is not None and _m.isfinite(float(rank.iv_rank))) else None)
+        return {"dte": dte, "atm_iv": round(float(iv_ok), 4) if iv_ok else None,
+                "iv_rank": rank_v,
                 "iv_rank_confidence": rank.confidence if rank else None,
                 "iv_rank_n": rank.sample_size if rank else None}
 
@@ -833,8 +906,10 @@ def options_chain(symbol: str, expiry: str | None = None, limit: int = 24) -> di
         mid = None
         if calls is not None and not calls.empty and under > 0:
             row = calls.iloc[(calls["strike"] - under).abs().argsort().iloc[0]]
-            k = float(row["strike"])
-            mid = float(row.get("mid") or 0) or None
+            k = _sonlu(row.get("strike"))
+            bid, ask = _sonlu(row.get("bid")), _sonlu(row.get("ask"))
+            mid_v = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else _sonlu(row.get("lastPrice"))
+            mid = mid_v if mid_v > 0 else None
         else:
             k = 0.0
         ee = early_exercise_risk(option_type="c", strike=k, underlying=float(under),
@@ -849,24 +924,32 @@ def options_chain(symbol: str, expiry: str | None = None, limit: int = 24) -> di
         from nihai.risk.options_analyzer import compute_greeks, days_to_expiry, is_pin_risk
         dte = days_to_expiry(exp)
         t_years = max(dte, 0) / 365.0
+        if dte == 0:
+            # Tur-202 (BULGU-202-17): vade günü T = 31 saniye sayılıyordu (ATM SPY: IV %836, theta −2.740 $/gün) →
+            # kapanışa kalan gerçek süre (`/api/quant/flow` ile aynı kaynak).
+            from nihai.web.api_quant import _expiry_years
+            t_years = _expiry_years(str(exp)) or 0.0
         # ATM'ye en yakın `limit` strike (uçtaki ilgisiz strike'ları gösterme)
         d = df.copy()
         d["_dist"] = (d["strike"] - under).abs()
         d = d.nsmallest(max(4, min(int(limit), 60)), "_dist").sort_values("strike")
         rows = []
         for _, r in d.iterrows():
-            strike = float(r.get("strike", 0.0))
-            bid, ask = float(r.get("bid", 0.0) or 0), float(r.get("ask", 0.0) or 0)
-            mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else float(r.get("lastPrice", 0.0) or 0)
+            # Tur-132 (BULGU-132-Y14, Gemini 5. denetim): `float('nan') or 0` → nan (NaN doğruluk değeri True). Tek
+            # satırdaki NaN openInterest/volume `int(nan)` ValueError ile TÜM calls/puts tablosunu siliyor, NaN
+            # bid/ask/lastPrice/IV ham JSON'da HTTP 500 veriyordu. Sonlu olmayan alan 0 (ölçülmedi) sayılır.
+            strike = _sonlu(r.get("strike"))
+            bid, ask = _sonlu(r.get("bid")), _sonlu(r.get("ask"))
+            mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else _sonlu(r.get("lastPrice"))
             g = compute_greeks(option_type=("c" if kind == "calls" else "p"),
                                S=under, K=strike, T=max(t_years, 1e-6),
-                               market_price=mid if mid > 0 else None)
+                               market_price=mid if mid > 0 else None) if t_years > 0 else None
             rows.append({
                 "strike": round(strike, 2), "bid": round(bid, 2), "ask": round(ask, 2),
                 "mid": round(mid, 2),
-                "oi": int(r.get("openInterest", 0) or 0),
-                "volume": int(r.get("volume", 0) or 0),
-                "iv": round(float(r.get("impliedVolatility", 0.0) or 0), 4),
+                "oi": int(_sonlu(r.get("openInterest"))),
+                "volume": int(_sonlu(r.get("volume"))),
+                "iv": round(_sonlu(r.get("impliedVolatility")), 4),
                 "delta": round(g.delta, 3) if g else None,
                 "gamma": round(g.gamma, 4) if g else None,
                 "theta": round(g.theta, 3) if g else None,
@@ -916,6 +999,12 @@ def tools_position_size(req: SizeRequest) -> dict:
 
     Motor bu hesabı her sinyalde yapıyordu ama operatör panodan SORAMIYORDU. SİNYAL-ONLY:
     emir göndermez, yalnız kaç adet ve niçin sorusunu yanıtlar."""
+    # Tur-130 (BULGU-130-17): NaN/inf kapıyı geçiyordu (`nan <= 0` False); confidence/p_win NaN → min/max ile
+    # sessizce 1,0 olurdu.
+    import math as _m
+    sayilar = [req.entry, req.stop, req.confidence] + ([req.p_win] if req.p_win is not None else [])
+    if not all(_m.isfinite(float(v)) for v in sayilar):
+        return {"ok": False, "reason": "entry/stop/confidence/p_win sonlu sayı olmalı."}
     if req.entry <= 0 or req.stop <= 0 or abs(req.entry - req.stop) < 1e-9:
         return {"ok": False, "reason": "entry/stop geçersiz (pozitif ve farklı olmalı)."}
 
@@ -924,18 +1013,29 @@ def tools_position_size(req: SizeRequest) -> dict:
     from nihai.execution.state import StateStore
     from nihai.risk.risk_manager import RiskManager
 
+    # Tur-130 (BULGU-130-22): rejim için SPY barları AĞDAN — eskiden PORTFOLIO_LOCK altında çekiliyordu (ana döngü
+    # bekliyordu). Artık kilit DIŞINDA; kilit yalnız portföy okuma + boyutlama için. Canlı bağlam (aynı süreçteki ana
+    # döngünün portföyü) varsa bayat disk kopyası yerine O okunur.
+    def _regime_hesapla():
+        from nihai.signals.market_regime import compute_regime
+        r = compute_regime(_bars("SPY", "1d", 220))
+        return float(r.multiplier), r.regime
+
+    rejim_sonuc = _safe(_regime_hesapla)
     with PORTFOLIO_LOCK:
-        store = StateStore()
-        portfolio = store.load_or_init(INITIAL_EQUITY)
+        from nihai.web import web_dashboard as _wd
+        if _wd._CANLI:
+            store = _wd._CANLI["store"]
+            portfolio = store.portfolio
+        else:
+            store = StateStore()
+            portfolio = store.load_or_init(INITIAL_EQUITY)
         rm = RiskManager(portfolio)
-
-        def _regime():
-            from nihai.signals.market_regime import compute_regime
-            r = compute_regime(_bars("SPY", "1d", 220))
-            rm.regime_multiplier, rm.regime_label = float(r.multiplier), r.regime
-            return {"regime": r.regime, "multiplier": round(float(r.multiplier), 3)}
-
-        regime = _safe(_regime)
+        if isinstance(rejim_sonuc, tuple):
+            rm.regime_multiplier, rm.regime_label = rejim_sonuc
+            regime = {"regime": rejim_sonuc[1], "multiplier": round(rejim_sonuc[0], 3)}
+        else:
+            regime = rejim_sonuc
 
         conf = float(req.confidence)
         prob_mult = None
@@ -985,12 +1085,17 @@ def indicators_extended(symbol: str, interval: str = "1h") -> dict:
 
     def _last(s) -> float | None:
         try:
-            v = float(s.dropna().iloc[-1])
+            v = float(s.iloc[-1])          # Tur-204: dropna() eski barın değerini bugünkü oy yapıyordu
             return None if (np.isnan(v) or np.isinf(v)) else round(v, 4)
         except Exception:  # noqa: BLE001
             return None
 
-    price = float(close.iloc[-1])
+    price = _sonlu(close.iloc[-1])
+    if price <= 0:
+        valid_c = close[np.isfinite(close.to_numpy(dtype=float)) & (close.to_numpy(dtype=float) > 0)]
+        if valid_c.empty:
+            return {"ok": False, "symbol": sym, "reason": "son kapanış geçersiz"}
+        price = float(valid_c.iloc[-1])
     rows: list[dict] = []
 
     def add(name: str, value, note: str = "", signal: str | None = None):
@@ -1093,7 +1198,10 @@ def system_health() -> dict:
 
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=2) as ex:
-        f_web = ex.submit(_port, WEB_HOST or "127.0.0.1", int(WEB_PORT))
+        # Tur-132 (BULGU-132-M18): WEB_HOST=0.0.0.0 (tüm arayüzler) bir BAĞLANMA adresi değildir — Windows'ta
+        # create_connection(("0.0.0.0", p)) WinError 10049 verip panel ayaktayken up=False raporluyordu.
+        _web_host = "127.0.0.1" if (WEB_HOST or "").strip() in ("", "0.0.0.0", "::") else WEB_HOST
+        f_web = ex.submit(_port, _web_host, int(WEB_PORT))
         f_hub = ex.submit(_port, "127.0.0.1", hub_port)
         services = {
             "web_panel": {"port": WEB_PORT, "up": f_web.result()},
@@ -1186,6 +1294,15 @@ def system_health() -> dict:
         d["dosya"] = str(audit_chain.CHAIN_PATH)
         return d
 
+    def _config_uyarilari():
+        from nihai.config import validate_config
+        hatalar, uyarilar = validate_config()
+        return {"hatalar": list(hatalar), "uyarilar": list(uyarilar)}
+
+    def _risk_frenleri():
+        from nihai.config import risk_freni_durumu
+        return risk_freni_durumu()
+
     env_flags = {k: (os.getenv(k, "") or "—") for k in
                  ("META_GATE", "PREDICT_TRACK", "AI_DECISION_MODE", "DATA_PROVIDER",
                   "ACTIVE_STRATEGY", "OPTION_MODE", "SHADOW_BRIDGE", "AI_LIVE_MODE",
@@ -1198,11 +1315,15 @@ def system_health() -> dict:
             "predict_service": _safe(_pred_service), "coverage": _safe(_cov),
             "bridges": _safe(_bridges), "universe": _safe(_universe),
             "audit_chain": _safe(_zincir),
+            # Tur-147 (BULGU-147-1): canlı yeni-giriş frenlerinin durumu (Madde 10/20) — tek kaynak `config.risk_freni_durumu`.
+            "risk_frenleri": _safe(_risk_frenleri),
+            # Tur-148 (BULGU-148-1): `validate_config` uyarıları yalnız süreç başlangıç log'undaydı (Tur-147 kardeşi).
+            "config_uyarilari": _safe(_config_uyarilari),
             "env": env_flags, "api_keys_present": keys}
 
 
 @router.get("/api/system/daily-summary")
-def system_daily_summary(rebuild: bool = False) -> dict:
+def system_daily_summary(request: Request, rebuild: bool = False) -> dict:
     """Günlük sistem-sağlığı ÖZETİ (`nihai/notifier/daily_summary.py`). Karar VERMEZ, özetler.
 
     Varsayılan: son üretilmiş özeti (data/daily_summary_last.txt) okur — ucuz.
@@ -1215,6 +1336,10 @@ def system_daily_summary(rebuild: bool = False) -> dict:
                     "text": path.read_text(encoding="utf-8")}
         except Exception:  # noqa: BLE001
             pass
+    # Tur-134 (BULGU-134-Y31): özet dosyası yoksa taze toplama (dosya IO + port yoklaması) kimliksiz koşuyordu.
+    from nihai.web.web_dashboard import istek_yetkili
+    if not rebuild and not istek_yetkili(request):
+        return {"ok": False, "reason": "YETKI_GEREKLI", "error": "özet dosyası yok; token'lı ?rebuild=1 gerekir"}
 
     def _build():
         from nihai.notifier.daily_summary import build_summary, collect

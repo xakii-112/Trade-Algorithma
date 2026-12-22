@@ -321,7 +321,7 @@ def _kur(monkeypatch):
     monkeypatch.setattr(main, "halt_or_luld_guard", lambda df: (False, ""))
     monkeypatch.setattr(main, "get_sector", lambda s: "Technology")
     monkeypatch.setattr(main, "log_block", lambda code, msg="": kayit.blok.append(code))
-    monkeypatch.setattr(main, "log_signal", lambda sig, accepted, extra="": kayit.sinyal.append(
+    monkeypatch.setattr(main, "log_signal", lambda sig, accepted, extra="", zincir=True: kayit.sinyal.append(
         (sig.action.value, accepted, extra)))
     monkeypatch.setattr(main, "log_decision", lambda *a, **k: None)
     monkeypatch.setattr(main, "filter_liquid_chain", lambda df, **k: SimpleNamespace(

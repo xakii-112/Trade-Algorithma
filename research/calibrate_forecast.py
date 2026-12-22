@@ -72,6 +72,19 @@ from typing import Any
 import numpy as np
 
 T_ESIK = 1.645          # tek-yönlü ~%95 — adaptive_calibration / harness ile AYNI eşik
+
+
+def _t_esik(test_gun: int) -> float:
+    """Tur-131 (BULGU-131-Y6, Gemini 4. denetim): gün-kümeli t'nin serbestlik derecesi `test_gun − 1`dir; normal
+    1,645 eşiği MIN_TEST_GUN=5'te (df=4) gerçek yanlış-pozitifi %8,8'e çıkarıyordu (t₀,₉₅ = 2,132). Student-t
+    kritik değeri kullanılır; df büyüdükçe 1,645'e yakınsar (32 günde 1,696). scipy yoksa eski eşik."""
+    if test_gun < 2:
+        return math.inf
+    try:
+        from scipy import stats
+        return float(stats.t.ppf(0.95, df=int(test_gun) - 1))
+    except Exception:  # pragma: no cover - scipy kurulu
+        return T_ESIK
 ISINMA_GUN = 3          # yalnız fit; asla puanlanmaz
 MIN_TEST_GUN = 5        # bundan az test gününde kümeli t'ye güvenilmez → kapı geçilmez
 IZGARA = tuple(i / 20 for i in range(21))   # yayınlanan eğrinin güven ızgarası (0..1)
@@ -106,7 +119,7 @@ def canli_ciftler(rows: list[dict], kip: str, interval: str,
             conf, px, fwd = float(c), float(r["price"]), float(r["fwd_price"])  # type: ignore[arg-type]
         except (TypeError, ValueError, KeyError):
             continue
-        if not (math.isfinite(conf) and px > 0 and fwd > 0):
+        if not (math.isfinite(conf) and math.isfinite(px) and math.isfinite(fwd) and px > 0 and fwd > 0):
             continue
         s = 1.0 if d == "+" else -1.0
         out.append((str(r.get("logged_at") or "")[:10], conf, 1 if s * (fwd - px) > 0 else 0))
@@ -123,6 +136,8 @@ def _gun_kumeli_t(fark: np.ndarray, kume: np.ndarray) -> float | None:
     n = fark.size
     if n < 2:
         return None
+    if not np.all(np.isfinite(fark)):
+        return None
     m = float(fark.mean())
     _, inv = np.unique(kume, return_inverse=True)
     g = int(inv.max()) + 1
@@ -130,7 +145,10 @@ def _gun_kumeli_t(fark: np.ndarray, kume: np.ndarray) -> float | None:
         return None
     u = np.bincount(inv, weights=fark - m, minlength=g)
     var = float((u ** 2).sum()) / (n * n) * g / (g - 1)
-    return m / math.sqrt(var) if var > 0 else None
+    scale = max(float(np.max(np.abs(fark))), 1e-300)
+    se = math.sqrt(var) if (math.isfinite(var) and var > 0.0) else 0.0
+    # Tur-161 (11Y-1): ikili yuvarlama artığı se (~1e-17) sıfır-varyans sayılır
+    return m / se if se > 1e-12 * scale else None
 
 
 def _egri(pairs: list[tuple[float, int]]) -> list[list[float]] | None:
@@ -174,12 +192,14 @@ def yuruyen_kapi(ciftler: list[tuple[str, float, int]], *, isinma_gun: int = ISI
     n = len(fark)
     test_gun = len(set(kume))
     t = _gun_kumeli_t(np.asarray(fark, dtype=float), np.asarray(kume)) if n else None
-    gecti = bool(test_gun >= min_test_gun and t is not None and t < -T_ESIK)
+    gecti = bool(test_gun >= min_test_gun and t is not None and t < -_t_esik(test_gun))
+    esik_v = _t_esik(test_gun)
     return {"gecti": gecti, "test_gun": test_gun, "n_test": n,
             "brier_model": round(bm / n, 5) if n else None,
             "brier_taban": round(bt / n, 5) if n else None,
             "fark": round((bm - bt) / n, 6) if n else None,
-            "gun_t": round(t, 2) if t is not None else None, "esik": -T_ESIK}
+            "gun_t": round(t, 2) if t is not None else None,
+            "esik": (-round(esik_v, 4) if math.isfinite(esik_v) else None)}
 
 
 def kalibre_et(rows: list[dict], *, kip: str, interval: str, horizon: int) -> dict[str, Any]:
@@ -235,10 +255,12 @@ def bant_satirlari(rows: list[dict], interval: str, horizon: int) -> list[Satir]
             a = float(r.get("atr_pct") or "nan")
         except (TypeError, ValueError, KeyError):
             continue
-        if not (bc > 0 and fwd > 0 and math.isfinite(a) and a > 0):
+        if not (math.isfinite(bc) and math.isfinite(fwd) and bc > 0 and fwd > 0 and math.isfinite(a) and a > 0):
             continue
-        out.append((str(r.get("logged_at") or "")[:10], str(r["symbol"]),
-                    (fwd - bc) / bc * 100.0, a))
+        ret_p = (fwd - bc) / bc * 100.0
+        if not math.isfinite(ret_p):
+            continue
+        out.append((str(r.get("logged_at") or "")[:10], str(r["symbol"]), ret_p, a))
     return out
 
 
@@ -344,18 +366,20 @@ def _yuruyen_ozeti(y: dict[str, list], min_test_gun: int) -> dict[str, Any]:
     n = fark.size
     test_gun = len(set(y["kume"]))
     t = _gun_kumeli_t(fark, np.asarray(y["kume"])) if n else None
-    gecti = bool(test_gun >= min_test_gun and t is not None and t < -T_ESIK)
+    gecti = bool(test_gun >= min_test_gun and t is not None and t < -_t_esik(test_gun))
     sembol_kaps: dict[str, list[float]] = defaultdict(list)
     for s, k in zip(y["sym"], y["icinde"], strict=True):
         sembol_kaps[s].append(k)
     sk = [float(np.mean(v)) for v in sembol_kaps.values()]
+    esik_v = _t_esik(test_gun)
     return {"gecti": gecti, "test_gun": test_gun, "n_test": n,
             "kapsama": round(float(np.mean(y["icinde"])), 4) if n else None,
             "sembol_kapsama_min_max": [round(min(sk), 3), round(max(sk), 3)] if sk else None,
             "tipik_alti_pay": round(float(np.mean(y["alti"])), 4) if n else None,
             "skor_model_bps": round(float(np.sum(y["sm"])) / n * 100, 2) if n else None,
             "skor_kosulsuz_bps": round(float(np.sum(y["su"])) / n * 100, 2) if n else None,
-            "gun_t": round(t, 2) if t is not None else None, "esik": -T_ESIK}
+            "gun_t": round(t, 2) if t is not None else None,
+            "esik": (-round(esik_v, 4) if math.isfinite(esik_v) else None)}
 
 
 def _eslestir(taban: dict[str, list], aday: dict[str, list], min_test_gun: int,
@@ -368,9 +392,11 @@ def _eslestir(taban: dict[str, list], aday: dict[str, list], min_test_gun: int,
     fark = np.asarray(aday["sm"], dtype=float) - np.asarray(taban["sm"], dtype=float)
     test_gun = len(set(taban["kume"]))
     t = _gun_kumeli_t(fark, np.asarray(taban["kume"])) if fark.size else None
-    return {"gecti": bool(test_gun >= min_test_gun and t is not None and t < -T_ESIK),
+    esik_v = _t_esik(test_gun)
+    return {"gecti": bool(test_gun >= min_test_gun and t is not None and t < -_t_esik(test_gun)),
             "fark_bps": round(float(fark.mean()) * 100, 3) if fark.size else None,
-            "gun_t": round(t, 2) if t is not None else None, "esik": -T_ESIK,
+            "gun_t": round(t, 2) if t is not None else None,
+            "esik": (-round(esik_v, 4) if math.isfinite(esik_v) else None),
             "gunluk_secim": dict(Counter(str(v) for v in secim))}
 
 
@@ -442,7 +468,11 @@ def barlardan_bant_satirlari(rows: list[dict], interval: str, horizon: int, *,
     os.environ["ALPACA_HIST_ADJUSTMENT"] = "raw"
     try:
         for sym, rs in sorted(by_sym.items()):
-            gunler = sorted(str(r.get("logged_at") or "")[:10] for r in rs)
+            # Tur-131 (BULGU-131-Y6): tek boş `logged_at` sıralamada başa geçip `fromisoformat("")` hatasıyla sembolün
+            # TÜM geçmişini sessizce atıyordu. Boş damga pencere sınırına katılmaz.
+            gunler = sorted(g for g in (str(r.get("logged_at") or "")[:10] for r in rs) if g)
+            if not gunler:
+                continue
             try:
                 bas = (date.fromisoformat(gunler[0]) - timedelta(days=5)).isoformat()
                 son = (date.fromisoformat(gunler[-1]) + timedelta(days=4)).isoformat()
@@ -459,13 +489,16 @@ def barlardan_bant_satirlari(rows: list[dict], interval: str, horizon: int, *,
                 if pos is None:
                     continue
                 bc = float(kapanis[pos])           # çapa: karar barının kapanışı (servisle aynı)
-                if not (bc > 0 and np.isfinite(av[pos]) and av[pos] > 0):
+                if not (math.isfinite(bc) and bc > 0 and np.isfinite(av[pos]) and av[pos] > 0):
                     continue
                 fwd = _forward_price(df, pmap, r["bar_ts"], horizon, interval)
-                if fwd is None or not fwd > 0:
+                if fwd is None or not (math.isfinite(fwd) and fwd > 0):
                     continue
-                out.append((str(r.get("logged_at") or "")[:10], sym,
-                            (fwd - bc) / bc * 100.0, float(av[pos]) / bc * 100.0))
+                ret_p = (fwd - bc) / bc * 100.0
+                atr_p = float(av[pos]) / bc * 100.0
+                if not (math.isfinite(ret_p) and math.isfinite(atr_p)):
+                    continue
+                out.append((str(r.get("logged_at") or "")[:10], sym, ret_p, atr_p))
     finally:
         if eski is None:
             os.environ.pop("ALPACA_HIST_ADJUSTMENT", None)
@@ -492,9 +525,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="atr_pct'siz eski satırları Alpaca IEX barlarından yeniden kur (önyükleme)")
     args = ap.parse_args(argv)
 
-    import csv
-    with open(args.log, encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
+    from nihai.defter_arsivi import csv_satirlari
+    rows = csv_satirlari(Path(args.log))      # Tur-198: tüm geçmiş = aylık arşiv + canlı defter (arşiv yoksa yalnız dosya)
     kip = args.kip or _yon_kipi()
     try:
         sonuc = kalibre_et(rows, kip=kip, interval=args.interval, horizon=args.horizon)
@@ -502,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[kalibrasyon] YAZILMADI: {e}")
         return 1
     from nihai.atomic_io import atomic_write_text
-    atomic_write_text(Path(args.out), json.dumps(sonuc, ensure_ascii=False, indent=2))
+    atomic_write_text(Path(args.out), json.dumps(sonuc, ensure_ascii=False, indent=2, allow_nan=False))
 
     m, k = sonuc["meta"], sonuc["meta"]["yuruyen"]
     print(f"Kalibrasyon: kip={kip} interval={m['interval']} ufuk={m['horizon']} · "
@@ -531,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Aralık: YAZILMADI — {len(satirlar)} satır, yürüyen değerlendirme için < {MIN_TEST_GUN} "
               f"test günü (hüküm yok; mevcut {Path(args.bant_out).name} KORUNDU)")
         return 0
-    atomic_write_text(Path(args.bant_out), json.dumps(bant, ensure_ascii=False, indent=2))
+    atomic_write_text(Path(args.bant_out), json.dumps(bant, ensure_ascii=False, indent=2, allow_nan=False))
     bm, by = bant["meta"], bant["meta"]["yuruyen"]
     print(f"Aralık ({bm['kaynak']}): {bm['samples']} satır / {bm['gun']} gün · yürüyen {by['test_gun']} "
           f"test günü, n={by['n_test']} · kapsama %{by['kapsama'] * 100:.1f} (hedef %80; sembol "

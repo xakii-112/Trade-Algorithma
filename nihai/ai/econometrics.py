@@ -309,7 +309,10 @@ def figarch_fit(returns: ArrayLike, *, trunc: int = 1000) -> dict | None:
     return {"omega": omega_s * var0, "d": d, "beta": beta, "phi": phi, "loglik": float(loglik),
             "aic": float(8 - 2 * loglik), "bic": float(4 * np.log(len(arr)) - 2 * loglik),
             "n": len(arr), "trunc": int(trunc), "sinirda": {"d_sifir": d < 1e-7, "d_bir": d > 1 - 1e-7},
-            "kisit_ihlali": violation, "lambda_toplam": float(_figarch_weights(d, beta, phi, trunc).sum()),
+            # Tur-128 (BULGU-128-50): λ(L) = C(L)/(1 − βL) — toplanan C(L) katsayıları değil λ_k'lardır (C(1) = 1 − β
+            # olduğundan eski değer (1 − β) çarpanıyla düşük raporlanıyordu; d > 0'da λ(1) → 1).
+            "kisit_ihlali": violation,
+            "lambda_toplam": float(lfilter([1.0], [1.0, -beta], _figarch_weights(d, beta, phi, trunc)).sum()),
             "last_sigma2": float(sigma2[-1]), "uncond_var": None,
             "uncond_neden": "FIGARCH'ta d>0 iken koşulsuz varyans tanımsız (λ(1)=1)",
             "garch11": {"loglik": None if garch is None else garch["loglik"],

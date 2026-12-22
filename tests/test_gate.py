@@ -15,6 +15,8 @@ def _passing_backtest() -> dict:
         "win_rate": gate.MIN_WIN_RATE + 0.10,
         "expectancy": gate.MIN_EXPECTANCY + 0.50,
         "max_drawdown_pct": gate.MAX_DRAWDOWN_PCT - 5.0,
+        # Tur-127: kapı fail-closed — Monte Carlo ölçülmemişse MC_RUIN_LOW geçmez; referans onu taşır.
+        "monte_carlo": {"ruin_probability": 0.0},
     }
 
 
@@ -57,10 +59,16 @@ def test_missing_keys_use_safe_defaults_and_block():
     assert {"MIN_TRADES", "MIN_WIN_RATE", "POSITIVE_EXPECTANCY", "MAX_DRAWDOWN"} <= names
 
 
-def test_monte_carlo_absent_omits_ruin_check():
-    rep = gate.evaluate_backtest_dict(_passing_backtest())
-    assert all(c.name != "MC_RUIN_LOW" for c in rep.checks)
-    assert len(rep.checks) == 4
+def test_monte_carlo_absent_fails_closed():
+    """Tur-127 (BULGU-127-33): eskiden MC yokken kontrol sessizce ATLANIYOR ve kapı PASS veriyordu
+    (`test_monte_carlo_absent_omits_ruin_check`). Ölçülmeyen iflas olasılığı canlıya geçişi onaylamaz."""
+    r = _passing_backtest()
+    r.pop("monte_carlo")
+    rep = gate.evaluate_backtest_dict(r)
+    assert rep.passed is False
+    mc = next(c for c in rep.checks if c.name == "MC_RUIN_LOW")
+    assert mc.passed is False and "ölçülmedi" in mc.detail
+    assert len(rep.checks) == 5
 
 
 def test_monte_carlo_high_ruin_blocks():
@@ -107,8 +115,12 @@ def test_parity_within_tolerance_passes():
     bt = 1.00
     pp = bt * (1 + gate.PARITY_TOLERANCE_PCT / 2)
     rep = gate.evaluate_parity({"expectancy": bt, "win_rate": 0.5},
-                               {"expectancy": pp, "win_rate": 0.5})
+                               {"expectancy": pp, "win_rate": 0.5, "trades_count": 40})
     assert rep.passed is True
+    # Tur-203: paper örneklemi küçükse ya da bildirilmemişse uyum HÜKMÜ verilemez
+    for ek in ({"trades_count": 29}, {}):
+        assert gate.evaluate_parity({"expectancy": bt, "win_rate": 0.5},
+                                    {"expectancy": pp, "win_rate": 0.5, **ek}).passed is False
 
 
 def test_parity_beyond_tolerance_fails():

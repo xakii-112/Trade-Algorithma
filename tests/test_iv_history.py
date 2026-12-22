@@ -17,7 +17,7 @@ def _isolate_dir(tmp_path, monkeypatch):
 
 
 def _write(symbol, ivs):
-    df = pd.DataFrame({"date": [f"2026-01-{i+1:02d}" for i in range(len(ivs))], "iv": ivs})
+    df = pd.DataFrame({"date": pd.bdate_range("2026-01-01", periods=len(ivs)).strftime("%Y-%m-%d"), "iv": ivs})
     df.to_csv(ivh.IV_HIST_DIR / f"{symbol}.csv", index=False)
 
 

@@ -30,7 +30,7 @@ canlı servisler 7 Temmuz'dan beri KAPALI · forward-kanıt: 20.010 çözülmü�
 > boşluğunun kök nedeni (uykuda kaçan 23:30 tetiği + 30dk görev-limiti kill'i) → limit 4sa +
 > 12:00 yedek tetik + yarım-koşu tespiti · watchdog kayıtları: yeni görev oluşturma bu makinede
 > yükseltisiz REDDEDİLİYOR (0x80070005) → `tur13-servis-devri.ps1` (**18:24'te UAC onayıyla
-> KOŞULDU — devir TAMAM**: görevler interactive Running, hub+kayıtçı Kagan'da güncel kodla)
+> KOŞULDU — devir TAMAM**: görevler interactive Running, hub+kayıtçı kullanıcı'da güncel kodla)
 > · hub/kayıtçı/predict-watchdog'un 07-10'dan kalma SYSTEM ZOMBİLERİ olarak çalıştığı ve
 > yükseltisiz oturuma görünmediği anlaşıldı (Tur-12 "kapalı/kayıtsız" teşhisi muhtemelen bu
 > körlük). AI-0 kabulü YİNE verilemedi (3 günlük boşluk); izleme 07-17'den yeniden. +22 test

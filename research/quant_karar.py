@@ -153,10 +153,17 @@ def simule(O: np.ndarray, Cl: np.ndarray, t0: int, isl: list[dict], E0: float, s
     acik: dict | None = None
     devir = maruz = 0.0
     for t in range(t0 + 1, n):
+        if not math.isfinite(eq) or eq <= 0.0:
+            acik, u, eq = None, 0.0, 0.0
+            E[t - t0] = 0.0
+            continue
         pnl = 0.0
         if acik is None and t in giris:
             acik = giris[t]
-            u = u_g = acik["u"] * eq / acik["E"]          # motorun risk-tabanlı boyutu özkaynakla ölçeklenir
+            if acik["E"] > 0:
+                u = u_g = acik["u"] * eq / acik["E"]      # motorun risk-tabanlı boyutu özkaynakla ölçeklenir
+            else:
+                u = u_g = 0.0
             s_g = float(sig[t - 1]) if sig is not None else 0.0
             if acik["b"] == t:                            # motor giriş barında çıkış denetlemez; savunma
                 raise AssertionError("giriş barında çıkış")
@@ -167,16 +174,20 @@ def simule(O: np.ndarray, Cl: np.ndarray, t0: int, isl: list[dict], E0: float, s
                 acik, u = None, 0.0
             else:
                 yeni = u
-                if sig is not None and s_g > 0 and np.isfinite(sig[t - 1]) and sig[t - 1] > 0:
-                    hedef = min(u_g * s_g / float(sig[t - 1]), tavan * eq / Cl[t - 1])
-                    if abs(hedef / u - 1.0) > bant:
+                if (sig is not None and s_g > 0 and u > 0
+                        and np.isfinite(sig[t - 1]) and sig[t - 1] > 0 and Cl[t - 1] > 0):
+                    hedef = max(0.0, min(u_g * s_g / float(sig[t - 1]), tavan * eq / Cl[t - 1]))
+                    if math.isfinite(hedef) and abs(hedef / u - 1.0) > bant:
                         yeni = hedef
                 m = maliyet * abs(yeni - u) * O[t]
                 devir += abs(yeni - u) * O[t] / eq
                 pnl = u * (O[t] - isaret) + yeni * (Cl[t] - O[t]) - m
                 u, isaret = yeni, Cl[t]
         eq += pnl
-        maruz += u * Cl[t] / eq if eq > 0 else 0.0
+        if not math.isfinite(eq) or eq <= 0.0:
+            eq = 0.0
+            acik, u = None, 0.0
+        maruz += u * Cl[t] / eq if (eq > 0 and Cl[t] > 0) else 0.0
         E[t - t0] = eq
     return {"E": E, "devir_gunluk": devir / max(n - t0 - 1, 1), "maruziyet": maruz / max(n - t0 - 1, 1)}
 
@@ -194,6 +205,16 @@ def sigma_serisi(df: pd.DataFrame, kol: dict) -> np.ndarray:
 # ---------------------------------------------------------------------------------------------------
 # Motor aşaması
 # ---------------------------------------------------------------------------------------------------
+def _getiri_seri(E: np.ndarray, idx: pd.DatetimeIndex) -> pd.Series:
+    prev = E[:-1]
+    nxt = E[1:]
+    ok = np.isfinite(prev) & np.isfinite(nxt) & (prev > 0.0)
+    ret = np.zeros_like(nxt, dtype=float)
+    np.divide(nxt, prev, out=ret, where=ok)
+    ret = np.where(ok & np.isfinite(ret), ret - 1.0, 0.0)
+    return pd.Series(ret, index=idx)
+
+
 def _dosya(piyasa: str, sym: str) -> Path:
     return SONUC_DIR / QK.dosya(piyasa, sym, "k99_").name
 
@@ -226,10 +247,10 @@ def enstruman_kos(arg: tuple[str, str]) -> str:
             vy = simule(O, Cl, t0, isl, E0, sig, bant=KARAR["bant"], maliyet=C.maliyet_orani(),
                         tavan=KARAR["f_tavan"] or math.inf)
             idx = d.index[t0 + 1:]
-            r_sab = pd.Series(sab["E"][1:] / sab["E"][:-1] - 1.0, index=idx)
+            r_sab = _getiri_seri(sab["E"], idx)
             out["kos"][f"{ad}_{pen}"] = {
                 "motor": motor, "sabit": r_sab,
-                "vy": pd.Series(vy["E"][1:] / vy["E"][:-1] - 1.0, index=idx),
+                "vy": _getiri_seri(vy["E"], idx),
                 "parite": float(np.nanmax(np.abs(r_sab.to_numpy() - motor.reindex(idx).to_numpy()))) if len(idx) else 0.0,
                 "islem": len(isl), "f_giris": [x["u"] * x["F"] / x["E"] for x in isl],
                 "devir": {"sabit": sab["devir_gunluk"], "vy": vy["devir_gunluk"]},
@@ -249,14 +270,19 @@ def sharpe_fark(a: pd.Series, b: pd.Series, gun: int) -> dict:
     x, y = a.loc[ortak].to_numpy(float), b.loc[ortak].to_numpy(float)
     m = np.isfinite(x) & np.isfinite(y)
     x, y = x[m], y[m]
-    if x.size < 60 or x.std() == 0 or y.std() == 0:
+    if x.size < 60:
         return {"ds": None, "z": None, "se": None, "n": int(x.size)}
-    sa, sb = x.mean() / x.std(ddof=1), y.mean() / y.std(ddof=1)
+    mx, my = float(x.mean()), float(y.mean())
+    sx, sy = float(x.std(ddof=1)), float(y.std(ddof=1))
+    if (not all(math.isfinite(val) for val in (mx, my, sx, sy))
+            or sx <= 1e-12 * max(1.0, abs(mx)) or sy <= 1e-12 * max(1.0, abs(my))):
+        return {"ds": None, "z": None, "se": None, "n": int(x.size)}
+    sa, sb = mx / sx, my / sy
     rho = float(np.corrcoef(x, y)[0, 1])
     v = (2 - 2 * rho + 0.5 * (sa ** 2 + sb ** 2 - 2 * sa * sb * rho ** 2)) / x.size
     ds = round(float((sa - sb) * math.sqrt(gun)), 4)
-    if v <= 0:
-        return {"ds": ds, "z": None, "se": None, "n": int(x.size)}
+    if not (math.isfinite(rho) and math.isfinite(v) and v > 0 and math.isfinite(ds)):
+        return {"ds": ds if math.isfinite(ds) else None, "z": None, "se": None, "n": int(x.size)}
     return {"ds": ds, "z": round(float((sa - sb) / math.sqrt(v)), 3), "se": float(math.sqrt(v * gun)),
             "rho": round(rho, 4), "n": int(x.size)}
 
@@ -280,12 +306,16 @@ def korelasyon_toplami(farklar: dict[str, pd.Series], min_ortak: int = 250) -> t
 def birlesik_z(zler: dict[str, float | None], farklar: dict[str, pd.Series]) -> dict:
     """Korelasyon düzeltmeli Stouffer: Z = Σ z_k / √(Σ_jk R_jk). Bağımsızlıkta R = I (klasik Stouffer); ortak
     sembol taşıyan ya da aynı faktöre bağlı piyasalar pozitif korelasyonla ETKİN sayıyı düşürür."""
-    kull = {k: z for k, z in zler.items() if z is not None and k in farklar}
+    kull = {
+        k: float(z)
+        for k, z in zler.items()
+        if z is not None and not isinstance(z, bool) and math.isfinite(float(z)) and k in farklar
+    }
     if len(kull) < 2:
         return {"z": None, "n": len(kull)}
     ad, S = korelasyon_toplami({k: farklar[k] for k in kull})
-    if S <= 0:
-        return {"z": None, "n": len(ad), "S": round(S, 3)}
+    if not math.isfinite(S) or S <= 0:
+        return {"z": None, "n": len(ad), "S": round(S, 3) if math.isfinite(S) else None}
     return {"z": round(float(sum(kull[k] for k in ad) / math.sqrt(S)), 3), "n": len(ad), "S": round(S, 3),
             "etkin_n": round(len(ad) ** 2 / S, 2)}
 

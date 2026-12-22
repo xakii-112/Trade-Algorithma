@@ -34,11 +34,14 @@ sayar ve sonda bir kez birleştirir: O(okunan bayt). Çıktı BİREBİR aynıdı
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 _RETRIES = 6
 
@@ -48,6 +51,16 @@ _RETRIES = 6
 # DAHA FAZLA satır getirebilir ve fazlası sondaki `[-n:]` dilimiyle atılır.
 _TAIL_CHUNK_MIN = 1 << 14      # 16 KB
 _TAIL_CHUNK_MAX = 1 << 20      # 1 MB
+_BOSLUK_SIL = b" \t\r\x0b\x0c"   # bytes.strip()'in sildiği ASCII boşluklar (\n hariç)
+_NL_KOS = re.compile(rb"\n+")
+
+
+def _dolu_say(seg: bytes) -> int:
+    """`sum(1 for p in seg.split(b"\n") if p.strip())` ile AYNI sayı, ara liste kurmadan (Tur-131)."""
+    t = _NL_KOS.sub(b"\n", seg.translate(None, _BOSLUK_SIL))
+    if not t:
+        return 0
+    return t.count(b"\n") + 1 - t.startswith(b"\n") - t.endswith(b"\n")
 
 
 def tek_yazar_kilidi(yol: Path):
@@ -78,7 +91,7 @@ def tmp_path(dst: Path) -> Path:
     return dst.with_suffix(f"{dst.suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
 
 
-def tail_lines(path: Path, n: int) -> list[str]:
+def tail_lines(path: Path, n: int, *, hata_firlat: bool = False) -> list[str]:
     """Dosyanın SON n boş-olmayan satırı (sondan bloklar okuyarak; devasa logda ucuz).
 
     Dosya sondan geriye doğru bloklar hâlinde okunur; en az n+1 satır sonu biriktiğinde
@@ -93,7 +106,13 @@ def tail_lines(path: Path, n: int) -> list[str]:
     `n <= 0` → `[]`. Eski kopyalarda bu dal SESSİZ KUSURLUYDU: `lst[-0:]` Python'da `lst[0:]`
     demektir, yani "sıfır satır iste" TÜM okunan bloğu geri veriyordu ve satır sayısı BLOK
     BOYUTUNA bağlıydı (8 KB'de 70, 256 KB'de 1693) — tanımsız davranış. `AI_REASONER_PRED_TAIL=0`
-    ile tetiklenebilirdi."""
+    ile tetiklenebilirdi.
+
+    Tur-130 (BULGU-130-60): durma ölçütü HAM satır sonu sayısıydı ama dönüş BOŞ satırları atıyordu → sonda/arada
+    boş satır biriken dosyada (CRLF çift satırlı log, sonda 20.000 boş satır) n'den az ya da HİÇ satır dönüyordu.
+    Artık okuma, (yarım ilk satırı hariç tutacak kadar) n'den FAZLA boş-olmayan satır birikene dek sürer.
+    `hata_firlat=True`: okuma hatası `[]` ile YUTULMAZ, OSError yükselir (zincir gibi "boş" ile "okunamadı"yı ayırt
+    etmesi gereken çağıranlar için — BULGU-130-20)."""
     if n <= 0:
         return []
     chunks: list[bytes] = []
@@ -102,8 +121,15 @@ def tail_lines(path: Path, n: int) -> list[str]:
             f.seek(0, 2)
             pos = f.tell()
             newlines = 0
+            # Tur-131 (BULGU-131-B3, Gemini 4. denetim): eski döngü `newlines > n` olduktan sonra HER parçada
+            # tüm tamponu birleştirip yeniden bölüyordu → boş-satır yoğun dosyada O(N²) (20 MB boş satır: 11 sn).
+            # Artık her parça BİR KEZ sayılır: tamamlanmış satırlar `dolu`da, en soldaki (henüz bitmemiş) parça
+            # `sol_dolu`da. Kırılma koşulu eskisiyle AYNI yüklem (`newlines > n` ve tüm tampondaki dolu > n) →
+            # aynı parçada durur, çıktı bit-denk.
+            dolu = 0
+            sol_dolu = False
             step_size = _TAIL_CHUNK_MIN
-            while pos > 0 and newlines <= n:
+            while pos > 0:
                 step = min(step_size, pos)
                 pos -= step
                 f.seek(pos)
@@ -111,10 +137,87 @@ def tail_lines(path: Path, n: int) -> list[str]:
                 newlines += chunk.count(b"\n")
                 chunks.append(chunk)
                 step_size = min(step_size * 2, _TAIL_CHUNK_MAX)
+                i1 = chunk.find(b"\n")
+                if i1 < 0:
+                    sol_dolu = sol_dolu or bool(chunk.strip())
+                else:
+                    i2 = chunk.rfind(b"\n")
+                    if sol_dolu or chunk[i2 + 1:].strip():
+                        dolu += 1
+                    if i2 > i1:
+                        dolu += _dolu_say(chunk[i1 + 1:i2])
+                    sol_dolu = bool(chunk[:i1].strip())
+                if newlines > n and dolu + sol_dolu > n:
+                    break
     except OSError:
+        if hata_firlat:
+            raise
         return []
     data = b"".join(reversed(chunks))
     return [p.decode("utf-8", "replace") for p in data.split(b"\n") if p.strip()][-n:]
+
+
+class DosyaKilitZamanAsimi(OSError):
+    """`dosya_kilidi` süresinde alınamadı."""
+
+
+class dosya_kilidi:  # noqa: N801 — bağlam yöneticisi, fonksiyon gibi kullanılır
+    """SÜREÇLER ARASI münhasır kilit (Tur-130, BULGU-130-20): `<yol>.lock` dosyasının ilk baytı Windows'ta
+    `msvcrt.locking(LK_NBLCK)`, POSIX'te `fcntl.flock(LOCK_EX|LOCK_NB)` ile kilitlenir; alınamazsa `bekle` saniyeye
+    dek kısa aralıklarla yeniden denenir, sonra `DosyaKilitZamanAsimi`. Aynı thread'den iç içe kullanılmaz (yeniden
+    girişli DEĞİL — çağıran süreç-içi kilidi ayrıca tutar)."""
+
+    def __init__(self, yol: Path, bekle: float = 10.0) -> None:
+        if isinstance(bekle, bool):
+            raise ValueError(f"geçersiz bekleme süresi: {bekle!r}")
+        b = float(bekle)
+        if not (math.isfinite(b) and b >= 0.0):
+            raise ValueError(f"geçersiz bekleme süresi: {bekle!r}")
+        self.yol = Path(str(yol) + ".lock")
+        self.bekle = b
+        self._fh: Any = None
+
+    def __enter__(self) -> dosya_kilidi:
+        self.yol.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.yol, "a+b")  # noqa: SIM115 — __exit__ kapatır
+        son = time.monotonic() + self.bekle
+        try:
+            while True:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= son:
+                        raise DosyaKilitZamanAsimi(f"kilit alınamadı: {self.yol}") from None
+                    time.sleep(0.02)
+        except BaseException:
+            fh.close()
+            raise
+        self._fh = fh
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        fh, self._fh = self._fh, None
+        if fh is None:
+            return
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            fh.close()
 
 
 def atomic_replace(tmp: Path, dst: Path, *, retries: int = _RETRIES) -> None:
@@ -125,12 +228,13 @@ def atomic_replace(tmp: Path, dst: Path, *, retries: int = _RETRIES) -> None:
     istisna YÜKSELİR — veri sessizce kaybolmaz. Kalıcı hatada tmp'yi çağıran temizlemeli
     (`atomic_write_text` bunu yapar)."""
     delay = 0.1
-    for attempt in range(retries):
+    deneme = max(1, int(retries))   # Tur-130 (BULGU-130-60): retries=0 döngüye hiç girmiyor, dst sessizce ESKİ kalıyordu
+    for attempt in range(deneme):
         try:
             os.replace(tmp, dst)
             return
         except OSError:
-            if attempt == retries - 1:
+            if attempt == deneme - 1:
                 raise
             time.sleep(delay)
             delay *= 2
@@ -145,9 +249,18 @@ def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8",
     yarım tmp SİLİNİR (ad yazana özel olduğundan kimse onu üzerine yazmayacak)."""
     tmp = tmp_path(path)
     try:
-        tmp.write_text(text, encoding=encoding, newline=newline)
+        # Tur-130 (BULGU-130-60): os.replace öncesi fsync YOKTU → güç kesintisinde dosya sistemi adı yeni (henüz diske
+        # inmemiş) içeriğe bağlayıp 0 baytlık state.json bırakabilirdi. Ayrıca yalnız OSError'da temizlik yapılıyordu
+        # (UnicodeEncodeError/KeyboardInterrupt .tmp sızdırıyordu) → her istisnada temizlenir.
+        with open(tmp, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass       # fsync desteklemeyen dosya sistemi — atomiklik yine os.replace'te
         atomic_replace(tmp, path, retries=retries)
-    except OSError:
+    except BaseException:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:

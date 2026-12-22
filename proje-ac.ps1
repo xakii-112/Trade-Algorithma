@@ -43,6 +43,9 @@ function Start-Svc([string]$label, [string[]]$moduleArgs, [int]$port, [string]$o
     $env:__PYVENV_LAUNCHER__ = $venvPy
     # Tur-106 (BULGU-106-19): Start-Process yonlendirmesi err.log'u SIFIRLAR; asili/coken surecin
     # stderr'i (uvicorn kapanisi, Traceback) tek kanittir. 2026-10-02 23:39 asili hub'in nedeni boyle silindi.
+    # Tur-188 (BULGU-188-4): .prev.log dolu ise once zaman damgali arsive (son 10 tutulur); 14.12'de iki
+    # baslatma art arda gelince olen surecin stderr'i tek .prev yuvasinda ezildi (olum nedeni kayboldu).
+    if ((Test-Path $errLog) -and (Get-Item $errLog).Length -gt 0 -and (Test-Path ($errLog -replace '\.log$', '.prev.log'))) { Move-Item -LiteralPath ($errLog -replace '\.log$', '.prev.log') -Destination ($errLog -replace '\.log$', ('.prev.' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.log')) -Force -ErrorAction SilentlyContinue; Get-ChildItem -Path ($errLog -replace '\.log$', '.prev.*.log') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 10 | Remove-Item -Force -ErrorAction SilentlyContinue }
     if ((Test-Path $errLog) -and (Get-Item $errLog).Length -gt 0) { Move-Item -LiteralPath $errLog -Destination ($errLog -replace '\.log$', '.prev.log') -Force -ErrorAction SilentlyContinue }
     $proc = Start-Process -FilePath $basePy -ArgumentList $moduleArgs `
         -WorkingDirectory $PSScriptRoot -PassThru -WindowStyle Hidden `

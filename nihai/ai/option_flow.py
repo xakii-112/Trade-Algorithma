@@ -100,7 +100,7 @@ def _valid(side: dict[str, np.ndarray] | None, field: str) -> tuple[np.ndarray, 
         return None
     k = np.asarray(side["strike"], dtype=float)
     v = np.asarray(side[field], dtype=float)
-    m = np.isfinite(k) & np.isfinite(v) & (k > 0)
+    m = np.isfinite(k) & np.isfinite(v) & (k > 0) & (v >= 0)
     if not np.any(m):
         return None
     return k[m], v[m]
@@ -112,15 +112,18 @@ def bs_gamma_vec(s: float, strikes: ArrayLike, t: float, r: float,
 
     Skaler eşdeğerlik `tests/test_tur57_akis_ve_veri.py`'de kilitlidir: formül iki yerde
     yaşıyor, parite testi olmadan biri sessizce kayar."""
+    if any(isinstance(x, bool) for x in (s, t, r)):
+        return None
     try:
         sf, tf, rf = float(s), float(t), float(r)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     k = np.asarray(strikes, dtype=float).reshape(-1)
     sig = np.asarray(sigma, dtype=float).reshape(-1)
     if sig.size == 1 and k.size > 1:
         sig = np.repeat(sig, k.size)
-    if k.size != sig.size or k.size == 0 or not math.isfinite(sf) or sf <= 0 or tf <= 0:
+    if (k.size != sig.size or k.size == 0 or not math.isfinite(sf) or sf <= 0
+            or not math.isfinite(tf) or tf <= 0 or not math.isfinite(rf)):
         return None
     out = np.full(k.size, np.nan)
     ok = np.isfinite(k) & np.isfinite(sig) & (k > 0) & (sig > 0)
@@ -157,7 +160,7 @@ def _prepare_side(obj: object, spot: float, t: float, r: float) -> _Side | None:
         return None
     k = np.asarray(side["strike"], dtype=float)
     oi = np.asarray(side["oi"], dtype=float)
-    m = np.isfinite(k) & np.isfinite(oi) & (k > 0)
+    m = np.isfinite(k) & np.isfinite(oi) & (k > 0) & (oi >= 0)
     if not np.any(m):
         return None
     k, oi = k[m], oi[m]
@@ -195,6 +198,8 @@ def dealer_gamma_exposure(calls: object, puts: object, spot: float, t: float,
     `n_oi_eksik`/`n_gamma_eksik` ile sayılır. IV geçerliyse gamma yeniden fiyatlanır,
     değilse ölçülmüş zincir gamması kullanılır. OI taşıyan tüm satırlar IV ile
     fiyatlanamıyorsa gamma flip ölçülemez. Verilen bir tarafta hiç gamma/IV ölçümü yoksa → None."""
+    if any(isinstance(x, bool) for x in (spot, t, r, contract_size, grid, span)):
+        return None
     try:
         sf, tf, rf = float(spot), float(t), float(r)
         cs, grid, span = int(contract_size), int(grid), float(span)
@@ -209,7 +214,7 @@ def dealer_gamma_exposure(calls: object, puts: object, spot: float, t: float,
         if side is None:
             continue
         valid_k = np.isfinite(side["strike"]) & (side["strike"] > 0)
-        oi_ok = np.isfinite(side["oi"]) if "oi" in side else np.zeros(valid_k.size, dtype=bool)
+        oi_ok = (np.isfinite(side["oi"]) & (side["oi"] >= 0)) if "oi" in side else np.zeros(valid_k.size, dtype=bool)
         if np.any(valid_k) and not np.any(valid_k & oi_ok):
             return None
         n_oi_eksik += int(np.count_nonzero(valid_k & ~oi_ok))
@@ -238,6 +243,8 @@ def dealer_gamma_exposure(calls: object, puts: object, spot: float, t: float,
     per_call = _by_strike(c, +1.0, strikes)
     per_put = _by_strike(p, -1.0, strikes)
     net_curve = per_call + per_put
+    if not (np.all(np.isfinite(per_call)) and np.all(np.isfinite(per_put)) and np.all(np.isfinite(net_curve))):
+        return None
 
     def _net_at(s_try: float) -> float:
         tot = 0.0
@@ -257,15 +264,24 @@ def dealer_gamma_exposure(calls: object, puts: object, spot: float, t: float,
     # Sabit gamma'yı spot boyunca taşımak bir gamma-flip ÖLÇÜMÜ değildir.
     if all(side is None or (side.iv is not None and np.all(np.isfinite(side.iv) & (side.iv > 0)))
            for side in (c, p)) and np.any(grid_net != 0):
-        cross = np.where(np.signbit(grid_net[:-1]) != np.signbit(grid_net[1:]))[0]
-        for i in cross:
+        # Tur-128 (BULGU-128-85): GERÇEK işaret değişimi. `signbit` sıfıra değip aynı tarafa dönen eğride (−0/+0) sahte
+        # flip veriyordu. Zıt işaretli komşu aralıklarda kök aranır; tam sıfır ızgara noktası yalnız iki yanı zıtsa kök.
+        sg = np.sign(grid_net)
+        for i in np.flatnonzero(sg[:-1] * sg[1:] < 0):
             try:
                 roots.append(float(brentq(_net_at, float(grid_s[i]), float(grid_s[i + 1]), xtol=1e-10)))
             except (ValueError, RuntimeError):
                 continue
+        for i in np.flatnonzero(sg == 0):
+            sol = sg[:i][sg[:i] != 0]
+            sag = sg[i + 1:][sg[i + 1:] != 0]
+            if sol.size and sag.size and sol[-1] != sag[0]:
+                roots.append(float(grid_s[i]))
     flip = min(roots, key=lambda value: abs(value - sf)) if roots else None
 
     net_now = float(np.nansum(net_curve))
+    if not math.isfinite(net_now):
+        return None
     sources = {s.source for s in (c, p) if s is not None and np.any(np.isfinite(s.gamma))}
     return {
         "strikes": strikes,
@@ -304,6 +320,9 @@ def put_call_ratio(calls: object, puts: object) -> dict | None:
             out["measured"][field] = False
             continue
         cs, ps = float(np.nansum(cv[1])), float(np.nansum(pv[1]))
+        if not (math.isfinite(cs) and math.isfinite(ps)):
+            out["measured"][field] = False
+            continue
         out[f"{field}_call"], out[f"{field}_put"] = cs, ps
         out["measured"][field] = True
         out["oi_pcr" if field == "oi" else "volume_pcr"] = (ps / cs) if cs > 0 else None
@@ -332,6 +351,8 @@ def max_pain(calls: object, puts: object) -> dict | None:
             tot += float(np.nansum(np.maximum(s - c[0], 0.0) * c[1]))
         if p is not None:
             tot += float(np.nansum(np.maximum(p[0] - s, 0.0) * p[1]))
+        if not math.isfinite(tot):
+            return None
         pain[i] = tot
     j = int(np.argmin(pain))
     return {"max_pain": float(ks[j]), "strikes": ks, "pain": pain,
@@ -346,6 +367,14 @@ def unusual_activity(calls: object, puts: object, min_volume: float = 50.0,
     Hacim VE OI kolonu BİRLİKTE gerekir; yalnız biri varsa oran hesaplanamaz → None
     (Alpaca OPRA anlık zincirinde hacim yoktur, yfinance zincirinde ikisi de vardır).
     `ratio` vol/OI eşiği, `min_volume` gürültü tabanı."""
+    if any(isinstance(x, bool) for x in (min_volume, ratio, top)):
+        return None
+    try:
+        mv, rt_esik, top_n = float(min_volume), float(ratio), int(top)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(mv) and math.isfinite(rt_esik)) or mv < 0 or rt_esik <= 0 or top_n < 1:
+        return None
     rows: list[dict] = []
     olculebilir = False
     for label, obj in (("call", calls), ("put", puts)):
@@ -354,18 +383,20 @@ def unusual_activity(calls: object, puts: object, min_volume: float = 50.0,
             continue
         olculebilir = True
         k, v, o = side["strike"], side["volume"], side["oi"]
-        m = np.isfinite(k) & np.isfinite(v) & np.isfinite(o) & (k > 0) & (v >= float(min_volume))
+        m = np.isfinite(k) & np.isfinite(v) & np.isfinite(o) & (k > 0) & (v >= 0) & (o >= 0) & (v >= mv)
         with np.errstate(divide="ignore", invalid="ignore"):
             rt = np.where(o > 0, v / np.where(o > 0, o, 1.0), np.inf)
-        for i in np.where(m & (rt >= float(ratio)))[0]:
+        for i in np.where(m & (rt >= rt_esik))[0]:
             rows.append({"kind": label, "strike": float(k[i]), "volume": float(v[i]),
                          "oi": float(o[i]),
                          "vol_oi": float(rt[i]) if np.isfinite(rt[i]) else None})
     if not olculebilir:
         return None
-    rows.sort(key=lambda d: (d["vol_oi"] is None, -(d["vol_oi"] or 0.0)))
-    return {"rows": rows[: max(1, int(top))], "n_hit": len(rows),
-            "min_volume": float(min_volume), "ratio": float(ratio)}
+    # Tur-131 (BULGU-131-O5, Gemini 4. denetim): OI=0 (hacim/OI = ∞) sıralamanın en ALTINA düşüyordu; sonsuz oran
+    # en üstte, kendi içinde hacme göre.
+    rows.sort(key=lambda d: (d["vol_oi"] is not None, -(d["vol_oi"] or 0.0), -d["volume"]))
+    return {"rows": rows[:top_n], "n_hit": len(rows),
+            "min_volume": mv, "ratio": rt_esik}
 
 
 def dealer_vanna_charm(calls: object, puts: object, spot: float, t: float,
@@ -379,6 +410,8 @@ def dealer_vanna_charm(calls: object, puts: object, spot: float, t: float,
     parite testi ikisini kilitler. Hiç ölçülebilir satır yoksa ya da verilen bir tarafın
     geçerli strike'ları hiç ölçülemiyorsa → None. Kısmi olarak IV/OI'si eksik satırlar
     `n_eksik` ile sayılır, toplama girmez."""
+    if any(isinstance(x, bool) for x in (spot, t, r, contract_size)):
+        return None
     try:
         sf, tf, rf = float(spot), float(t), float(r)
         cs = int(contract_size)
@@ -416,9 +449,13 @@ def dealer_vanna_charm(calls: object, puts: object, spot: float, t: float,
         used += int(np.count_nonzero(m))
     if used == 0:
         return None
+    v_pt = tot_vanna * 0.01 * sf
+    c_day = tot_charm / 365.0 * sf
+    if not all(math.isfinite(v) for v in (tot_vanna, tot_charm, v_pt, c_day)):
+        return None  # Tur-161 (11O-4): dev OI toplamında inf−inf = NaN sızmaz
     return {"vanna_exposure": tot_vanna, "charm_exposure": tot_charm,
-            "vanna_per_vol_pt": tot_vanna * 0.01 * sf,
-            "charm_per_day": tot_charm / 365.0 * sf,
+            "vanna_per_vol_pt": v_pt,
+            "charm_per_day": c_day,
             "n_contracts": used, "n_eksik": n_eksik, "dealer_convention": "call_long_put_short"}
 
 
@@ -429,6 +466,8 @@ def dealer_hedging_clock(calls: object, puts: object, spot: float, t: float, r: 
     Spot/OI sabit, IV değişimi çağıranın senaryosudur. Her saatin başında Greeks
     yeniden ölçülür. Vade sonrası satır yok; eksik IV/OI ile akış uydurulmaz.
     """
+    if any(isinstance(x, bool) for x in (spot, t, r, hours, iv_change_per_hour)):
+        return None
     try:
         sf, tf, rf, change = float(spot), float(t), float(r), float(iv_change_per_hour)
         if int(hours) != hours or not 1 <= hours <= 24:

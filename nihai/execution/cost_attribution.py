@@ -39,6 +39,9 @@ def implementation_shortfall(*, side: str, quantity: float, filled_quantity: flo
     """
     if side not in ("BUY", "SELL"):
         return None
+    if any(isinstance(v, bool) for v in (quantity, filled_quantity, multiplier,
+                                          signal_price, decision_price, fill_price, benchmark_price, fees)):
+        return None
     try:
         q, filled, mult = float(quantity), float(filled_quantity), float(multiplier)
         prices = [None if v is None else float(v)
@@ -91,7 +94,7 @@ def cost_summary(records: Iterable[Mapping], previous: Mapping | None = None) ->
         result["records"] += 1
         for key in COST_FIELDS:
             value = record.get(key)
-            if value is None:
+            if value is None or isinstance(value, bool):
                 continue
             try:
                 total = (result.get(key) or 0.0) + float(value)
@@ -114,8 +117,8 @@ def read_costs(path: Path, *, orders: bool = False) -> dict:
                     values = {k: float(row[k]) if (row.get(k) or "").strip() else None
                               for k in ("signal_price", "decision_price", "fill_price", "fees", "benchmark_price")}
                     record = implementation_shortfall(
-                        side=row["side"], quantity=float(row["quantity"]),
-                        filled_quantity=float(row["filled_quantity"]),
+                        side=row.get("side") or "", quantity=float(row.get("quantity") or ""),
+                        filled_quantity=float(row.get("filled_quantity") or ""),
                         multiplier=float(row.get("multiplier") or 1), **values)
                     if record is None:  # CLI sınırı: kullanıcı dosyasındaki bozuk satır ADIYLA bildirilir
                         raise ValueError("geçersiz yön, miktar, fiyat veya ücret")

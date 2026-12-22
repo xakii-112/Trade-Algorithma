@@ -122,14 +122,16 @@ def lppls_fit(log_prices: ArrayLike, n_starts: int = 12,
     <30 gözlem / sabit seri / hiçbir başlangıç yakınsamazsa → None.
     """
     y = _clean_1d(log_prices, 30)
-    if y is None or float(np.std(y)) <= 0.0:
+    if y is None or float(np.std(y)) <= 1e-12 * max(1.0, abs(float(np.mean(y)))):
         return None
     n = y.size
     t = np.arange(n, dtype=float)
-    rng = np.random.default_rng(seed)
+    if isinstance(seed, bool) or isinstance(n_starts, bool):
+        return None
     try:
+        rng = np.random.default_rng(seed)
         ns = max(1, int(n_starts))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
     def _sse(p: np.ndarray) -> float:
@@ -177,7 +179,27 @@ def lppls_fit(log_prices: ArrayLike, n_starts: int = 12,
         "filter_pass": bool(LPPLS_M_RANGE[0] <= m <= LPPLS_M_RANGE[1]
                             and LPPLS_OMEGA_RANGE[0] <= omega <= LPPLS_OMEGA_RANGE[1]
                             and beta[1] < 0.0),
+        "sinirda": lppls_sinirda(float(tc), float(m), float(omega), n),
     }
+
+
+def lppls_sinirda(t_c: float, m: float, omega: float, n: int, tol: float = 1e-3) -> list[str]:
+    """Optimizasyon SINIRINA yapışmış parametre adları (Tur-123, BULGU-123-1).
+
+    `lppls_fit`in L-BFGS-B sınırları m ve ω için `filter_pass` aralığının TA KENDİSİDİR → sınıra
+    yapışmış bir uyum filtreyi kendiliğinden "geçer". Ölçüldü (250 barlık saf rastgele yürüyüş,
+    120 tohum): filtre %74,2'sinde geçiyor, geçenlerin %88,8'inde en az bir parametre sınırda.
+    Sınırdaki değer bir tahmin değil kısıttır (Tur-49); okuyan taraf bunu `filter_pass`ten AYRI
+    görmelidir. `t_c` sınırı [n, 1,5n]'dir."""
+    out: list[str] = []
+    for ad, deger, (lo, hi) in (("m", m, LPPLS_M_RANGE), ("omega", omega, LPPLS_OMEGA_RANGE),
+                                ("t_c", t_c, (float(n), 1.5 * float(n)))):
+        if not np.isfinite(deger):
+            continue
+        pay = tol * (hi - lo)
+        if deger <= lo + pay or deger >= hi - pay:
+            out.append(ad)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -265,11 +287,16 @@ def hilbert_spectrum(imf: ArrayLike) -> dict | None:
     genlik = np.abs(z)
     faz = np.unwrap(np.angle(z))
     frek = np.diff(faz) / (2.0 * math.pi)
+    if not (np.all(np.isfinite(genlik)) and np.all(np.isfinite(faz)) and np.all(np.isfinite(frek))):
+        return None
+    mean_freq = float(np.mean(frek))
+    if not math.isfinite(mean_freq):
+        return None
     return {
         "amplitude": genlik,
         "phase": faz,
         "inst_freq": frek,
-        "mean_freq": float(np.mean(frek)),
+        "mean_freq": mean_freq,
         "n": int(v.size),
     }
 
@@ -319,8 +346,11 @@ def transfer_entropy(source: ArrayLike, target: ArrayLike, bins: int = 6,
     kx, ky = _kodla(x), _kodla(y)
 
     def _te(a: np.ndarray, b: np.ndarray) -> float:
-        """T_{a→b}: a'nın geçmişi b'nin geleceğine ne katıyor."""
-        b1, b0, a0 = b[lg:], b[:-lg], a[:-lg]
+        """T_{a→b}(lag) = I(b_{t+lag}; a_t | b_{t+lag−1}): a'nın lag önceki değeri, b'nin KENDİ hemen
+        önceki değeri bilinirken b'ye ne katıyor (Wibral ve ark. 2013 gecikme-duyarlı TE). Tur-127
+        (BULGU-127-28): lag>1'de koşul eskiden b_t idi (b'nin lag önceki değeri) → b'nin aradaki kendi
+        bilgisi (b_{t+1..t+lag−1}) koşullanmıyor, a ile ortak otokorelasyon "akış" sayılıyordu. lag=1'de özdeş."""
+        b1, b0, a0 = b[lg:], b[lg - 1:-1], a[:-lg]
         p3 = _ortak_hist(np.vstack([b1, b0, a0]), (nb, nb, nb))
         p_b0a0 = p3.sum(axis=0)
         p_b1b0 = p3.sum(axis=2)
@@ -470,11 +500,15 @@ def cusum_filter(x: ArrayLike, threshold: float | None = None) -> dict | None:
     if threshold is None:
         h = float(np.std(d, ddof=1)) if d.size > 1 else 0.0
     else:
+        if isinstance(threshold, bool):
+            return None
         try:
             h = float(threshold)
         except (TypeError, ValueError):
             return None
-    if not np.isfinite(h) or h <= 0.0:
+    mad_d = float(np.mean(np.abs(d)))
+    # Tur-166 (12O-8): doğrusal rampada np.diff yuvarlama artığı std≈1e-16 ile sahte tüm-bar olayı üretiyordu.
+    if not np.isfinite(h) or h <= 0.0 or (threshold is None and h <= 1e-12 * mad_d):
         return None
     sp = sn = 0.0
     olaylar: list[int] = []
@@ -557,7 +591,9 @@ def percolation_profile(corr: ArrayLike,
     return {
         "thresholds": esikler,
         "giant_share": paylar,
-        "critical_threshold": float(esikler[kidx]),
+        # Tur-128 (BULGU-128-51): fark[k] = pay[k+1] − pay[k] → sıçrama esikler[k+1]'e İNİLDİĞİNDE olur; eskiden
+        # sıçramadan ÖNCEKİ (ağın hâlâ kopuk olduğu) eşik raporlanıyordu.
+        "critical_threshold": float(esikler[kidx + 1]) if fark.size else float(esikler[0]),
         "jump": float(fark[kidx]) if fark.size else 0.0,
         "n_assets": n,
     }
@@ -660,7 +696,9 @@ def wavelet_denoise(x: ArrayLike, levels: int = 3,
 def _var_ols(y: np.ndarray, p: int) -> tuple[list[np.ndarray], np.ndarray] | None:
     """VAR(p) EKK: Φ₁..Φ_p katsayıları + artık kovaryansı Σ."""
     T, k = y.shape
-    if T <= p * k + k + 1:
+    # Tur-128 (BULGU-128-52): artık kovaryansının paydası T − p − (1 + p·k); eskiden koruma p ile k yer değiştirmiş
+    # (p > k'de dof = 0 → sıfıra bölme, dof < 0 → NEGATİF tanımlı kovaryans).
+    if T <= p * k + p + 1:
         return None
     Y = y[p:]
     X = np.column_stack([np.ones(T - p)] + [y[p - i - 1: T - i - 1] for i in range(p)])

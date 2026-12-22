@@ -37,7 +37,12 @@ def compute_regime(bench_df: pd.DataFrame | None, *, vix: float | None = None) -
     if bench_df is None or bench_df.empty or "close" not in bench_df.columns:
         return RegimeResult("NEUTRAL", cfg.neutral_mult, "veri yok → NEUTRAL")
 
-    c = bench_df["close"].dropna()
+    # Tur-166 (12Y-14): `dropna` ±inf'i ve sıfır/negatif kapanışı geçiriyordu — inf SMA'yı inf yapıp rejimi
+    # rastgele dala, 0 kapanış `price/ref` ile sahte getiriye itiyordu. Yalnız sonlu-POZİTİF kapanış ölçümdür
+    # (`regime_multiplier_series` ile aynı kural → backtest paritesi korunur).
+    c = pd.to_numeric(bench_df["close"], errors="coerce")
+    c_arr = c.to_numpy(dtype=float)
+    c = c[np.isfinite(c_arr) & (c_arr > 0.0)]
     if len(c) < cfg.sma_long + 1:
         return RegimeResult("NEUTRAL", cfg.neutral_mult,
                             f"yetersiz veri ({len(c)}<{cfg.sma_long}) → NEUTRAL")
@@ -49,8 +54,15 @@ def compute_regime(bench_df: pd.DataFrame | None, *, vix: float | None = None) -
     ref = float(c.iloc[-1 - n]) if len(c) > n else float(c.iloc[0])
     recent_ret = (price / ref - 1.0) * 100.0 if ref > 0 else 0.0
 
-    vix_high = vix is not None and cfg.vix_high > 0 and vix >= cfg.vix_high
-    vix_calm = vix is not None and cfg.vix_low > 0 and vix < cfg.vix_low
+    vix_val = (
+        float(vix)
+        if vix is not None and not isinstance(vix, bool)
+        and isinstance(vix, (int, float, np.integer, np.floating))
+        and np.isfinite(float(vix)) and float(vix) > 0.0
+        else None
+    )
+    vix_high = vix_val is not None and cfg.vix_high > 0 and vix_val >= cfg.vix_high
+    vix_calm = vix_val is not None and cfg.vix_low > 0 and vix_val < cfg.vix_low
 
     # DEFENSIVE: trend kırık VEYA sert düşüş VEYA panik VIX
     if price < sma_long or recent_ret < cfg.defensive_return_pct or vix_high:
@@ -59,15 +71,15 @@ def compute_regime(bench_df: pd.DataFrame | None, *, vix: float | None = None) -
             why.append(f"fiyat<SMA{cfg.sma_long}")
         if recent_ret < cfg.defensive_return_pct:
             why.append(f"{n}bar getiri {recent_ret:+.1f}%")
-        if vix_high:
-            why.append(f"VIX {vix:.0f}≥{cfg.vix_high:.0f}")
+        if vix_high and vix_val is not None:
+            why.append(f"VIX {vix_val:.0f}≥{cfg.vix_high:.0f}")
         return RegimeResult("DEFENSIVE", cfg.defensive_mult, "DEFENSIVE: " + ", ".join(why))
 
     # BULLISH: SMA dizilimi yukarı + pozitif momentum + panik yok
     if price > sma_long and sma_short > sma_long and recent_ret > 0 and not vix_high:
         tag = "BULLISH: trend yukarı, momentum +"
-        if vix_calm:
-            tag += f", VIX {vix:.0f}<{cfg.vix_low:.0f}"
+        if vix_calm and vix_val is not None:
+            tag += f", VIX {vix_val:.0f}<{cfg.vix_low:.0f}"
         return RegimeResult("BULLISH", cfg.bullish_mult, tag)
 
     return RegimeResult("NEUTRAL", cfg.neutral_mult, "NEUTRAL: karışık sinyaller")
@@ -111,18 +123,27 @@ def beta_vs_benchmark(sym_close, bench_close, *, window: int = 60,
     **None DÖNMESİ bir kusur değil sözleşmedir** (Tur-31/Tur-34: ölçüm yokluğu ölçüm gibi
     sunulmaz). 1.0 uydurmak portföy beta maruziyetini sessizce "piyasa kadar" gösterirdi;
     çağıran ölçülmemiş pozisyonları AYRI sayar."""
+    if isinstance(window, bool) or isinstance(min_obs, bool) or window < 2 or min_obs < 2:
+        return None
     try:
         a = pd.Series(sym_close).astype(float).dropna()
         b = pd.Series(bench_close).astype(float).dropna()
     except (TypeError, ValueError):
         return None
+    # Tur-128 (BULGU-128-22): sıfır/negatif fiyat bir VERİ HATASIdır, 1e-12'ye kırpmak ±%3200 log getiri uydurup
+    # özdeş iki seride beta 61,5 veriyordu → eksik sayılır. Yinelenen damgada `loc[common]` iki seriyi farklı
+    # uzunlukta döndürüp yayınlama hatası veriyordu → son değer tutulur.
+    a = a[np.isfinite(a) & (a > 0) & ~a.index.duplicated(keep="last")].sort_index()
+    b = b[np.isfinite(b) & (b > 0) & ~b.index.duplicated(keep="last")].sort_index()
     if a.empty or b.empty:
         return None
-    common = a.index.intersection(b.index)
+    # Tur-132 (BULGU-132-Y24, Gemini 5. denetim): `intersection` sıralamaz → sırasız seride `np.diff` ardışık OLMAYAN
+    # günlerden getiri çıkarıp betayı 1,988 yerine 1,697 veriyordu. İki seri ve kesişim kronolojik.
+    common = a.index.intersection(b.index).sort_values()
     if len(common) < min_obs + 1:
         return None
-    ra = np.diff(np.log(np.clip(a.loc[common].to_numpy(dtype=float), 1e-12, None)))
-    rb = np.diff(np.log(np.clip(b.loc[common].to_numpy(dtype=float), 1e-12, None)))
+    ra = np.diff(np.log(a.loc[common].to_numpy(dtype=float)))
+    rb = np.diff(np.log(b.loc[common].to_numpy(dtype=float)))
     ra, rb = ra[-window:], rb[-window:]
     ok = np.isfinite(ra) & np.isfinite(rb)
     ra, rb = ra[ok], rb[ok]
@@ -144,15 +165,34 @@ def regime_multiplier_series(bench_df: pd.DataFrame | None) -> pd.Series:
     cfg = CONFIG.regime
     if bench_df is None or bench_df.empty or "close" not in bench_df.columns:
         return pd.Series(dtype=float)
-    c = bench_df["close"].astype(float)
+    # Tur-132 (BULGU-132-Y24, Gemini 5. denetim): canlı `compute_regime` ile üç parite kırığı vardı — (1) referans kapanış
+    # 0 iken canlı getiriyi 0 sayıp NEUTRAL, backtest c/0 = +inf ile sahte BULLISH (bozuk barda risk büyütme); (2) canlı
+    # NaN'ı `dropna` ile atlıyor, backtest NaN'ı pencerede tutup 200 bar NEUTRAL kilitleniyordu; (3) canlı ≥ sma_long+1
+    # bar ister, backtest tam sma_long'da karar veriyordu. Hesap artık geçerli kapanışlar üzerinde, canlıyla AYNI kuralla;
+    # NaN barı son geçerli kararı taşır.
+    # Tur-166 (12Y-14): (a) ±inf/sıfır/negatif kapanış `dropna`dan geçiyordu (compute_regime ile aynı kural: yalnız
+    # sonlu-POZİTİF kapanış); (b) yinelenen zaman damgası + NaN barında `reindex` "duplicate labels" ValueError
+    # atıyordu. Hesap KONUMSAL (0..m-1) indeksle yapılır ve sonuç orijinal konumlara geri yazılır; geçersiz bar son
+    # geçerli kararı taşır, ilk geçerli bardan önceki barlar nötrdür.
+    ham = pd.to_numeric(bench_df["close"], errors="coerce")
+    arr = ham.to_numpy(dtype=float)
+    ok = np.isfinite(arr) & (arr > 0.0)
+    if not ok.any():
+        return pd.Series(cfg.neutral_mult, index=bench_df.index, dtype=float)
+    c = pd.Series(arr[ok])
     sma_l = c.rolling(cfg.sma_long).mean()
     sma_s = c.rolling(cfg.sma_short).mean()
-    ret = (c / c.shift(cfg.recent_return_bars) - 1.0) * 100.0
+    ref = c.shift(cfg.recent_return_bars)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ret = pd.Series(np.where(ref > 0, (c / ref - 1.0) * 100.0, 0.0), index=c.index)
 
-    mult = pd.Series(cfg.neutral_mult, index=c.index)
+    mult = pd.Series(cfg.neutral_mult, index=c.index, dtype=float)
     bullish = (c > sma_l) & (sma_s > sma_l) & (ret > 0)
     defensive = (c < sma_l) | (ret < cfg.defensive_return_pct)
     mult[bullish] = cfg.bullish_mult
     mult[defensive] = cfg.defensive_mult        # defensive, bullish'i ezer (compute_regime ile aynı)
-    mult[sma_l.isna()] = cfg.neutral_mult        # yeterli veri yok → nötr
-    return mult
+    mult[np.arange(len(c)) < cfg.sma_long] = cfg.neutral_mult   # < sma_long+1 geçerli bar → nötr (canlıyla aynı)
+    out_vals = pd.Series(np.nan, index=np.arange(len(arr)), dtype=float)
+    out_vals.iloc[np.flatnonzero(ok)] = mult.to_numpy(dtype=float)
+    out_vals = out_vals.ffill().fillna(cfg.neutral_mult)
+    return pd.Series(out_vals.to_numpy(dtype=float), index=bench_df.index)

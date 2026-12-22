@@ -404,10 +404,16 @@ def _short_blok() -> str:
     return MAIN_SRC[i:j]
 
 
-def test_borc_bayragi_SHORT_dalinda_okunuyor():
+def test_borc_bayragi_SHORT_dalinda_okunuyor(monkeypatch):
+    """Tur-198 (K3): bayrak okuması `main._odunc_bayragi`ya taşındı — SHORT dalı onu çağırır; gerekçeler DAVRANIŞLA sınanır."""
     blok = _short_blok()
-    assert "asset_flags" in blok, "SHORT dalında borç bayrağı hiç okunmuyor"
-    assert "NOT_SHORTABLE" in blok and "HARD_TO_BORROW" in blok
+    assert "_odunc_bayragi(symbol, provider)" in blok, "SHORT dalında borç bayrağı hiç okunmuyor"
+    import nihai.data.data_provider as dp
+    from nihai.execution import main as M
+    monkeypatch.setattr(dp, "asset_flags", lambda s, p: {"shortable": False, "easy_to_borrow": False})
+    assert M._odunc_bayragi("X", None) == "NOT_SHORTABLE"
+    monkeypatch.setattr(dp, "asset_flags", lambda s, p: {"shortable": True, "easy_to_borrow": False})
+    assert M._odunc_bayragi("X", None) == "HARD_TO_BORROW"
 
 
 def test_borc_bayragi_varsayilan_BLOKE_ETMEZ():
@@ -420,11 +426,13 @@ def test_borc_bayragi_varsayilan_BLOKE_ETMEZ():
     assert guard_idx < ret_idx, "return, kip kontrolünden ÖNCE geliyor"
 
 
-def test_bilinmeyen_bayrak_RED_gerekcesi_degil():
+def test_bilinmeyen_bayrak_RED_gerekcesi_degil(monkeypatch):
     """`flags is None` = 'okunamadı'. Onu 'satılamaz' saymak, ölçüm yokluğunu ölçüm
     gibi kullanmak olurdu (Tur-31)."""
-    blok = _short_blok()
-    assert "flags is not None" in blok
+    import nihai.data.data_provider as dp
+    from nihai.execution import main as M
+    monkeypatch.setattr(dp, "asset_flags", lambda s, p: None)   # okunamadı
+    assert M._odunc_bayragi("X", None) is None                   # → işaret YOK, red gerekçesi YOK (Tur-198: davranışla)
 
 
 # ---------------------------------------------------------------------------

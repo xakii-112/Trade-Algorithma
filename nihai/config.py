@@ -16,13 +16,16 @@ NOT: Bu değerler örnek; canlıya geçmeden önce kendi backtest ve broker'ına
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
+# Tur-135 (BULGU-135-8Y1, Gemini 8. denetim): Not Defteri'nin BOM'lu kaydettiği `.env`de ilk anahtar `\ufeffWEB_TOKEN`
+# oluyor, WEB_TOKEN sessizce BOŞ kalıyordu (PowerShell watchdog ise BOM'u atıp token'ı okuyordu → 401/429 uyumsuzluğu).
+load_dotenv(encoding="utf-8-sig")
 
 
 _ENVB_TRUE = ("1", "true", "yes", "on")
@@ -98,9 +101,13 @@ def _parse_tiers(raw: str) -> tuple[tuple[float, float], ...]:
             continue
         try:
             at_s, r_s = chunk.split(":")
-            tiers.append((float(at_s), float(r_s)))
+            at_f, r_f = float(at_s), float(r_s)
         except (ValueError, TypeError):
             continue
+        # Tur-134 (BULGU-134-M33, Gemini 7. denetim): `nan:1.0` / `2.0:nan` kabul ediliyor, NaN azalan sıralamayı
+        # bozuyordu (`((nan,1),(5,1),(2,nan))`). Sonlu-pozitif olmayan basamak atılır (bozuk girdi sözleşmesi).
+        if math.isfinite(at_f) and math.isfinite(r_f) and at_f > 0 and r_f > 0:
+            tiers.append((at_f, r_f))
     tiers.sort(key=lambda t: -t[0])   # en yüksek kâr eşiği önce (lookup ilk eşleşmeyi alır)
     return tuple(tiers)
 
@@ -114,8 +121,11 @@ SIGNAL_ALERT_ALWAYS = _envb("SIGNAL_ALERT_ALWAYS", True)
 # Kill-Switch (Emniyet Kilidi) Sistemi: Son N işlemin ortalama PnL beklentisi
 # negatif olduğunda yeni girişleri durduran sistem. False -> Tamamen kapalı.
 ENABLE_KILL_SWITCH = _envb("ENABLE_KILL_SWITCH", False)
-# Kaç işlemden SONRA değerlendirmeye başla (rolling pencere maxlen=50).
+# Kaç işlemden SONRA değerlendirmeye başla (rolling pencere maxlen=KILL_SWITCH_WINDOW).
 KILL_SWITCH_MIN_TRADES = int(os.getenv("KILL_SWITCH_MIN_TRADES", "30"))
+# Tur-136 (BULGU-136-Y1): yürüyen pencere uzunluğu TEK kaynak — canlı `StateStore` ve backtest motorları aynı sayıyı
+# okur (backtest eskiden 30/50'yi sabit kodluyordu; KILL_SWITCH_MIN_TRADES değişince iki motor ayrışırdı).
+KILL_SWITCH_WINDOW = 50
 # OTOMATİK RESET (AI_trade'den): kill-switch aktifken rolling expectancy bu eşiğe
 # (≥) toparlanırsa kilit kendiliğinden kalkar. Açık pozisyonlar kapanmaya devam
 # ettiğinden (kilit yalnızca YENİ girişi bloke eder) pencere güncellenebilir; tümü
@@ -164,11 +174,11 @@ OPTION_MODE = os.getenv("OPTION_MODE", "stock").lower()  # "stock" | "option" | 
 # rsi_divergence: klasik RSI uyumsuzluğu (trend reversal yakalama)
 # squeeze: volatilite sıkışması sonrası kırılım
 # ensemble: hepsini dene, ilk tetik geçeni al
-# VARSAYILAN (ampirik): event_breakout. Modlar 16-sembol sepetinde 1h/1y VE 1h/2y'de
-# kıyaslandı (modes_compare.py): event_breakout HER İKİ periyotta da en kararlı ve
-# ensemble'dan daha az kayıplıydı (1y −30 / 2y −27 vs ensemble −43 / −56). squeeze 1y'de
-# +39 ile en iyiydi ama 2y'de −83'e döndü (overfit). Detay: docs/EDGE_FINDINGS.md.
-ACTIVE_STRATEGY = os.getenv("ACTIVE_STRATEGY", "event_breakout").lower()
+# VARSAYILAN: quant_trend (2026-12-16) — canlı `.env` Tur-97'den beri bu stratejide. Eski varsayılan
+# event_breakout'tu (modes_compare.py, 16 sembol 1h: modlar içinde en az kayıplı); canlı defterde
+# EventBreakout/event_breakout hesabın zararının büyük kısmını üretti (risk belgesi R3/N1). `.env` satırı
+# kaybolursa sistem o stratejiye DÖNMEMELİ. Testler kendi pinini conftest.py'de taşır (event_breakout).
+ACTIVE_STRATEGY = os.getenv("ACTIVE_STRATEGY", "quant_trend").lower()
 
 # Veri sağlayıcısı seçimi (Madde 45)
 DATA_PROVIDER = os.getenv("DATA_PROVIDER", "yfinance").lower()   # yfinance | tradingview
@@ -268,7 +278,7 @@ CONFIDENCE_LOW_MULT = float(os.getenv("CONFIDENCE_LOW_MULT", "0.5"))
 # CANLI GİRİŞ ÇAPASI (Tur-39) — sinyal fiyatı `df_htf["close"].iloc[-1]`'dir ve
 # HTF_INTERVAL=1h iken ~59 dk BAYAT olabilir; pozisyon 1m/kotasyonla yönetilir. Ölçüldü
 # (510 sanal işlem): işlemlerin %46'sında MFE tam 0,00 (girilen fiyat piyasada YOK) ve
-# GAP_STOP sınıfı 68/68 aleyhte, −299.438 $ = sistemin tüm net zararından büyük.
+# GAP_STOP sınıfı 68/68 aleyhte, [gizli] = sistemin tüm net zararından büyük.
 # VARSAYILAN AÇIK: bu bir strateji tercihi değil, karar yolundaki bir ÖLÇÜM kusurunun
 # onarımıdır (Tur-37'nin uydurma-Greek onarımıyla aynı sınıf). `=off` eski (bayat-fiyat)
 # davranışa döndürür — A/B ölçümü için bilerek bırakıldı.
@@ -358,10 +368,16 @@ class RiskConfig:
     # Madde 2 — Tek işlem riski
     per_trade_risk_pct: float = field(
         default_factory=lambda: float(os.getenv("PER_TRADE_RISK_PCT", "0.02")))  # %2 (uzun opsiyonda primin tamamı)
-    per_trade_risk_pct_directional: float = 0.015 # %1.5 tek bacak yönsel
+    per_trade_risk_pct_directional: float = field(
+        default_factory=lambda: float(os.getenv("PER_TRADE_RISK_PCT_DIRECTIONAL", "0.015") or "0.015"))  # %1.5 tek bacak yönsel
     # Madde 9 — Kasa-bazlı adaptif risk
     drawdown_throttle_threshold: float = 0.20     # ATH'den %20 düşüşte
     drawdown_risk_multiplier: float = 0.50        # riski yarıya in
+    # Tur-130 (BULGU-130-47, Gemini 3. denetim): SERT düşüş durdurması — min(özkaynak, NLV) ATH'nin bu oranı kadar
+    # altındayken YENİ GİRİŞ açılmaz (çıkışlar sürer). Varsayılan 0 = KAPALI: açmak canlı kağıt hesabı bugün
+    # (ATH 1 M$ ↔ [gizli], [gizli]) anında dondurur ve risk motoruna bağlı ileri sınama kanaryasını değiştirebilir →
+    # OPERATÖR KARARI (.env RISK_DD_DURDUR=0.20 gibi).
+    max_drawdown_halt: float = field(default_factory=lambda: float(os.getenv("RISK_DD_DURDUR", "0") or 0.0))
     # Madde 10 — Günlük freni
     daily_max_loss_pct: float = field(
         default_factory=lambda: float(os.getenv("DAILY_MAX_LOSS_PCT", "0.10")))  # %10 günlük kasa kaybı → STOP
@@ -450,6 +466,31 @@ class PortfolioCaps:
     # aynı sermaye daha çok eşzamanlı pozisyona dağılır.
     max_position_notional: float = field(
         default_factory=lambda: float(os.getenv("MAX_POSITION_NOTIONAL", "0")))
+    # Tur-195 (N1): pozisyon BAŞINA nominal tavanı ÖZKAYNAK ORANI olarak (dolar tavanı hesap büyüyünce/eriyince
+    # anlamsızlaşır). Eski TA stratejilerinde medyan giriş nominali NLV'nin %55'i, en yüksek %661'di; 38 işlem 2×NLV'yi
+    # aştı. Varsayılan 1,25: quant motoru kilitli kanarya penceresinde (2018 → 2026-11-18, tam risk) tek pozisyonda en
+    # çok özkaynağın %106,8'ine çıktı (ölçüldü 2026-12-18); 1,25 o motoru ve quant ileri sınama kilidini DEĞİŞTİRMEZ
+    # (ön-kayıt §3'te ayrı motor sürümü yok), Reg T'nin izin verdiği %200 tek pozisyonu ise keser. Büyüklük tavanıdır
+    # (reddetmez, küçültür). 0 = kapalı.
+    max_position_notional_pct: float = field(
+        default_factory=lambda: float(os.getenv("MAX_POSITION_NOTIONAL_PCT") or "1.25"))
+    # Tur-195 (N1): ASGARİ STOP MESAFESİ (giriş fiyatının oranı). Boyut `risk $ / |giriş − stop|`; stop girişe çok
+    # yakınsa adet patlıyordu (EG 2026-09-18: stop %0,04 uzakta, 1.467 hisse ≈ 587 k$, 1 dk sonra %6,4 aleyhte açılış
+    # → [gizli]). Mesafe bunun altındaysa boyut stop bu mesafedeymiş gibi hesaplanır; STOP YERİNDE KALIR, yalnız adet
+    # küçülür ve pozisyonun risk $'ı bu etkin mesafeyle kaydedilir (R istatistikleri minik riskle şişmez, N3).
+    # Varsayılan 0,01 (%1): quant kanaryasında hiç bağlamaz (3σ günlük stop); EG örneği %0,04 → boyut 25× küçülür.
+    # 0 = kapalı.
+    min_stop_distance_pct: float = field(
+        default_factory=lambda: float(os.getenv("MIN_STOP_DISTANCE_PCT") or "0.01"))
+    # Tur-128 (BULGU-128-7/11, Gemini 3. tur): büyüklük tavanları PİYASA DEĞERİYLE — alım gücü min(özkaynak, NLV)
+    # ve son işaretli nominal; brüt risk yön-duyarlı (kâra kilitli stop risk sayılmaz). İkisi de gerçek kusur
+    # onarımıdır AMA canlı motorun (q0/q1) kanarya getirisini değiştirir → `research.ileri_quant_portfoy` kilidi
+    # (ön-kayıt §3) kırılır. Ön-kayıt kuralı gereği karar OPERATÖRÜN: açmak = sınamayı kapatıp yeni ön-kayıt.
+    # Varsayılan KAPALI → eski davranış bit-denk.
+    # Tur-136 (BULGU-136-O1/O2): bayrak artık "risk kararları PİYASA DEĞERİYLE" anahtarıdır — açıkken (a) Madde 9 düşüş
+    # yarılaması gerçekleşmiş özkaynak yerine min(özkaynak, NLV)'ye bakar (sert durdurmayla AYNI taban) ve (b) Madde 10
+    # günlük zarar freni açık pozisyonların BUGÜNKÜ K/Z değişimini de sayar. Aynı kilit gerekçesiyle aynı anahtarda.
+    tavan_piyasa_degeri: bool = field(default_factory=lambda: _envb("RISK_TAVAN_PIYASA", False))
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +524,9 @@ class Regulation:
     # `RiskManager._entry_blocked` üzerinden yeni pozisyonu ENGELLER. Fren yalnız
     # NLV < pdt_threshold_equity iken devrededir; canlı hesapta (294k$) atıldır.
     # Broker (Alpaca) PDT'yi hesap düzeyinde yine de uygulayabilir.
-    pdt_enabled: bool = _envb("PDT_ENABLED", True)
+    # Tur-134 (BULGU-134-M33): sınıftaki diğer env alanlarının aksine import anında DONUYORDU (`default_factory` yok) →
+    # süreç içinde `PDT_ENABLED` değişince `Regulation()` eski değeri görüyordu.
+    pdt_enabled: bool = field(default_factory=lambda: _envb("PDT_ENABLED", True))
     pdt_threshold_equity: float = field(
         default_factory=lambda: float(os.getenv("PDT_THRESHOLD_EQUITY", "25000.0")))
     pdt_lookback_days: int = field(
@@ -531,6 +574,12 @@ class OptionFilters:
 @dataclass(frozen=True)
 class StrategyFilters:
     min_rr_ratio: float = field(default_factory=lambda: float(os.getenv("MIN_RR_RATIO", "1.2")))
+    # Tur-131 (BULGU-131-C5, Gemini 4. denetim): dolum-fiyatı RR kapısı (FILL_SLIPPAGE; canlı + gölge kasalar) yalnız
+    # GİRİŞ kaymasını sayar; stop/hedef ÇIKIŞ kayması düşülünce 1m geometride brüt 1,25 ↔ net 0,80 olabiliyor (gölge
+    # defter: kayma hariç brüt ≈ 0, hedef +50,2 ↔ stop −50,2 bps). Açıkken RR iki çıkış kaymasıyla NET ölçülür.
+    # Varsayılan KAPALI (bit-denk); açmak OPERATÖR KARARIDIR (.env RR_CIKIS_KAYMASI=1) — gölge kasa defteri o andan
+    # itibaren eski kayıtlarla kıyaslanamaz.
+    rr_cikis_kaymasi: bool = field(default_factory=lambda: _envb("RR_CIKIS_KAYMASI", False))
     # Yalnızca-long: SHORT sinyalleri bastırılır. Sürekli-yükselen evrenlerde (mega-cap)
     # shortlar yapısal olarak para kaybeder; backtest'te doğrulanırsa açılır. (LONG_ONLY env)
     enable_long_only: bool = field(default_factory=lambda: _envb("LONG_ONLY", False))
@@ -555,6 +604,12 @@ class StrategyFilters:
         default_factory=lambda: _envb("GATE_ADX_FLOOR", False))
     rsi_chase_long: float = 78.0                  # RSI > X iken long kovalama yok (gate açıksa)
     rsi_chase_short: float = 22.0                 # RSI < X iken short kovalama yok (gate açıksa)
+    # Tur-127: yukarıdaki "(gate açıksa)" yorumunun bayrağı YOKTU (kapı koşulsuz). Varsayılan AÇIK = bit-denk.
+    enable_rsi_chase_gate: bool = field(default_factory=lambda: _envb("GATE_RSI_CHASE", True))
+    # Tur-127 (BULGU-127-16): Madde 16'nın ADX rejim çarpanı (ADX<eşik → risk ×0,5) `strategy.regime_filter`
+    # tarafından hesaplanıp metadata'ya yazılıyor ama hiçbir yer okumuyordu. Açıkken canlı + backtest hisse
+    # boyutuna çarpılır (≤1, asla büyütmez; quant kipinde 1,0). Varsayılan KAPALI: ölçülmeden açılmaz.
+    enable_adx_regime_sizing: bool = field(default_factory=lambda: _envb("ADX_REGIME_SIZING", False))
     # Çapraz-varlık VIX rejim kapısı (alternatif veri). VIX > eşik (panik/yüksek-korku)
     # iken yeni giriş bastırılır — tez: kırılım/trend sinyalleri yüksek-VIX'te başarısız.
     # Look-ahead-güvenli: karar gününden ÖNCEki VIX kapanışı kullanılır. UYARI: dayanıklı
@@ -696,6 +751,9 @@ class OptionStrategyConfig:
     # Madde 28 — DTE penceresi
     target_delta: float = 0.50            # 0.30=OTM | 0.50=ATM | 0.70=ITM
     delta_tolerance: float = 0.10         # hedef delta'dan ± bu kadar uzaktaki strike'lar kabul
+    # Tur-127: ön-elemedeki tampon eskiden option_strategy.py'de GİZLİ `+ 0.05` sabitiydi — etkin pencere
+    # ±(delta_tolerance + bu). Ön-eleme gevşek, sıralama `_score_contract`'ın delta-mesafe cezasıyla yapılır.
+    delta_prefilter_buffer: float = 0.05
     dte_min: int = 30
     dte_max: int = 45
     # Madde 16 — IV rejimi guard'ları
@@ -825,6 +883,11 @@ SECTOR_MAP: dict[str, str] = {
     # S&P 500 dışı Nasdaq-100/ADR isimleri (Wikipedia S&P tablosunda yok → elle)
     "ARM": "TECH", "ASML": "TECH", "MRVL": "TECH", "MSTR": "TECH",
     "SHOP": "TECH", "ZS": "TECH",
+    # Tur-136 (BULGU-136-Y4): canlı izleme listesinin üç ismi "UNKNOWN"du → TSM (yarı iletken, ADR) TECH sektör
+    # tavanının DIŞINDA kalıp 4. yarı iletken pozisyonuna izin veriyor, ilgisiz üç isim tek "UNKNOWN" kümesinde
+    # birbirini sınırlıyordu. NBIS (yapay zekâ bulut altyapısı) ve ONDS (iletişim ekipmanı / otonom sistemler) de
+    # GICS'te Bilgi Teknolojisi. İleri sınama (`research.ileri_quant_portfoy`) KİLİT ANINDAKİ eşlemeyi kullanır.
+    "TSM": "TECH", "NBIS": "TECH", "ONDS": "TECH",
     "ALNY": "HEALTH", "INSM": "HEALTH",
     "MELI": "DISCRETIONARY", "PDD": "DISCRETIONARY",
     "CCEP": "STAPLES", "FER": "INDUSTRIALS", "TRI": "INDUSTRIALS",
@@ -872,6 +935,33 @@ _VALID_OPTION_MODE = {"stock", "option", "both"}
 _VALID_RUN_MODE = {"SIMULATION", "BACKTEST", "LIVE_SIGNALS"}
 
 
+RISK_FRENI_ONEKI = "CANLI RİSK FRENİ KAPALI"   # Tur-148: özet/pano bu uyarıyı ayrı satırda gösterdiği için tekrar etmez
+
+
+def risk_freni_durumu() -> dict:
+    """Madde 10/20 yeni-giriş frenlerinin durumu — TEK kaynak (`validate_config` uyarısı, `/api/system/health`, gece özeti).
+
+    Tur-147 (BULGU-147-1): Tur-136 uyarısı yalnız süreç başlarken log'a yazılıyordu; operatörün baktığı pano ve gece
+    özeti dört frenin birden kapalı olduğunu göstermiyordu. Davranış DEĞİŞMEZ, yalnız görünür kılar."""
+    _r = CONFIG.risk
+    kapali = [ad for ad, kapali_mi in (
+        ("DAILY_MAX_LOSS_PCT", not _r.daily_max_loss_pct > 0),
+        ("CONSECUTIVE_STOPS_COOLDOWN", not _r.consecutive_stops_cooldown > 0),
+        ("ENABLE_KILL_SWITCH", not ENABLE_KILL_SWITCH),
+        ("RISK_DD_DURDUR", not _r.max_drawdown_halt > 0)) if kapali_mi]
+    return {"canli": RUN_MODE == "LIVE_SIGNALS", "run_mode": RUN_MODE, "kapali": kapali, "toplam": 4}
+
+
+META_KAPSAM_DISI_ONEKI = "META_GATE bu stratejide etkisiz"
+AI_KAPSAM_DISI_ONEKI = "AI_LIVE_MODE bu stratejide etkisiz"
+
+
+def META_KAPSAM_DISI(strateji: str | None) -> bool:  # noqa: N802 — sabit gibi okunan yüklem (tek kaynak)
+    """Aktif stratejide meta kapı kapsam dışı mı (quant ailesi)? `strategy.is_quant_label` ile aynı ölçüt; config'in
+    strategy'yi içe aktarması döngü yaratacağı için burada yinelenir (test ikisini eşitler)."""
+    return bool(strateji) and str(strateji).replace("_", "").lower().startswith("quant")
+
+
 def validate_config() -> tuple[list[str], list[str]]:
     """(errors, warnings) döndürür. errors → uygulama başlamamalı; warnings → log.
     Modül sabitlerini okur (test/monkeypatch dostu)."""
@@ -905,20 +995,64 @@ def validate_config() -> tuple[list[str], list[str]]:
         if FOCUSED_PROVIDER == BROAD_PROVIDER:
             warnings.append(f"FOCUSED_PROVIDER == BROAD_PROVIDER ({FOCUSED_PROVIDER}) — "
                             "iki-katmanın veri-kalitesi ayrımı yok; tek sağlayıcı taraması gibi")
+    # Tur-198 (R6): meta kapı TA adaylarıyla eğitildi ve quant adayında KAPSAM DIŞIDIR (BULGU-97-4, Tur-134 K11:
+    # `live_predict_service._signal_pwin` quant adayına p_win yazmaz). "Kanıt döngüsü yaşasın" diye açık tutulan gölge kip
+    # quant_trend'de hiçbir şey beslemez — gate_sim/kalibrasyon/terfi pwin yüzeyi 2026-09-24'ten beri donuk.
+    if CONFIG.strategy.meta_gate_mode != "off" and META_KAPSAM_DISI(ACTIVE_STRATEGY):
+        warnings.append(f"{META_KAPSAM_DISI_ONEKI}: META_GATE={CONFIG.strategy.meta_gate_mode} ama ACTIVE_STRATEGY="
+                        f"{ACTIVE_STRATEGY} — meta model TA adaylarıyla eğitildi, quant adayına p_win yazılmaz; "
+                        "pwin kanıt döngüsü bu stratejide BESLENMEZ")
+    # Tur-198 (A2/N12): iç AI köprüsü de quant adayında KAPSAM DIŞIDIR (`ai_advisor.kapsam_disi`: karar motorunun kanıtı
+    # 1m/5 bar yön isabeti, quant işlemi günlük trend). `advise`/`enforce` her quant adayına AYNI görüşü yazar
+    # (14.12: hepsi KAPSAM_DISI_QUANT) — kip açık görünür ama canlı stratejiye girdi vermez.
+    try:
+        from nihai.execution.ai_advisor import resolve_mode as _ai_kipi
+        _ai = _ai_kipi()
+    except Exception:  # noqa: BLE001 — doğrulama AI katmanı yüklenemese de koşar
+        _ai = "off"
+    if _ai != "off" and META_KAPSAM_DISI(ACTIVE_STRATEGY):
+        warnings.append(f"{AI_KAPSAM_DISI_ONEKI}: AI_LIVE_MODE={_ai} ama ACTIVE_STRATEGY={ACTIVE_STRATEGY} — iç AI'ın kanıtı "
+                        "1m/5 bar yön isabeti; quant adayına her seferinde aynı görüş (KAPSAM_DISI_QUANT) yazılır")
 
-    if AUTO_SCREEN_INTERVAL_HOURS <= 0:
+    # Tur-134 (BULGU-134-M33): `nan <= 0` False → `.env`'deki NaN doğrulamayı sıfır hatayla geçiyordu.
+    if not (math.isfinite(AUTO_SCREEN_INTERVAL_HOURS) and AUTO_SCREEN_INTERVAL_HOURS > 0):
         errors.append("AUTO_SCREEN_INTERVAL_(MINUTES|HOURS) pozitif olmalı")
-    if INITIAL_EQUITY <= 0:
+    if not (math.isfinite(INITIAL_EQUITY) and INITIAL_EQUITY > 0):
         errors.append(f"INITIAL_EQUITY={INITIAL_EQUITY} pozitif olmalı")
     if AUTO_SCREEN_MAX_RUIN > 0 and AUTO_SCREEN_MC <= 0:
         warnings.append("AUTO_SCREEN_MAX_RUIN>0 ama AUTO_SCREEN_MC=0 → ruin olasılığı "
                         "hesaplanmaz, ruin filtresi etkisiz")
+    # Tur-136 (BULGU-136-K3): canlı kipte Madde 10/20 frenlerinin DÖRDÜ birden kapalı olabiliyor ve bu hiçbir yerde
+    # yazmıyordu (ölçüldü: .env DAILY_MAX_LOSS_PCT=0 · CONSECUTIVE_STOPS_COOLDOWN=0 · ENABLE_KILL_SWITCH yok · RISK_DD_DURDUR
+    # yok → yalnız %20 düşüşte risk yarılama kalıyor). Karar operatörün; uyarı davranışı DEĞİŞTİRMEZ, görünür kılar.
+    _fren = risk_freni_durumu()
+    if _fren["canli"]:
+        kapali = _fren["kapali"]
+        if kapali:
+            # Tur-157 (BULGU-157-O1, Gemini 9. nesil): "yeni girişi durduracak fren yok" yalnız HEPSİ kapalıyken doğrudur;
+            # 3/4 açıkken (yalnız RISK_DD_DURDUR=0) de basılıyordu.
+            toplam = int(_fren.get("toplam", 4))
+            sonuc = ("yeni girişi durduracak fren yok; yalnız %20 düşüşte risk yarılama (DD throttle) devrede"
+                     if len(kapali) >= toplam else "bu frenler kapalı; diğer yeni-giriş frenleri açık")
+            warnings.append(f"{RISK_FRENI_ONEKI} ({len(kapali)}/{toplam}): {', '.join(kapali)} — {sonuc}")
+    # Tur-195 (N1): yeni boyut tavanları — negatif/sonsuz değer sessizce kapanmasın.
+    for _ad, _v, _ust in (("MAX_POSITION_NOTIONAL_PCT", CONFIG.portfolio.max_position_notional_pct, 10.0),
+                          ("MIN_STOP_DISTANCE_PCT", CONFIG.portfolio.min_stop_distance_pct, 0.5)):
+        if isinstance(_v, bool) or not (math.isfinite(_v) and 0.0 <= _v <= _ust):
+            errors.append(f"{_ad}={_v!r} geçersiz — 0 (kapalı) ile {_ust} arasında olmalı")
+    # Tur-136 (BULGU-136-D7): Gemini sağlayıcısında LLM_EVENT_MODEL OKUNMAZ (GEMINI_MODEL okunur) → claude-* değeri ölü ayar.
+    _llm_sag = (os.getenv("LLM_EVENT_PROVIDER") or "anthropic").strip().lower()
+    _llm_mod = (os.getenv("LLM_EVENT_MODEL") or "").strip().lower()
+    if _llm_sag == "gemini" and _llm_mod.startswith("claude"):
+        warnings.append(f"LLM_EVENT_PROVIDER=gemini iken LLM_EVENT_MODEL={_llm_mod} OKUNMAZ (Gemini modeli GEMINI_MODEL'den "
+                        "gelir) — ayar etkisiz")
 
     # --- A1–B8 geliştirme knob'ları (yalnızca açıkken doğrula) ---
     r = CONFIG.risk
     if r.enable_trailing and r.trail_tiered and not r.trail_tiers:
         warnings.append("TRAIL_TIERED açık ama TRAIL_TIERS boş/bozuk → düz TRAIL_R'ye düşülür")
-    if r.enable_mfe_giveback and (r.mfe_giveback_arm_r <= 0 or r.mfe_giveback_r <= 0):
+    if r.enable_mfe_giveback and not (math.isfinite(r.mfe_giveback_arm_r) and r.mfe_giveback_arm_r > 0
+                                      and math.isfinite(r.mfe_giveback_r) and r.mfe_giveback_r > 0):
         errors.append("MFE_GIVEBACK açık ama MFE_GIVEBACK_ARM_R / MFE_GIVEBACK_R pozitif değil")
 
     reg = CONFIG.regime
@@ -926,7 +1060,7 @@ def validate_config() -> tuple[list[str], list[str]]:
         _enum("REGIME_INTERVAL", reg.benchmark_interval, _VALID_INTERVALS)
         for nm, mv in (("DEFENSIVE", reg.defensive_mult), ("NEUTRAL", reg.neutral_mult),
                        ("BULLISH", reg.bullish_mult)):
-            if mv <= 0:
+            if not (math.isfinite(mv) and mv > 0):
                 errors.append(f"REGIME_{nm}_MULT={mv} pozitif olmalı")
             elif mv > 1.0:
                 warnings.append(f"REGIME_{nm}_MULT={mv} > 1.0 → bu rejimde riski ARTIRIR (amaç genelde azaltmak)")

@@ -30,12 +30,13 @@ ROOT = Path(__file__).resolve().parents[1]
 # ---------------------------------------------------------------------------
 def _eski_parse_ts(v):
     try:
-        t = pd.to_datetime(v, errors="coerce", utc=True)
+        t = pd.to_datetime(v, errors="coerce")
     except (TypeError, ValueError):
         return None
     if t is pd.NaT or pd.isna(t):
         return None
-    return t.to_pydatetime().replace(tzinfo=None)
+    # Tur-202 (BULGU-202-6): etiketli damga ET'ye çevrilir (defter ET); referans aynı sözleşmeye taşındı.
+    return (t.tz_convert("America/New_York") if t.tzinfo is not None else t).to_pydatetime().replace(tzinfo=None)
 
 
 def _eski_wash(df):

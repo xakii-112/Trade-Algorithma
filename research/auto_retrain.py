@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import sys
 import time
 from datetime import UTC, datetime
@@ -128,7 +129,36 @@ def _run_locked() -> dict:
     text = json.dumps(serial, ensure_ascii=False, allow_nan=False, indent=2)
     atomic_write_text(path / "report.json", text)  # tamamlanma işareti modelden SONRA
     atomic_write_text(latest, text)
+    serial["budanan"] = buda()
     return serial
+
+
+def buda(keep: int | None = None) -> list[str]:
+    """Eski koşuların `dataset.csv`sini sil (2026-12-16; koşu başına ~7 MB, OneDrive'da birikiyordu).
+
+    KLASÖR ve `report.json` SİLİNMEZ: `sinav_no` (çoklu-test sayacı, Tur-88) rapor sayısından
+    türetilir — klasör silmek sayacı geriye sarardı. Korunanlar: en yeni `keep` koşu (bir sonraki
+    koşu önceki koşunun veri setiyle yeni satır sayar) ve aday modeli yazılmış (DURABLE) koşular."""
+    keep = int(os.getenv("AUTO_RETRAIN_KEEP_DATASETS", "3")) if keep is None else keep
+    raporlar = []
+    for rp in RUNS.glob("*/report.json"):
+        try:
+            r = json.loads(rp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue                      # okunamayan koşuya dokunma
+        raporlar.append((str(r.get("finished_at", "")), bool(r.get("candidate_path")), rp.parent))
+    raporlar.sort(reverse=True)
+    silinen = []
+    for i, (_, aday, kosu) in enumerate(raporlar):
+        ds = kosu / "dataset.csv"
+        if i < max(keep, 1) or aday or not ds.exists():
+            continue
+        try:
+            ds.unlink()
+            silinen.append(kosu.name)
+        except OSError:
+            pass                          # OneDrive kilidi: sonraki koşu yeniden dener
+    return silinen
 
 
 if __name__ == "__main__":

@@ -24,11 +24,14 @@ CLI:  python -m research.piyasalar [--indir] [--yenile]   → kapsama + kalite t
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from nihai.atomic_io import atomic_replace, tmp_path
 
 CACHE_DIR = Path(os.getenv("PIYASA_CACHE_DIR") or (Path.home() / "nihai_hist" / "piyasalar"))
 
@@ -126,10 +129,10 @@ def temizle(df: pd.DataFrame) -> pd.DataFrame:
     df = df[["open", "high", "low", "close", "volume"]].astype(float)
     ohlc = ["open", "high", "low", "close"]
     df = df.dropna(subset=ohlc)
-    df = df[(df[ohlc] > 0).all(axis=1)]
+    df = df[np.isfinite(df[ohlc]).all(axis=1) & (df[ohlc] > 0).all(axis=1)]
     df["high"] = df[ohlc].max(axis=1)
     df["low"] = df[ohlc].min(axis=1)
-    df["volume"] = df["volume"].fillna(0.0).clip(lower=0.0)
+    df["volume"] = df["volume"].replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(lower=0.0)
     idx = pd.DatetimeIndex(df.index)
     if idx.tz is not None:
         idx = idx.tz_localize(None)
@@ -146,7 +149,14 @@ def indir(sym: str, interval: str = "1d") -> pd.DataFrame:
     df = temizle(raw)
     if not df.empty:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        df.to_csv(_dosya(sym, interval))
+        hedef = _dosya(sym, interval)
+        tp = tmp_path(hedef)
+        try:
+            df.to_csv(tp)
+            atomic_replace(tp, hedef)
+        except Exception:
+            tp.unlink(missing_ok=True)
+            raise
     return df
 
 
@@ -192,7 +202,12 @@ def olcekle(df: pd.DataFrame, hedef: float = 100.0) -> pd.DataFrame:
     """OHLC'yi ilk kapanış = `hedef` olacak şekilde SABİT çarpanla ölçekle (getiriler aynen)."""
     if df.empty:
         return df
-    k = hedef / float(df["close"].iloc[0])
+    if isinstance(hedef, bool) or not math.isfinite(float(hedef)) or float(hedef) <= 0.0:
+        raise ValueError(f"olcekle için geçersiz hedef: {hedef!r}")
+    c0 = float(df["close"].iloc[0])
+    if not math.isfinite(c0) or c0 <= 0.0:
+        raise ValueError(f"olcekle için geçersiz başlangıç kapanışı: {c0!r}")
+    k = float(hedef) / c0
     out = df.copy()
     out[["open", "high", "low", "close"]] = out[["open", "high", "low", "close"]] * k
     return out

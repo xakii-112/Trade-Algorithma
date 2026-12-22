@@ -88,7 +88,7 @@ def tickers_table() -> pd.DataFrame:
 def universe_as_of(
     as_of: str,
     *,
-    smallcap_only: bool = True,
+    smallcap_only: bool = False,
     scales: tuple[str, ...] = _SMALLCAP_SCALES,
     limit: int | None = None,
 ) -> list[str]:
@@ -97,8 +97,13 @@ def universe_as_of(
     Bir ticker as_of'ta hayattadır ⇔ firstpricedate ≤ as_of ≤ lastpricedate.
     Bu, o tarihten SONRA çıkarılan/iflas eden isimleri DAHİL eder (survivorship düzeltmesi).
 
-    smallcap_only=True → scalemarketcap ∈ scales (varsayılan Nano/Micro/Small). UYARI:
-    scalemarketcap GÜNCEL snapshot, tam PIT değil; small-cap'i yaklaşık seçer.
+    smallcap_only=True → scalemarketcap ∈ scales (Nano/Micro/Small). UYARI: scalemarketcap GÜNCEL snapshot'tır.
+
+    Tur-130 (BULGU-130-53, Gemini 3. denetim): bu süzgeç VARSAYILAN olarak açıktı → 2018'de small-cap olup bugün
+    büyümüş KAZANANLAR dışlanıyor, 2018'de büyük olup çöküp küçülen KAYBEDENLER giriyordu: survivorship'in tersine
+    çevrilmiş ileri-bakışı (small-cap momentum testine sistematik negatif yanlılık). Varsayılan artık KAPALI; açık
+    çağrı yine mümkün ama sonuç `look_ahead_scale=True` uyarısıyla loglanır (tarihsel piyasa değeri sınıfı bu
+    tabloda YOK — tam PIT için SF1/DAILY `marketcap` geçmişi gerekir). Semboller tekilleştirilir.
     """
     df = tickers_table()
     cutoff = pd.Timestamp(as_of)
@@ -108,14 +113,16 @@ def universe_as_of(
     sub = df[alive]
     if smallcap_only and "scalemarketcap" in sub.columns:
         sub = sub[sub["scalemarketcap"].isin(scales)]
-    syms = sorted(str(t).strip().upper() for t in sub["ticker"].dropna() if str(t).strip())
+    syms = sorted({str(t).strip().upper() for t in sub["ticker"].dropna() if str(t).strip()})
     if limit:
         syms = syms[:limit]
+        sub = sub[sub["ticker"].astype(str).str.strip().str.upper().isin(syms)]
     n_delisted = int(sub["isdelisted"].astype(str).str.upper().eq("Y").sum()) if "isdelisted" in sub.columns else 0
     logger.info(
         f"[sharadar] evren @ {as_of}: {len(syms)} sembol "
         f"({n_delisted} bugün delisted — survivorship düzeltmesi)"
-        + (f", smallcap={scales}" if smallcap_only else "")
+        + (f", smallcap={scales} (look_ahead_scale=True: GÜNCEL ölçek sınıfı — tarihsel değil)"
+           if smallcap_only else "")
     )
     return syms
 
@@ -166,7 +173,9 @@ if __name__ == "__main__":
 
     ap = argparse.ArgumentParser(description="Sharadar PIT evren/fiyat hızlı testi")
     ap.add_argument("--as-of", default="2018-01-01")
-    ap.add_argument("--smallcap", action="store_true", default=True)
+    # Tur-130 (BULGU-130-53): `store_true` + `default=True` → bayrak KAPATILAMIYORDU (CLI hep süzgeçliydi).
+    ap.add_argument("--smallcap", action="store_true", default=False,
+                    help="GÜNCEL ölçek sınıfıyla small-cap süzgeci (ileri-bakış içerir)")
     ap.add_argument("--limit", type=int, default=20)
     args = ap.parse_args()
     try:

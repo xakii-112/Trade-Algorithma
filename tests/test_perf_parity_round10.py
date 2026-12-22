@@ -208,11 +208,12 @@ def test_bars_payload_parity():
         df2 = df.drop(columns=["volume"])                   # kolon yok → 0.0
         assert _bars_ref(df2) == _bars_payload(df2)
         assert _bars_payload(df.iloc[0:0]) == []
-    # NaN hacim: iki yolda da NaN KORUNUR (or-0 kuralı NaN'ı 0 yapmaz — birebir)
+    # NaN hacim: eski yol NaN'ı korurdu (or-0 kuralı NaN'ı 0 yapmaz). Tur-134 (BULGU-134-Y36): NaN JSON'a yazılamaz
+    # (Starlette allow_nan=False → /api/bars HTTP 500) → yeni yolda sonlu olmayan hacim 0; diğer alanlar birebir.
     dfn = pd.DataFrame({"open": [1.0, 2.0], "high": [1.0, 2.0], "low": [1.0, 2.0],
                         "close": [1.0, 2.0], "volume": [5.0, np.nan]}, index=naive[:2])
     r, y = _bars_ref(dfn), _bars_payload(dfn)
-    assert math.isnan(r[1]["volume"]) and math.isnan(y[1]["volume"])
+    assert math.isnan(r[1]["volume"]) and y[1]["volume"] == 0.0
     for a, b in zip(r, y, strict=True):
         assert {k: v for k, v in a.items() if k != "volume"} == \
                {k: v for k, v in b.items() if k != "volume"}

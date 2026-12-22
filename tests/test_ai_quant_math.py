@@ -223,14 +223,14 @@ def test_fractional_kelly_cap():
 # Ortalamaya-dönüş / kointegrasyon istatistikleri
 # ---------------------------------------------------------------------------
 def test_ou_half_life_ar1_yaklasik():
-    """phi=0.9 AR(1) sentetik seri -> regresyon-formülünün POPÜLASYON değeri ln2/(1-phi)
-    (Chan pairs-trading konvansiyonu; -ln2/b ile b=phi-1)."""
+    """phi=0.9 AR(1) sentetik seri -> KESİN yarı-ömür −ln2/ln(phi) (Tur-141, BULGU-141-1: eskiden sürekli-zaman
+    yaklaşımı ln2/(1-phi) beklenirdi; o HEP yukarı yanlıdır ve kardeş statarb kesin formülü basar)."""
     rng = np.random.default_rng(123)
     n, phi = 2000, 0.9
     ou = np.zeros(n)
     for i in range(1, n):
         ou[i] = phi * ou[i - 1] + rng.normal(0, 1)
-    target = math.log(2.0) / (1.0 - phi)
+    target = -math.log(2.0) / math.log(phi)
     hl = qm.ou_half_life(ou)
     assert hl is not None and hl == pytest.approx(target, abs=1.0)
 
@@ -309,7 +309,8 @@ def test_engle_granger_sentetik_kointegre_cift_beta_yaklasik_2():
     result = qm.engle_granger(y, x)
     assert result is not None
     assert result["beta"] == pytest.approx(2.0, abs=0.15)
-    assert set(result) == {"beta", "alpha", "adf_stat", "pvalue", "half_life"}
+    # Tur-127: pvalue artık MacKinnon eşbütünleşme p'si; düz ADF p'si ayrı alanda (adf_pvalue_duz).
+    assert set(result) == {"beta", "alpha", "adf_stat", "pvalue", "adf_pvalue_duz", "half_life"}
 
 
 def test_engle_granger_kisa_girdi_none():

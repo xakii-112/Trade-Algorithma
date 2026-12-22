@@ -69,10 +69,20 @@
     const AYRAC = [/((?<=[.!?;])\s+)/, /(\s[·|•]\s)/, /(\s[—–→↔]\s)/, /(,\s)/, /(:\s)/, /(\s\(|\)\s?)/, /(\s\/\s)/];
     const onbellek = new Map();
 
-    function cekirdek(c, yalnizTam) {
+    // kip: false = tam çeviri · true = yalnız tam eşleşme (log, belge alıntısı) · 'rapor' = satırın TAMAMINI kapsayan
+    // şablon (Tur-204: gece özeti/brif satırları sabit şablonlardır ama hep Türkçe kalıyordu; parça parça çevrilmez).
+    function cekirdek(c, kip) {
         const t = tam.get(c);
         if (t !== undefined) return t;
-        if (yalnizTam || c.length > 900) return c;   // uzun serbest metin: yalnız tam eşleşme
+        if (kip === 'rapor') {
+            for (const [re, en, uz] of kalip) {
+                if (uz < 12) break;                  // kalıplar uzunluğa göre azalan sıralıdır
+                const m = re.exec(c);
+                if (m) return en.replace(/\{(\d+)\}/g, (_, i) => cevir(m[+i + 1] || '')).replace(/\s+/g, ' ').trim();
+            }
+            return c;
+        }
+        if (kip || c.length > 900) return c;   // uzun serbest metin: yalnız tam eşleşme
         for (const [re, en] of kalip) {
             const m = re.exec(c);
             if (m) return en.replace(/\{(\d+)\}/g, (_, i) => cevir(m[+i + 1] || '')).replace(/\s+/g, ' ').trim();
@@ -90,14 +100,19 @@
         return c;
     }
 
-    function cevir(s, yalnizTam) {
-        if (!s || !HARF.test(s)) return s;
-        const anahtar = yalnizTam ? '\x01' + s : s;
+    const YUZDE = /^(\s*[~≈±]?)%([-+−]?\d[\d.,]*)(\s*)$/;     // yalnız yüzdeden oluşan metin: "%49.5" → "49.5%"
+
+    function cevir(s, kip) {
+        if (!s) return s;
+        const y = kip !== true && YUZDE.exec(s);
+        if (y) return y[1] + y[2] + '%' + y[3];
+        if (!HARF.test(s)) return s;
+        const anahtar = kip ? (kip === 'rapor' ? '\x02' : '\x01') + s : s;
         let r = onbellek.get(anahtar);
         if (r !== undefined) return r;
         const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(s);
         const c = m[2].replace(/\s+/g, ' ');
-        const en = cekirdek(c, yalnizTam);
+        const en = cekirdek(c, kip);
         r = en === c ? s : m[1] + en + m[3];
         if (onbellek.size > 20000) onbellek.clear();
         onbellek.set(anahtar, r);
@@ -108,14 +123,14 @@
     // ---- DOM: metin düğümleri + öznitelikler ----
     const OZNITELIK = ['title', 'placeholder', 'aria-label', 'alt', 'label'];
     const ATLA = { SCRIPT: 1, STYLE: 1, TEXTAREA: 1, NOSCRIPT: 1 };
-    const SERBEST = 'pre,.log-line,.pre-box,#ev-lessons,#ev-findings';
+    const SERBEST = '.log-line,#logs-console,#ev-lessons,#ev-findings', RAPOR = 'pre,.pre-box';
 
     function metin(n) {
         const v = n.nodeValue, p = n.parentElement;
         if (n.__en === v || !p || ATLA[p.nodeName] || p.closest('[translate="no"]')) return;
         // Arka uçtan gelen serbest metin (log satırı, brif/özet kutusu, belge alıntısı): yalnız TAM
         // eşleşme — sözlükte olmayan düz yazıyı parça parça çevirmek yarım, okunmaz bir karışım üretir.
-        const r = cevir(v, !!p.closest(SERBEST));
+        const r = cevir(v, p.closest(SERBEST) ? true : p.closest(RAPOR) ? 'rapor' : false);
         if (r !== v) { n.__en = r; n.nodeValue = r; }
     }
 

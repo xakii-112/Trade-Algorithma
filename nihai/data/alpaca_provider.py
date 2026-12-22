@@ -22,6 +22,7 @@ enjekte edilebilir client ile SDK'sız test edilebilir.
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -37,6 +38,7 @@ from nihai.data.data_provider import (
     Interval,
     Quote,
     YFinanceProvider,
+    bar_bitis_utc,
     resample_bars,
     rth_mask,
 )
@@ -100,6 +102,14 @@ QUOTE_SANITY_PCT_DEFAULT = 3.0
 QUOTE_SANITY_REF_TTL_SEC = 900.0
 
 
+def gun_ici_mi(interval: object) -> bool:
+    """B-4 çapası olabilecek GÜN-İÇİ aralık mı? Tur-188 (BULGU-188-1): günlük barın kapanışı DÜNÜN kapanışıdır —
+    çapa yapılırsa %3'ten büyük her gerçek gün-içi hareket (açılış boşluğu, haber günü) "bayat kotasyon" sayılıp
+    reddediliyordu (14.12: IBM açık pozisyonu 280,73 ↔ dünkü 271,95 → %3,23 RET; 11–14.12 NBIS 1.240 ret). Gün-içi
+    (`…m`/`…h`) dışı her aralık (1d/1wk/bilinmeyen) çapa OLMAZ → kapı yalnız aynı seansın barıyla kıyaslar."""
+    return isinstance(interval, str) and interval.strip().lower().endswith(("m", "h"))
+
+
 def quote_sanity_pct() -> float:
     """İzin verilen azami |quote − son bar kapanışı| yüzdesi. <=0 → kapı KAPALI."""
     try:
@@ -112,9 +122,16 @@ def quote_diverges(last: float, ref_close: float | None, max_pct: float | None =
     """SAF: kotasyon fiyatı referans bar kapanışından kabul edilemez ölçüde sapmış mı?
 
     ref_close yok/0 veya kapı kapalıysa (max_pct <= 0) DAİMA False — yani bilgi
-    yoksa kotasyon elenmez (fail-open)."""
-    if not ref_close or ref_close <= 0 or not last or last <= 0:
+    yoksa kotasyon elenmez (fail-open).
+
+    Tur-132 (BULGU-132-Y5, Gemini 5. denetim): `last=NaN` her kıyasta False döndüğü için kapıyı "sapmıyor" diye
+    GEÇİYORDU. Sonlu olmayan kotasyon sapmış sayılır (elenir); sonlu olmayan çapa bilgi yokluğudur (fail-open)."""
+    if ref_close is None or not math.isfinite(ref_close) or ref_close <= 0:
         return False
+    if last is None or not math.isfinite(last):
+        return True
+    if last <= 0:
+        return True
     limit = quote_sanity_pct() if max_pct is None else max_pct
     if limit <= 0:
         return False
@@ -167,7 +184,9 @@ def _normalize_alpaca_bars(raw: pd.DataFrame, symbol: str, interval: Interval,
         if symbol in df.index.get_level_values(0):
             df = df.xs(symbol, level=0)
         else:
-            df = df.droplevel(0)
+            # Tur-132 (BULGU-132-Y5): istenen sembol yokken `droplevel(0)` DİĞER sembollerin (MSFT, NVDA) barlarını
+            # birleştirip istenen sembol (AAPL) diye döndürüyordu. Başka sembolün verisi bu sembolün verisi değildir.
+            return pd.DataFrame()
     df = df.copy()
     df.columns = [str(c).lower() for c in df.columns]
     keep = [c for c in ("open", "high", "low", "close", "volume") if c in df.columns]
@@ -196,9 +215,9 @@ def _normalize_alpaca_bars(raw: pd.DataFrame, symbol: str, interval: Interval,
 
     # Madde 3 — oluşmakta olan son barı dışla
     if interval != "1d" and len(df) > 1:
-        now_utc = datetime.now(UTC)
-        bar_delta = pd.Timedelta(minutes=INTERVAL_MINUTES.get(interval, 60))
-        if now_utc - df.index[-1].to_pydatetime() < bar_delta:
+        # Tur-128 (BULGU-128-77): bar seans kapanışında biter — 15:30-16:00 ET son saat barı 16:00-16:30 arası silinmesin.
+        now_utc = pd.Timestamp(datetime.now(UTC)).tz_convert("UTC").tz_localize(None)
+        if now_utc < bar_bitis_utc(df.index[-1], INTERVAL_MINUTES.get(interval, 60)):
             df = df.iloc[:-1]
 
     # Sistem geneli naive datetime kullanır (tz-aware çıkarma hatalarını önle)
@@ -211,10 +230,14 @@ def _quote_from_alpaca(aq, symbol: str) -> Quote | None:
     """Alpaca latest-quote nesnesini Quote'a çevir (SAF). bid/ask 0 ise mid'den türet."""
     if aq is None:
         return None
-    bid = float(getattr(aq, "bid_price", 0) or 0)
-    ask = float(getattr(aq, "ask_price", 0) or 0)
+    # Tur-132 (BULGU-132-Y5): `float('nan') or 0` → nan → Quote(last=nan) üretip B-4 kapısını geçiyordu. Sonlu
+    # olmayan taraf "yok" (0) sayılır.
+    bid = _pos_float(getattr(aq, "bid_price", 0)) or 0.0
+    ask = _pos_float(getattr(aq, "ask_price", 0)) or 0.0
     measured = 0 < bid <= ask < float("inf") and getattr(aq, "timestamp", None) is not None
     last = (bid + ask) / 2 if (bid > 0 and ask > 0) else max(bid, ask)
+    if not math.isfinite(last) or last <= 0.0:
+        return None
     if bid == 0 or ask == 0:
         # tek taraf varsa sentetik makas üret (yfinance sağlayıcısıyla aynı mantık)
         ref = last or bid or ask
@@ -291,9 +314,12 @@ def enrich_chain_side(df: pd.DataFrame, snapshots: dict) -> tuple[pd.DataFrame, 
                 if val is None:
                     continue
                 try:
-                    out.at[idx, name] = float(val)  # type: ignore[arg-type]
+                    fv = float(val)  # type: ignore[arg-type]
                 except (TypeError, ValueError):
                     continue
+                if not math.isfinite(fv):
+                    continue          # Tur-132 (Y5): bid/ask/IV süzülüyordu, Greek'ler NaN/±inf yazılıyordu
+                out.at[idx, name] = fv
                 touched = True
         updated += int(touched)
     return out, updated
@@ -426,21 +452,27 @@ class AlpacaProvider(DataProvider):
             return pd.DataFrame()
         # MultiIndex level'ı Alpaca'nın döndürdüğü (nokta) sembolle eşleşir → asym ver.
         df = _normalize_alpaca_bars(raw, asym, interval, lookback_bars, rth=True, src_minutes=alt_dk)
-        self._remember_close(symbol, df)
+        self._remember_close(symbol, df, interval)
         return df
 
     # -----------------------------------------------------------------
     # B-4 kotasyon akıl-sağlığı kapısı
     # -----------------------------------------------------------------
-    def _remember_close(self, symbol: str, df: pd.DataFrame) -> None:
-        """get_bars sonucunun son kapanışını çapa olarak sakla (SAF yan-etki, IO yok)."""
+    def _remember_close(self, symbol: str, df: pd.DataFrame, interval: str | None = None) -> None:
+        """get_bars sonucunun son kapanışını çapa olarak sakla (SAF yan-etki, IO yok).
+
+        Tur-188 (BULGU-188-1): yalnız GÜN-İÇİ aralığın kapanışı çapa olur (`gun_ici_mi`); günlük bar (dünün
+        kapanışı) çapayı EZMEZ — quant_trend her taramada 1d çektiği için çapa çoğu zaman dünün kapanışıydı.
+        `interval=None` (eski çağrı biçimi) davranışı korur."""
+        if interval is not None and not gun_ici_mi(interval):
+            return
         if df is None or df.empty or "close" not in df.columns:
             return
         try:
             close = float(df["close"].iloc[-1])
         except (TypeError, ValueError, IndexError):
             return
-        if close > 0:
+        if math.isfinite(close) and close > 0:   # Tur-132 (Y5): inf çapa B-4 kapısını 15 dk kapatıyordu
             self._last_close[symbol.upper()] = (close, time.monotonic())
 
     def _ref_close(self, symbol: str) -> float | None:

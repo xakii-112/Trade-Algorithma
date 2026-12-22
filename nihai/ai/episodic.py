@@ -26,7 +26,9 @@ import os
 import threading
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 
@@ -66,11 +68,54 @@ def _utc_now_iso() -> str:
 
 
 _DEDUPE_TAIL = 2000   # aynı-gün kopya aramasında okunan son satır (tüm dosya DEĞİL — Tur-35/76)
+COZUM_KORUMA_GUN = 15      # sonucu henüz olgunlaşmamış karar anısı bu yaştan önce kırpılmaz (ufuk 5 bar + tatil payı)
+
+
+@lru_cache(maxsize=4096)
+def _seans(gun: date) -> tuple[date, datetime | None] | None:
+    """(gün ya da ondan önceki son seans, `gun` seanssa kapanış anı UTC). Takvim aralığı dışı → None."""
+    from nihai.data.market_calendar import NYSE
+    try:
+        s = NYSE.date_to_session(gun.isoformat(), direction="previous")
+        if s.date() == gun:
+            onceki = NYSE.previous_session(s).date()
+            return onceki, NYSE.session_close(s).to_pydatetime().astimezone(UTC)
+        return s.date(), None
+    except Exception:  # noqa: BLE001 — takvim aralığı dışı: ölçülemedi
+        return None
+
+
+def karar_gunu(ts: str) -> str | None:
+    """`ts` anında KAPANMIŞ son günlük barın günü (kararın dayandığı bar). Ölçülemezse None."""
+    t = _parse_ts(ts)
+    if t is None:
+        return None
+    gun = t.astimezone(ZoneInfo("America/New_York")).date()
+    s = _seans(gun)
+    if s is None:
+        return None
+    return (gun if s[1] is not None and t >= s[1] else s[0]).isoformat()
+
+
+def _ileri_bakisli(ts: str, sonuc: dict) -> bool:
+    """Sonuç, karar anında HENÜZ KAPANMAMIŞ barı başlangıç almış mı (Tur-130 öncesi çözücünün hatası)?
+
+    Tur-204 (BULGU-204-18): eski çözümler 10:00 ET kararının p0'ını aynı günün 16:00 kapanışından alıyordu; defterdeki
+    çözümlerin dörtte üçü böyleydi. Defter satırı DEĞİŞTİRİLMEZ: okumada yok sayılır → çözücü doğru barla yeniden çözer
+    (yeni satır eklenir, "son çözüm kazanır")."""
+    bar = str(sonuc.get("decision_bar") or "")[:10]
+    dogru = karar_gunu(ts) if bar else None
+    return dogru is not None and bar > dogru
 
 
 def _ayni_gun_kopyasi(ep: Episode) -> Episode | None:
-    """Kuyrukta AYNI UTC gününde aynı (kind, symbol, summary, tags, features) epizot var mı?"""
-    gun = ep.ts[:10]
+    """Kuyrukta AYNI KARAR BARINA ait aynı (kind, symbol, tags = strateji + aksiyon) epizot var mı?
+
+    Tur-204 (BULGU-204-18): eşitlik özellik vektörü ve özet metniyle aranıyordu; VIX ve güven aynı bar içinde de
+    kıpırdadığından saatlik koşular aynı barı yeniden yazıyordu. Anı bir KARAR BARININ anısıdır. Takvim o günü bilmiyorsa
+    eski kural: aynı UTC günü."""
+    kg = karar_gunu(ep.ts)
+    gun = kg or ep.ts[:10]
     for raw in reversed(tail_lines(EPISODES_FILE, _DEDUPE_TAIL)):
         try:
             r = json.loads(raw)
@@ -79,11 +124,11 @@ def _ayni_gun_kopyasi(ep: Episode) -> Episode | None:
         if not isinstance(r, dict) or "resolution_of" in r:
             continue
         ts = str(r.get("ts") or "")
-        if ts[:10] < gun:
-            break                                  # kronolojik defter: önceki güne inildi
-        if (ts[:10] == gun and r.get("kind") == ep.kind and r.get("symbol") == ep.symbol
-                and r.get("summary") == ep.summary and list(r.get("tags") or []) == ep.tags
-                and r.get("features") == ep.features):
+        r_gun = (karar_gunu(ts) if kg else ts[:10]) or ts[:10]
+        if r_gun < gun:
+            break                                  # kronolojik defter: önceki bara inildi
+        if (r_gun == gun and r.get("kind") == ep.kind and r.get("symbol") == ep.symbol
+                and list(r.get("tags") or []) == ep.tags):
             return Episode(id=str(r.get("id")), ts=ts, kind=ep.kind, symbol=ep.symbol,
                            features=dict(ep.features), summary=ep.summary, tags=list(ep.tags),
                            outcome=r.get("outcome"))
@@ -95,14 +140,15 @@ def append_episode(kind: str, symbol: str | None = None, features: dict | None =
                    outcome: dict | None = None, *, ayni_gun_tekil: bool = False) -> Episode:
     """Yeni epizotu JSONL'e ekle (thread-safe append; ardından boyut koruması).
 
-    `ayni_gun_tekil=True` (Tur-77): aynı UTC gününde aynı sembol+özellik vektörü+karar zaten
+    `ayni_gun_tekil=True` (Tur-77; anahtar Tur-204'te karar barı oldu): aynı barda aynı sembol+strateji+aksiyon zaten
     yazıldıysa YENİ satır eklenmez, var olan epizot döner. Gölge koşucu aynı GÜNLÜK barı gün içinde
     defalarca değerlendiriyor ve her koşu aynı anıyı yeniden yazıyordu — ölçüldü 2026-09-14:
     1.508 epizodun %44,4'ü kopya, 1.000 çözümde yalnız 210 benzersiz (sembol, karar barı), tek
     karar 19 kez. Varsayılan False → mevcut çağıranlar BİT-DENK."""
     num_feats: dict[str, float] = {}
     for k, v in (features or {}).items():
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+        # Tur-130 (BULGU-130-33): `v == v` ±inf'i geçiriyordu; tek inf z-skor tablosunu (ort/std) NaN yapar.
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             num_feats[str(k)] = float(v)
     ep = Episode(id=uuid.uuid4().hex[:12], ts=_utc_now_iso(), kind=str(kind),
                  symbol=symbol, features=num_feats, summary=str(summary),
@@ -126,11 +172,13 @@ def append_episode(kind: str, symbol: str | None = None, features: dict | None =
 def resolve_episode(episode_id: str, outcome: dict) -> bool:
     """Var olan epizota sonucu bağla: AYRI çözüm satırı eklenir (append-only; okuyucular
     birleştirir, en son çözüm kazanır). Epizot yoksa False (satır yazılmaz)."""
-    if not any(r.get("id") == episode_id for r in _iter_raw()):
-        return False
     line = json.dumps({"resolution_of": str(episode_id), "ts": _utc_now_iso(),
                        "outcome": dict(outcome)}, ensure_ascii=False)
     with _LOCK:
+        # Tur-131 (BULGU-131-B17): varlık denetimi kilit DIŞINDAYDI → arada `_maybe_trim` epizotu silerse yetim
+        # çözüm satırı yazılıyordu (TOCTOU). `_iter_raw` kilidi almaz → iç içe kilit yok.
+        if not any(r.get("id") == episode_id for r in _iter_raw()):
+            return False
         with EPISODES_FILE.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
         _maybe_trim()
@@ -170,7 +218,9 @@ def _forget_score(ep: Episode, tag_freq: dict[tuple[str, tuple[str, ...]], int],
     value_score = _FORGET_VALUE_RESOLVED if isinstance(ep.outcome, dict) else _FORGET_VALUE_UNRESOLVED
 
     return (_FORGET_WEIGHT_AGE * age_score + _FORGET_WEIGHT_FREQ * freq_score
-            + _FORGET_WEIGHT_VALUE * value_score)
+            + _FORGET_WEIGHT_VALUE * value_score
+            # Tur-204 (BULGU-204-18): sonucu beklenen taze karar en düşük değeri (0,3) alıp çözülmeden kırpılıyordu.
+            + (1.0 if ep.kind == "ai_decision" and ep.outcome is None and age_days <= COZUM_KORUMA_GUN else 0.0))
 
 
 def _maybe_trim() -> None:
@@ -212,14 +262,45 @@ def _maybe_trim() -> None:
         if not isinstance(obj, dict):
             return -1.0
         eid = obj.get("id") if isinstance(obj.get("id"), str) else obj.get("resolution_of")
-        return scores.get(eid, 0.0) if isinstance(eid, str) else -1.0
+        # Gemini ikinci incelemesi: epizotu olmayan (yetim) çözüm satırı 0,0 alıp `< 0` süzgecini geçiyor ve geçerli
+        # epizotun yuvasını dolduruyordu; docstring'in sözleşmesi "eşleşmeyen → −1.0".
+        return scores.get(eid, -1.0) if isinstance(eid, str) else -1.0
 
-    # skor DESC (en değerli önce), eş-skorda YENİ (büyük orijinal-index) önce — deterministik
-    # kararlı sıralama (ikinci anahtar da sabit/tekrarlanabilir).
-    order = sorted(range(len(lines)), key=lambda i: (-_line_score(lines[i]), -i))
-    kept_idx = set(order[:KEEP_LINES])
+    # Tur-130 (BULGU-130-28): satır satır sıralama, eş skorlu bir epizot ile onun SONRAKİ çözüm satırı arasında
+    # KEEP_LINES sınırı düşünce ÇÖZÜMÜ tutup EPİZOTU siliyordu (yetim çözüm). Artık seçim EPİZOT GRUBU (epizot + tüm
+    # çözüm satırları) düzeyinde yapılır. Ayrıca kırpma tam KEEP_LINES'a indiğinde bir sonraki her ekleme 5 MB'lık
+    # dosyayı yeniden ayrıştırıp yazıyordu (O(N²)) → satır histerezisi: KEEP_LINES − KEEP_LINES//10 (2000 → 1800).
+    def _grup(raw: str, i: int) -> str:
+        s = raw.strip()
+        try:
+            obj = json.loads(s) if s else None
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            eid = obj.get("id") if isinstance(obj.get("id"), str) else obj.get("resolution_of")
+            if isinstance(eid, str):
+                return eid
+        return f"__satir_{i}"
+
+    gruplar: dict[str, list[int]] = {}
+    for i, ln in enumerate(lines):
+        gruplar.setdefault(_grup(ln, i), []).append(i)
+    sira = sorted(gruplar.items(), key=lambda kv: (-max(_line_score(lines[j]) for j in kv[1]), -max(kv[1])))
+    hedef_satir = KEEP_LINES - KEEP_LINES // 10
+    kept_idx: set[int] = set()
+    for _eid, idxs in sira:
+        # Tur-131 (BULGU-131-B17, Gemini 4. denetim): sığmayan 2 satırlık geçerli grup atlanınca kalan yuva BOZUK
+        # satırlarla (skor −1) doluyordu → geçerli epizot silinip çöp korunuyordu. Bozuk/boş satır HİÇ tutulmaz.
+        if max(_line_score(lines[j]) for j in idxs) < 0.0:
+            continue
+        if len(kept_idx) + len(idxs) > hedef_satir:
+            continue
+        kept_idx.update(idxs)
     kept_lines = [ln for i, ln in enumerate(lines) if i in kept_idx]   # orijinal dosya sırası
-    atomic_write_text(EPISODES_FILE, "".join(kept_lines))
+    try:
+        atomic_write_text(EPISODES_FILE, "".join(kept_lines))
+    except OSError as e:
+        logger.debug(f"[ai.episodic] epizot kırpma yazımı atlandı: {e}")
 
 
 def _iter_raw() -> list[dict]:
@@ -279,13 +360,16 @@ def _merged_episodes() -> list[Episode]:
             id=r["id"], ts=str(r.get("ts") or ""), kind=str(r.get("kind") or ""),
             symbol=(r.get("symbol") if isinstance(r.get("symbol"), str) else None),
             features={k: float(v) for k, v in (feats or {}).items()
-                      if isinstance(v, (int, float))} if isinstance(feats, dict) else {},
+                      if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
+            if isinstance(feats, dict) else {},
             summary=str(r.get("summary") or ""),
             tags=[str(t) for t in r.get("tags") or []],
             outcome=(r.get("outcome") if isinstance(r.get("outcome"), dict) else None)))
     for ep in episodes:
         if ep.id in resolutions:
             ep.outcome = resolutions[ep.id]
+        if ep.outcome is not None and _ileri_bakisli(ep.ts, ep.outcome):
+            ep.outcome = None
     return episodes
 
 
@@ -301,7 +385,8 @@ def recent_episodes(kind: str | None = None, days: int = 30, limit: int = 500) -
         if ts is not None and ts < cutoff:
             continue
         out.append(ep)
-    return out[-limit:]
+    # Tur-131 (BULGU-131-B17): limit = 0 → out[-0:] TÜM listeyi döndürüyordu.
+    return out[-limit:] if limit > 0 else []
 
 
 # --- v3 kosinüs metriği yardımcıları (spec §3.7 WP-H) ---
@@ -333,11 +418,21 @@ def _outcome_vector(outcome: dict | None) -> tuple[float, float]:
 def _cosine_distance(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     """1 − kosinüs-benzerliği (KÜÇÜK=yakın; rms'in "küçük=yakın" sıralama sözleşmesiyle
     TUTARLI — çağıran her iki metrikte de aynı yönde `scored.sort(key=lambda t: t[1])`
-    kullanabilir). Sıfır-norm (yön tanımsız) → maksimum uzaklık 1.0 (savunmacı)."""
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
-    if na <= 1e-12 or nb <= 1e-12:
+    kullanabilir). Sıfır-norm / taşma / sonlu-olmayan → maksimum uzaklık 1.0 (savunmacı)."""
+    if not a or len(a) != len(b):
+        return 1.0
+    if not all(math.isfinite(float(v)) for v in (*a, *b)):
+        return 1.0
+    sa = max(abs(float(x)) for x in a)
+    sb = max(abs(float(y)) for y in b)
+    if sa <= 0.0 or sb <= 0.0:
+        return 1.0
+    an = [float(x) / sa for x in a]
+    bn = [float(y) / sb for y in b]
+    dot = sum(x * y for x, y in zip(an, bn, strict=True))
+    na = math.sqrt(sum(x * x for x in an))
+    nb = math.sqrt(sum(y * y for y in bn))
+    if not (math.isfinite(dot) and math.isfinite(na) and math.isfinite(nb)) or na <= 1e-12 or nb <= 1e-12:
         return 1.0
     cos_sim = max(-1.0, min(1.0, dot / (na * nb)))
     return 1.0 - cos_sim
@@ -359,7 +454,7 @@ def similar_episodes(features: dict[str, float], k: int = 5, kind: str | None = 
     if metric not in ("rms", "cosine"):
         raise ValueError(f"bilinmeyen metric={metric!r} — 'rms' veya 'cosine' olmalı")
     query = {str(kk): float(vv) for kk, vv in (features or {}).items()
-             if isinstance(vv, (int, float)) and not isinstance(vv, bool) and vv == vv}
+             if isinstance(vv, (int, float)) and not isinstance(vv, bool) and math.isfinite(vv)}
     if not query:
         return []
     pool = [ep for ep in recent_episodes(kind=kind, days=days, limit=10_000) if ep.features]
@@ -391,6 +486,12 @@ def similar_episodes(features: dict[str, float], k: int = 5, kind: str | None = 
                 acc += (dq - de) ** 2
             scored.append((ep, math.sqrt(acc / len(shared))))
         else:   # "cosine"
+            # Tur-130 (BULGU-130-33, Gemini 3. denetim): sorgu rejim/sonuç segmentlerini SIFIRLA doldururken epizot
+            # one-hot + sonuç vektörü ekliyordu. İç çarpıma katkı 0, ama ‖e‖ = √(‖e_f‖² + c) büyüyor: (a) yönlü
+            # epizot ABSTAIN'e göre cezalanıyor, (b) c herkes için aynıyken bile büyük normlu YANLIŞ yönlü vektör
+            # (cos 0,90, uzaklık 0,11) BİREBİR aynı yöndeki küçük normlu vektörü (cos 1,00, uzaklık 0,42) yeniyordu.
+            # "Tümü çözülmüş havuzda sıralama adildir" iddiası yanlıştı. Kosinüs yalnız SORGUNUN TANIMLI olduğu
+            # boyutlarda (ortak özellikler) alınır; rejim/sonuç bilgisi sıralamayı bozmaz.
             q_vec: list[float] = []
             e_vec: list[float] = []
             for kk in shared:
@@ -398,13 +499,11 @@ def similar_episodes(features: dict[str, float], k: int = 5, kind: str | None = 
                 sd = sd if sd > 1e-12 else 1.0
                 q_vec.append((query[kk] - m) / sd)
                 e_vec.append((ep.features[kk] - m) / sd)
-            q_vec.extend((0.0,) * len(_REGIME_LABELS))
-            e_vec.extend(_regime_one_hot(ep.tags))
-            q_vec.extend((0.0, 0.0))
-            e_vec.extend(_outcome_vector(ep.outcome))
             scored.append((ep, _cosine_distance(tuple(q_vec), tuple(e_vec))))
     scored.sort(key=lambda t: t[1])
-    return scored[:k]
+    if int(k) <= 0:
+        return []
+    return scored[:int(k)]
 
 
 def _fwd_ret(ep: Episode) -> float | None:

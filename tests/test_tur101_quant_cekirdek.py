@@ -175,8 +175,10 @@ def test_portfoy_kopyasi_backtest_portfolio_ile_birebir():
     from nihai.execution.backtest import backtest_portfolio
     data = {s: _gunluk(_yuruyus(700, seed=k)) for k, s in enumerate(("AAA", "BBB", "CCC"))}
     sira = list(data)
+    # Tur-130 (BULGU-130-46): `backtest_portfolio` varsayılanı iki fazlı (sıradan bağımsız) oldu; kopya motor (ileri
+    # sınama kilidinin dondurduğu) eski sırayı izler → parite eski sırayla (`sira_bagimsiz=False`) aranır.
     r = backtest_portfolio(sira, "1d", data=dict(data), strategy_mode="quant_trend", disable_kill_switch=True,
-                           warmup_bars=60)
+                           warmup_bars=60, sira_bagimsiz=False)
     k = QC.portfoy_kos(data, sira, bas=None, plan=False)
     assert np.asarray(k["eq"]) == pytest.approx(np.asarray(r.equity_curve[1:1 + len(k["eq"])]), abs=0.0)
     assert k["islem"] == r.trades_count > 0
@@ -386,8 +388,10 @@ def test_quant_odak_60_sn_onbellekli(monkeypatch):
 def test_odak_ve_ayni_gun_kurali_bar_cekiminden_once():
     import nihai.execution.main as M
     src = inspect.getsource(M.scan_symbol)
-    assert src.index("_quant_odak()") < src.index("provider.get_bars") and "QUANT_AYNI_GUN" in src
-    assert src.index("QUANT_AYNI_GUN") < src.index("provider.get_bars")
+    # Tur-198 (K3): odak + aynı gün kuralı `_quant_on_muhafiz`da; çağrısı bar çekiminden ÖNCE (davranış: üstteki test).
+    assert src.index("_quant_on_muhafiz(") < src.index("provider.get_bars")
+    muhafiz = inspect.getsource(M._quant_on_muhafiz)
+    assert muhafiz.index("_quant_odak()") < muhafiz.index("QUANT_AYNI_GUN")
 
 
 # ---------------------------------------------------------------------------------------------------

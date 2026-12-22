@@ -29,7 +29,8 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
-from nihai.config import LOG_DIR
+from nihai.atomic_io import atomic_replace, dosya_kilidi, tmp_path
+from nihai.config import DATA_DIR, LOG_DIR
 from nihai.console import ensure_utf8_stdout
 
 # Silinebilir sayılan desenler — HEPSİ yeniden üretilebilir/tarihli operasyon logudur.
@@ -39,8 +40,19 @@ PATTERNS: tuple[str, ...] = (
     r"^decision_log_\d{4}_\d{2}_\d{2}\.txt$",
     r"^auto_screen_\d{8}_\d{6}\.csv$",
     r"^.*\.log\.\d+$",            # boyutla döndürülmüş eskiler (system.log.1 vb.)
+    # 2026-12-16: loguru'nun ZAMAN DAMGALI döndürdüğü eskiler (hub.2026-07-17_16-28-04_739578.log,
+    # system.….log — 9,5 MB'lık parçalar). Aktif `hub.log`/`system.log` bu desene UYMAZ.
+    r"^[a-z_]+\.\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_\d+\.log$",
+    # Oturum başına arşivlenen eski işlem metin günlükleri; işlem defteri `data/trades.csv`dir.
+    r"^trade_log_\d{8}_\d{6}\.txt$",
 )
 DEFAULT_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "30"))
+# Tur-188 (BULGU-188-2): karar günlükleri canlı kararların TEK kaydıdır (huni, otopsi, engel sayımı, kovalama
+# ölçümü hep bunlardan; yeniden ÜRETİLEMEZ). 2026-12-16'da gece görevine `--apply` bağlanınca 12 Eki–11 Kas arası
+# 11 karar günlüğü (24 MB) kalıcı silindi — aynı gün elle yapılan temizlik bunları bilerek DIŞARIDA bırakmıştı.
+# Artık karar günlükleri yalnız SIKIŞTIRILIR (×21: ayda ~1 MB); silme süresi ayrı ve varsayılan 0 = HİÇ silme.
+KARAR_DESENI = r"^decision_log_\d{4}_\d{2}_\d{2}\.txt$"
+DEFAULT_KARAR_DAYS = int(os.getenv("LOG_RETENTION_KARAR_DAYS", "0"))
 # Tur-58 — SİLME ile SAKLAMA arasındaki orta bant: bu yaştan eski ama saklama süresini
 # aşmamış dosyalar SIKIŞTIRILIR. Dış rapor §H'nin eksik yarısı: retention vardı, sıkıştırma
 # yoktu. Karar günlüğü düz metindir ve tekrar eden satır yapısı taşır → gzip oranı yüksektir.
@@ -77,17 +89,35 @@ def _hedef_mi(ad: str) -> bool:
     return any(re.match(pat, ad) for pat in PATTERNS)
 
 
+def _karar_logu_mu(ad: str) -> bool:
+    return re.match(KARAR_DESENI, ad.removesuffix(".gz")) is not None
+
+
+def _silme_kesimi(ad: str, bugun: date, days: int, karar_days: int) -> date | None:
+    """Bu dosya için silme kesim tarihi (bundan eski/eşit silinir); None = bu dosya HİÇ silinmez."""
+    if _karar_logu_mu(ad):
+        if karar_days <= 0:
+            return None
+        return bugun - timedelta(days=max(karar_days, GRACE_DAYS))
+    return bugun - timedelta(days=max(days, GRACE_DAYS))
+
+
 def adaylar(log_dir: Path | None = None, days: int = DEFAULT_DAYS,
-            *, today: date | None = None) -> list[Aday]:
-    """Saklama süresini aşmış, silinebilir desendeki dosyalar (SAF seçim; IO=stat)."""
+            *, today: date | None = None, karar_days: int | None = None) -> list[Aday]:
+    """Saklama süresini aşmış, silinebilir desendeki dosyalar (SAF seçim; IO=stat).
+
+    Karar günlükleri `karar_days` ile ayrı yönetilir (None → `LOG_RETENTION_KARAR_DAYS`, varsayılan 0 = asla)."""
     kok = Path(log_dir) if log_dir else LOG_DIR
     bugun = today or date.today()
-    kesim = bugun - timedelta(days=max(days, GRACE_DAYS))
+    kd = DEFAULT_KARAR_DAYS if karar_days is None else int(karar_days)
     if not kok.exists():
         return []
     out: list[Aday] = []
     for p in sorted(kok.glob("*")):
         if not p.is_file() or not _hedef_mi(p.name.removesuffix(".gz")):
+            continue
+        kesim = _silme_kesimi(p.name, bugun, days, kd)
+        if kesim is None:
             continue
         t = _dosya_tarihi(p)
         if t is None or t > kesim:
@@ -102,7 +132,7 @@ def adaylar(log_dir: Path | None = None, days: int = DEFAULT_DAYS,
 def sikistirma_adaylari(log_dir: Path | None = None,
                         compress_days: int = DEFAULT_COMPRESS_DAYS,
                         days: int = DEFAULT_DAYS,
-                        *, today: date | None = None) -> list[Aday]:
+                        *, today: date | None = None, karar_days: int | None = None) -> list[Aday]:
     """`compress_days`..`days` bandındaki, HENÜZ sıkıştırılmamış hedef dosyalar.
 
     Silme bandına girmiş dosya buraya ALINMAZ: onu sıkıştırmak bir sonraki koşuda
@@ -111,15 +141,16 @@ def sikistirma_adaylari(log_dir: Path | None = None,
     kok = Path(log_dir) if log_dir else LOG_DIR
     bugun = today or date.today()
     ust = bugun - timedelta(days=max(compress_days, GRACE_DAYS))     # bundan eski
-    alt = bugun - timedelta(days=max(days, GRACE_DAYS))              # bundan yeni
+    kd = DEFAULT_KARAR_DAYS if karar_days is None else int(karar_days)
     if not kok.exists():
         return []
     out: list[Aday] = []
     for p in sorted(kok.glob("*")):
         if not p.is_file() or not _hedef_mi(p.name):
             continue
+        alt = _silme_kesimi(p.name, bugun, days, kd)                 # bundan yeni (None: hiç silinmez → alt yok)
         t = _dosya_tarihi(p)
-        if t is None or t > ust or t <= alt:
+        if t is None or t > ust or (alt is not None and t <= alt):
             continue
         try:
             out.append(Aday(p, t, p.stat().st_size))
@@ -130,7 +161,7 @@ def sikistirma_adaylari(log_dir: Path | None = None,
 
 def compress(log_dir: Path | None = None, compress_days: int = DEFAULT_COMPRESS_DAYS,
              days: int = DEFAULT_DAYS, *, apply: bool = False,
-             today: date | None = None) -> dict:
+             today: date | None = None, karar_days: int | None = None) -> dict:
     """Orta bandı gzip'le. apply=False (VARSAYILAN) → hiçbir dosyaya dokunulmaz.
 
     Sıra ÖNEMLİ: önce `.gz` yazılır, sonra kaynak silinir. Ters sırada bir kesinti
@@ -138,7 +169,7 @@ def compress(log_dir: Path | None = None, compress_days: int = DEFAULT_COMPRESS_
     OLDUĞU GİBİ kalır (atomic_io'nun aynı disiplini, tek dosyalık hâli)."""
     import gzip
     import shutil
-    ad = sikistirma_adaylari(log_dir, compress_days, days, today=today)
+    ad = sikistirma_adaylari(log_dir, compress_days, days, today=today, karar_days=karar_days)
     hatalar: list[str] = []
     n = 0
     once = sum(a.boyut for a in ad)
@@ -148,21 +179,31 @@ def compress(log_dir: Path | None = None, compress_days: int = DEFAULT_COMPRESS_
                 "apply": False, "hatalar": hatalar}
     for a in ad:
         hedef = a.yol.with_suffix(a.yol.suffix + ".gz")
+        # Tur-130 (BULGU-130-63) + Tur-186 (14Y-12): benzersiz tmp + dosya_kilidi + atomic_replace ile
+        # eşzamanlı süreçlerde bozuk `.gz` yayını ve erken kaynak silimi engellenir.
+        ara = tmp_path(hedef)
         try:
-            with open(a.yol, "rb") as src, gzip.open(hedef, "wb", compresslevel=6) as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-        except OSError as e:
-            hatalar.append(f"{a.yol.name}: {e}")
+            with dosya_kilidi(hedef.parent / ".retention.lock"):
+                if not a.yol.exists():
+                    continue
+                st = a.yol.stat()
+                with open(a.yol, "rb") as src, gzip.open(ara, "wb", compresslevel=6) as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                atomic_replace(ara, hedef)
+                try:
+                    os.utime(hedef, (st.st_atime, st.st_mtime))
+                except OSError:
+                    pass
+                sonra += hedef.stat().st_size
+                a.yol.unlink()
+        except BaseException as e:
             try:
-                hedef.unlink(missing_ok=True)
+                ara.unlink(missing_ok=True)
             except OSError:
                 pass
-            continue
-        try:
-            sonra += hedef.stat().st_size
-            a.yol.unlink()
-        except OSError as e:
-            hatalar.append(f"{a.yol.name} (kaynak silinemedi): {e}")
+            if not isinstance(e, OSError):
+                raise
+            hatalar.append(f"{a.yol.name}: {e}")
             continue
         n += 1
     return {"aday": len(ad), "sikistirilan": n, "once": once, "sonra": sonra,
@@ -170,12 +211,12 @@ def compress(log_dir: Path | None = None, compress_days: int = DEFAULT_COMPRESS_
 
 
 def purge(log_dir: Path | None = None, days: int = DEFAULT_DAYS,
-          *, apply: bool = False, today: date | None = None) -> dict:
+          *, apply: bool = False, today: date | None = None, karar_days: int | None = None) -> dict:
     """Saklama politikasını uygula. apply=False (VARSAYILAN) → hiçbir şey silinmez.
 
     Dönen: {'aday', 'silinen', 'bayt', 'apply', 'hatalar'}. Silinemeyen dosya (OneDrive
     kilidi/AV) sayımı düşürür ama işlemi DURDURMAZ — bir sonraki koşu tekrar dener."""
-    ad = adaylar(log_dir, days, today=today)
+    ad = adaylar(log_dir, days, today=today, karar_days=karar_days)
     hatalar: list[str] = []
     silinen = 0
     bayt = 0
@@ -200,35 +241,53 @@ def main() -> None:
                     help=f"bu kadar günden eskiler silinir (varsayılan {DEFAULT_DAYS})")
     ap.add_argument("--compress-days", type=int, default=DEFAULT_COMPRESS_DAYS,
                     help=f"bu kadar günden eskiler gzip'lenir (varsayılan {DEFAULT_COMPRESS_DAYS})")
+    ap.add_argument("--karar-days", type=int, default=DEFAULT_KARAR_DAYS,
+                    help="karar günlükleri (decision_log_*) bu kadar günden eskiyse silinir; "
+                         f"0 = ASLA silinmez, yalnız sıkıştırılır (varsayılan {DEFAULT_KARAR_DAYS}; Tur-188)")
     ap.add_argument("--apply", action="store_true",
                     help="GERÇEKTEN uygula (yoksa yalnız ne olacağını gösterir)")
     args = ap.parse_args()
 
-    sk = sikistirma_adaylari(compress_days=args.compress_days, days=args.days)
+    sk = sikistirma_adaylari(compress_days=args.compress_days, days=args.days, karar_days=args.karar_days)
     smb = sum(a.boyut for a in sk) / 1e6
     print(f"logs/ sıkıştırma: {args.compress_days}-{args.days} gün bandı · "
           f"aday {len(sk)} dosya · {smb:.1f} MB")
-    ad = adaylar(days=args.days)
+    ad = adaylar(days=args.days, karar_days=args.karar_days)
     mb = sum(a.boyut for a in ad) / 1e6
-    print(f"logs/ saklama: {args.days} gün · aday {len(ad)} dosya · {mb:.1f} MB")
+    karar_txt = "asla" if args.karar_days <= 0 else f"{args.karar_days} gün"
+    print(f"logs/ saklama: {args.days} gün (karar günlükleri: {karar_txt}) · aday {len(ad)} dosya · {mb:.1f} MB")
     for a in ad[:10]:
         print(f"   {a.tarih}  {a.boyut / 1e6:7.2f} MB  {a.yol.name}")
     if len(ad) > 10:
         print(f"   ... +{len(ad) - 10} dosya daha")
     if not args.apply:
+        print(_data_defterleri(False))
         print("KURU KOŞU — hiçbir şey silinmedi/sıkıştırılmadı. Uygulamak için: --apply")
         return
     if sk:
-        cz = compress(compress_days=args.compress_days, days=args.days, apply=True)
-        oran = (cz["sonra"] / cz["once"]) if cz["once"] else 1.0
+        cz = compress(compress_days=args.compress_days, days=args.days, apply=True, karar_days=args.karar_days)
+        # Tur-130 (BULGU-130-63): tüm adaylar kilitliyken (OneDrive) `sonra = 0` → `1 / 0` ZeroDivisionError atıp
+        # aşağıdaki `purge()` adımını İPTAL ediyordu. Oran yalnız sıkıştırılan baytlar varken.
+        oran_metni = f"×{cz['once'] / cz['sonra']:.1f}" if cz["sonra"] > 0 else "sıkıştırılan yok"
         print(f"SIKIŞTIRILDI: {cz['sikistirilan']} dosya · "
-              f"{cz['once'] / 1e6:.1f} → {cz['sonra'] / 1e6:.1f} MB (×{1 / oran:.1f})")
+              f"{cz['once'] / 1e6:.1f} → {cz['sonra'] / 1e6:.1f} MB ({oran_metni})")
         for h in cz["hatalar"]:
             print(f"   atlandı (kilitli?): {h}")
-    ozet = purge(days=args.days, apply=True)
+    ozet = purge(days=args.days, apply=True, karar_days=args.karar_days)
     print(f"SİLİNDİ: {ozet['silinen']} dosya · {ozet['bayt'] / 1e6:.1f} MB boşaldı")
     for h in ozet["hatalar"]:
         print(f"   atlandı (kilitli?): {h}")
+    print(_data_defterleri(True))
+
+
+def _data_defterleri(uygula: bool) -> str:
+    """Tur-198 (R19): `data/` JSONL ekleme defterlerinin aylık arşivi (silmez, taşır; ana süreç açıksa atlanır).
+    Hata logs/ adımlarını geri almaz — tek satır olarak raporlanır."""
+    try:
+        from nihai import defter_arsivi
+        return defter_arsivi.ozet(defter_arsivi.ana_surec_kapaliyken(DATA_DIR, uygula=uygula), uygula)
+    except Exception as e:  # noqa: BLE001
+        return f"data/ defter arşivi: HATA {type(e).__name__}: {e}"
 
 
 if __name__ == "__main__":

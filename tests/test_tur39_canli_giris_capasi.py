@@ -5,8 +5,8 @@ test_tur39_canli_giris_capasi.py — Tur-39: sinyal fiyatı ≠ İŞLEM fiyatı.
 `df_htf["close"].iloc[-1]`'dir ve `HTF_INTERVAL=1h` iken ~59 dk BAYAT olabilir; pozisyon
 ise 1m barlarla/kotasyonla yönetilir. Sonuç:
   · işlemlerin **%46'sında MFE tam 0,00** — girilen fiyat piyasada YOKTU,
-  · `GAP_STOP` sınıfı **68/68 aleyhte**, ort. −%2,45 / −1,497R, toplam **−299.438 $**
-    (sistemin TÜM net zararından büyük; bu sınıf olmadan kalan 442 işlem +41.804 $),
+  · `GAP_STOP` sınıfı **68/68 aleyhte**, ort. [gizli] / [gizli], toplam **[gizli]**
+    (sistemin TÜM net zararından büyük; bu sınıf olmadan kalan 442 işlem [gizli]),
   · 27'si girişten sonra **2 dakikadan kısa sürede** tetiklenmiş.
 Gerçek bir gap dağılımı simetriktir; 68/68 aleyhte olmak piyasa değil ÖLÇÜM kusurudur.
 
@@ -40,7 +40,7 @@ def _short(price=100.0, stop=102.0, target=96.0) -> Signal:
 @pytest.mark.parametrize(("sig", "canli"), [(_long(), 97.5), (_short(), 102.5)])
 def test_fiyat_stopu_gecmisse_girilmez(sig, canli):
     """GAP_STOP sınıfının kökü: canlı fiyat zaten stop'un ötesindeyken pozisyon açmak,
-    açılır açılmaz −1R'den KÖTÜ kapanmak demektir (ölçülen ort. −1,497R)."""
+    açılır açılmaz −1R'den KÖTÜ kapanmak demektir (ölçülen ort. [gizli])."""
     yeni, why = reanchor_to_live(sig, canli, min_rr=1.5)
     assert yeni is None
     assert "STALE_PRICE_THROUGH_STOP" in why

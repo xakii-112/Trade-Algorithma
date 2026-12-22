@@ -37,6 +37,7 @@ GEREKSİNİM (.env):
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -52,6 +53,7 @@ if sys.platform == "win32":
 import pandas as pd
 from loguru import logger
 
+from nihai.atomic_io import atomic_write_text
 from nihai.config import DATA_DIR
 
 # EDGAR plumbing'i insider.py'den yeniden kullan (CIK eşlemesi + kibar throttle'lı GET).
@@ -89,7 +91,7 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
 
 _client = None                                   # anthropic.Anthropic (lazy, cache)
 _gemini_client = None                            # google.genai.Client (lazy, cache)
-_events_cache: dict[str, pd.DataFrame | None] = {}
+_events_cache: dict[tuple[str, int], pd.DataFrame | None] = {}
 
 # LLM'in dolduracağı yapılandırılmış olay şeması (output_config.format = json_schema).
 # Sayısal aralık kısıtı (min/max) structured-outputs'ta desteklenmez → kodda clamp edilir.
@@ -143,10 +145,15 @@ class EventExtract:
 
 
 def _clamp(x) -> float:
+    """[0, 1]'e kırp. Tur-130 (BULGU-130-56, Gemini 3. denetim): `min(1.0, nan)` Python'da 1,0 döner →
+    magnitude/confidence NaN olan bozuk LLM çıktısı AZAMİ (+1,0) LONG skoru üretiyordu. Sonlu olmayan = 0 (bilgi yok)."""
     try:
-        return max(0.0, min(1.0, float(x)))
+        f = float(x)
     except (TypeError, ValueError):
         return 0.0
+    if not math.isfinite(f):
+        return 0.0
+    return max(0.0, min(1.0, f))
 
 
 def _get_client():
@@ -170,7 +177,10 @@ def _get_client():
 # LLM çıkarım — yapılandırılmış olay (Claude API, output_config.format)
 # ---------------------------------------------------------------------------
 def _to_extract(data: dict) -> EventExtract:
-    """JSON dict → EventExtract (ortak, savunmacı: eksik/bozuk alan = güvenli varsayılan)."""
+    """JSON dict → EventExtract (ortak, savunmacı: eksik/bozuk alan = güvenli varsayılan). Sözlük olmayan girdi
+    (dizi/skaler — Tur-130, BULGU-130-56) olay YOK sayılır."""
+    if not isinstance(data, dict):
+        return EventExtract(rationale="GECERSIZ_JSON")
     return EventExtract(
         event_type=str(data.get("event_type", "none")),
         direction=str(data.get("direction", "neutral")),
@@ -238,7 +248,8 @@ def _extract_anthropic(doc_text: str, model: str) -> tuple[EventExtract | None, 
         return EventExtract(rationale="REFUSAL"), usage
     text = next((getattr(b, "text", "") for b in resp.content if getattr(b, "type", None) == "text"), "")
     data = _loads_lenient(text)
-    return (_to_extract(data) if data else None), usage
+    # Tur-130 (BULGU-130-56): JSON dizi/skaler dönünce `_to_extract` `.get`'te AttributeError atıyordu.
+    return (_to_extract(data) if isinstance(data, dict) and data else None), usage
 
 
 # Gemini structured-output: SDK/model sürüm farkına karşı response_schema yerine
@@ -306,7 +317,7 @@ def _extract_gemini(doc_text: str, model: str) -> tuple[EventExtract | None, dic
     usage = {"input": int(getattr(um, "prompt_token_count", 0) or 0),
              "output": int(getattr(um, "candidates_token_count", 0) or 0)}
     data = _loads_lenient(getattr(resp, "text", "") or "")
-    return (_to_extract(data) if data else None), usage
+    return (_to_extract(data) if isinstance(data, dict) and data else None), usage
 
 
 def _extract_with_usage(doc_text: str, model: str) -> tuple[EventExtract | None, dict]:
@@ -363,12 +374,16 @@ def _iter_8k(cik: int) -> list[tuple[str, str, str]]:
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
+# Tur-130 (BULGU-130-56): gövdesi metin olmayan bloklar (script/style/inline-XBRL gizli başlık) yalnız etiketleri
+# sökülünce ilk 5.000 karakteri XBRL meta gürültüsüyle dolduruyor, "exhibit 99"/"item 2.02" tespiti kaçıyordu.
+_GOVDESIZ_RE = re.compile(r"(?is)<(script|style|ix:header|ix:hidden)\b.*?</\1\s*>")
+_SEMBOL_RE = re.compile(r"^[A-Za-z0-9.\-]{1,10}$")
 _WS_RE = re.compile(r"\s+")
 _EX99_RE = re.compile(r"(?i)ex(?:hibit)?[._\-]?99")
 
 
 def _strip_html(raw: str) -> str:
-    text = _TAG_RE.sub(" ", raw)
+    text = _TAG_RE.sub(" ", _GOVDESIZ_RE.sub(" ", raw))
     text = (text.replace("&nbsp;", " ").replace("&amp;", "&")
                 .replace("&#160;", " ").replace("&#8217;", "'"))
     return _WS_RE.sub(" ", text).strip()
@@ -414,7 +429,11 @@ def _fetch_8k_text(cik: int, accession: str, primary_doc: str) -> str:
 # Olay tablosu kurulumu — accession-keyed disk cache (LLM çağrısını TEKRARLAMA)
 # ---------------------------------------------------------------------------
 def _cache_path(symbol: str):
-    return LLM_DIR / f"{symbol.upper()}.json"
+    """Tur-130 (BULGU-130-56): sembol doğrulanmıyordu ("../../x" yol geçişi). Tur-132 (BULGU-132-2): `match` + `$`
+    sondaki "\\n"yi kabul ediyordu (`AAPL\\n.json`; Tur-131'in sentiment'ta kapattığı açığın kardeşi) → ortak
+    `guvenli_sembol` (fullmatch, ilk karakter harf/rakam, ".." yok)."""
+    from nihai.data.yol_guvenligi import guvenli_sembol
+    return LLM_DIR / f"{guvenli_sembol(symbol)}.json"
 
 
 def _load_raw_cache(symbol: str) -> dict:
@@ -460,11 +479,13 @@ def _build_events(symbol: str, *, max_filings: int = 0) -> pd.DataFrame | None:
         dirty = True
 
     if dirty:
+        # Tur-130 (BULGU-130-56): ÜCRETLİ çıkarımlar kilitsiz ve atomik olmayan `write_text` ile yazılıyordu → çökme/
+        # yarışta dosya bozulup tüm önbellek okunamaz olur ve API YENİDEN faturalanırdı. Atomik yazım.
         try:
             raw["filings"] = store
             raw["as_of"] = time.strftime("%Y-%m-%d")
-            _cache_path(symbol).write_text(json.dumps(raw), "utf-8")
-        except Exception:
+            atomic_write_text(_cache_path(symbol), json.dumps(raw))
+        except Exception:  # noqa: BLE001
             pass
 
     if not store:
@@ -512,10 +533,18 @@ def llm_events(symbol: str, *, refresh: bool = False, max_filings: int = 0
 
     İndeks = datetime.date (filing günü). None → CIK yok / 8-K yok / istemci yok / ağ hatası."""
     s = symbol.upper()
-    if not refresh and s in _events_cache:
-        return _events_cache[s]
-    df = _build_events(s, max_filings=max_filings)
-    _events_cache[s] = df
+    # Tur-130 (BULGU-130-56): bellek önbelleği `max_filings`ten bağımsızdı (5 kayıtla zehirlenip sonraki tam-geçmiş
+    # isteği de 5 kayıt dönüyordu) ve geçici ağ hatasını (None) süreç boyunca saklıyordu. Anahtar (sembol,
+    # max_filings); None önbelleğe yazılmaz.
+    anahtar = (s, int(max_filings))
+    if not refresh and anahtar in _events_cache:
+        return _events_cache[anahtar]
+    try:
+        df = _build_events(s, max_filings=max_filings)
+    except ValueError:
+        return None          # geçersiz sembol
+    if df is not None:
+        _events_cache[anahtar] = df
     return df
 
 

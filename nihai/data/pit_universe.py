@@ -19,6 +19,7 @@ Yine de "bugünün kazananları" evreninden ÇOK daha adil. Gerçek altın stand
 """
 from __future__ import annotations
 
+import re
 import sys
 
 if sys.platform == "win32":
@@ -35,8 +36,19 @@ from nihai.execution.screen import _read_html_tables
 _SP500_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 
 
+_DIPNOT = re.compile(r"\[[^\]]*\]")
+
+
 def _norm(t: str) -> str:
-    return str(t).strip().upper().replace(".", "-")
+    """Ticker normalizasyonu. Tur-130 (BULGU-130-54): Wikipedia dipnotları ("NVDA[3]", "ENRN[2]") sökülmüyordu →
+    "NVDA[3]" küme içindeki "NVDA" ile eşleşmiyor (sonradan eklenen isim geçmiş evrende KALIYORDU = ileri-bakış) ve
+    7 karakterlik "ENRN[2]" uzunluk süzgecine takılıp atılıyordu (çıkarılan isim geri eklenmiyordu = survivorship)."""
+    return _DIPNOT.sub("", str(t)).strip().upper().replace(".", "-")
+
+
+def _tarih(v) -> pd.Timestamp:
+    """Dipnotlu tarih ("September 23, 2024[12]") → Timestamp; çözülemezse NaT."""
+    return pd.to_datetime(_DIPNOT.sub("", str(v)).strip(), errors="coerce")
 
 
 # BULGU-86-3: değişiklik tablosu 2026-08-11'de ayrı maddeye TAŞINDI (revizyon notu: "move to
@@ -59,7 +71,9 @@ def _degisiklik_tablosu(tabs: list[pd.DataFrame]) -> pd.DataFrame | None:
 
 def _current_and_changes() -> tuple[list[str], pd.DataFrame]:
     tabs = _read_html_tables(_SP500_URL)
-    current = tabs[0]
+    # Tur-130 (BULGU-130-54): güncel üye tablosu konumsal `tabs[0]` idi (Tur-86 değişiklik tablosunu tam bu
+    # kırılganlık yüzünden İMZAYLA aramaya geçmişti) → "Symbol" kolonunu taşıyan ilk tablo.
+    current = next((t for t in tabs if "Symbol" in [str(c) for c in t.columns]), tabs[0])
     sym_col = "Symbol" if "Symbol" in current.columns else current.columns[0]
     cur = [_norm(s) for s in current[sym_col].tolist() if str(s).strip()]
     raw = _degisiklik_tablosu(tabs)
@@ -91,7 +105,12 @@ def _current_and_changes() -> tuple[list[str], pd.DataFrame]:
         raise RuntimeError(f"S&P 500 değişiklik tablosunda {sorted(eksik)} kolonu kurulamadı "
                            f"(başlıklar: {[str(c) for c in raw.columns][:8]}) — PIT üyelik KURULAMAZ")
     changes = pd.DataFrame(out)
-    changes["date"] = pd.to_datetime(changes["date"], errors="coerce")
+    # Tur-130 (BULGU-130-54): dipnotlu tarihler NaT olup SESSİZCE düşüyordu (o satırın ekleme/çıkarması hiç geri
+    # sarılmıyordu). Dipnot sökülür; yine çözülemeyen satır SAYILIR ve loglanır (sessiz kayıp yok).
+    changes["date"] = changes["date"].map(_tarih)
+    bozuk = int(changes["date"].isna().sum())
+    if bozuk:
+        logger.warning(f"[pit] değişiklik tablosunda {bozuk} satırın tarihi çözülemedi — geri sarılmadı")
     return cur, changes.dropna(subset=["date"])
 
 

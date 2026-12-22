@@ -115,7 +115,9 @@ def _tokenize(text: str) -> list[str]:
     """Küçük-harf kelime tokenizasyonu (yalnız ASCII harf/kesme işareti dizileri —
     LM sözlüğü İngilizce metin içindir). Boş/str-olmayan girdi → []."""
     s = text if isinstance(text, str) else ""
-    return _WORD_RE.findall(s.lower())
+    # Tur-130 (BULGU-130-40): tırnak/kesme işareti kelimeye yapışıyordu ('strong' → "'strong'", LM'de eşleşme 0).
+    # Baştaki/sondaki kesme işaretleri atılır; içteki (don't, company's) korunur.
+    return [t.strip("'") for t in _WORD_RE.findall(s.lower()) if t.strip("'")]
 
 
 # ---------------------------------------------------------------------------
@@ -204,9 +206,11 @@ def headline_density(counts_by_symbol: dict[str, int]) -> dict:
     vals: list[float] = []
     for v in counts_by_symbol.values():
         try:
-            vals.append(float(v))
+            f = float(v)
         except (TypeError, ValueError):
             continue
+        if math.isfinite(f):          # Tur-130 (BULGU-130-40): tek NaN/inf tüm z-skorları 0 yapıyordu
+            vals.append(f)
     if not vals:
         return dict.fromkeys(counts_by_symbol, 0.0)
     m = sum(vals) / len(vals)
@@ -219,6 +223,9 @@ def headline_density(counts_by_symbol: dict[str, int]) -> dict:
         except (TypeError, ValueError):
             out[str(sym)] = 0.0
             continue
+        if not math.isfinite(vf):
+            out[str(sym)] = 0.0
+            continue
         out[str(sym)] = round((vf - m) / sd, 6) if sd > 1e-12 else 0.0
     return out
 
@@ -227,7 +234,8 @@ def headline_density(counts_by_symbol: dict[str, int]) -> dict:
 # LLM katmanı (router üstünden fail-soft) + birleşik analiz + kalıcılık
 # ---------------------------------------------------------------------------
 _LLM_FIELD_MAP = {"TON": "tone", "YÖN": "direction", "YON": "direction",
-                   "BELIRSIZLIK": "uncertainty", "GEREKCE": "rationale", "GEREKÇE": "rationale"}
+                   "BELIRSIZLIK": "uncertainty", "BELİRSİZLİK": "uncertainty",
+                   "GEREKCE": "rationale", "GEREKÇE": "rationale"}
 
 
 def _parse_llm_fields(out: str) -> dict | None:
@@ -238,7 +246,10 @@ def _parse_llm_fields(out: str) -> dict | None:
         if ":" not in line:
             continue
         k, _, v = line.partition(":")
-        key = _LLM_FIELD_MAP.get(k.strip().upper())
+        # Tur-130 (BULGU-130-40): Türkçe noktalı büyük İ (U+0130) "BELİRSİZLİK" anahtarı eşleşmiyordu; 'i'.upper() ile
+        # gelen yazımlar da noktasız I'ya indirilerek iki biçim birlikte tanınır.
+        ham = k.strip().upper()
+        key = _LLM_FIELD_MAP.get(ham) or _LLM_FIELD_MAP.get(ham.replace("İ", "I"))
         val = v.strip()
         if key and val:
             fields[key] = val

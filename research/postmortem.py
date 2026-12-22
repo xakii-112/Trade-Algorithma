@@ -20,22 +20,20 @@ import argparse
 import csv
 import math
 import statistics
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from nihai import zaman_sozlesmesi as zs
 from nihai.config import DATA_DIR
 from nihai.console import ensure_utf8_stdout
 from nihai.execution.backtest import max_drawdown
 
 TRADES_CSV = DATA_DIR / "trades.csv"
 EQUITY_CSV = DATA_DIR / "equity_curve.csv"
-
-
-def _parse_dt(s: str) -> datetime | None:
-    try:
-        return datetime.fromisoformat(s)
-    except (ValueError, TypeError):
-        return None
+# Tur-198 (N3): R çarpanı minik riskli işlemlerin esiriydi (canlı defter: risk_dollars en düşük 0,22 $; EG [gizli] tek başına
+# ortalamayı sürüklüyordu → ham ort. −0,53R ↔ ortanca −0,18R ↔ ΣPnL/Σrisk −0,25R). Ham ortalama KALIR, yanına sağlam üçlü.
+R_KIRP = 5.0          # stop-yönetimli sistemde |R| > 5 ancak minik risk ya da boşlukla oluşur (planlanan RR ~3)
+KUCUK_RISK = 10.0     # $ — altında R birkaç sentlik hareketle onlarca birim yazar
 
 
 def _parse_period(period: str | None) -> timedelta | None:
@@ -57,11 +55,13 @@ def load_trades(period: str | None = None) -> list[dict]:
     cutoff = None
     delta = _parse_period(period)
     if delta is not None:
-        cutoff = datetime.now() - delta
+        # Tur-198 (N13): `exit_time` ET'dir; yerel `datetime.now()` ile kıyas pencereyi saatlerce kaydırıyordu.
+        cutoff = datetime.now(UTC) - delta
     rows: list[dict] = []
-    with TRADES_CSV.open(encoding="utf-8", newline="") as f:
+    dilim = zs.SOZLESME[("trades.csv", "exit_time")]
+    with TRADES_CSV.open(encoding="utf-8-sig", newline="") as f:      # BOM'lu defterde ilk kolon okunmuyordu (Tur-202)
         for row in csv.DictReader(f):
-            xt = _parse_dt(row.get("exit_time", ""))
+            xt = zs.utc(row.get("exit_time", ""), dilim)
             if cutoff is not None and (xt is None or xt < cutoff):
                 continue
             rows.append(row)
@@ -75,30 +75,91 @@ def load_equity(period: str | None = None) -> list[float]:
     cutoff = None
     delta = _parse_period(period)
     if delta is not None:
-        cutoff = datetime.now() - delta
+        cutoff = datetime.now(UTC) - delta
     series: list[float] = []
-    with EQUITY_CSV.open(encoding="utf-8", newline="") as f:
+    dilim = zs.SOZLESME[("equity_curve.csv", "timestamp")]
+    with EQUITY_CSV.open(encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
-            ts = _parse_dt(row.get("timestamp", ""))
+            ts = zs.utc(row.get("timestamp", ""), dilim)
             if cutoff is not None and (ts is None or ts < cutoff):
                 continue
-            try:
-                series.append(float(row["equity"]))
-            except (ValueError, KeyError, TypeError):
-                continue
+            v = _sonlu(row.get("equity"))
+            if v is not None:
+                series.append(v)
     return series
 
 
-def _f(row: dict, key: str) -> float:
+def _sonlu_pnl(row: dict) -> float | None:
+    raw = row.get("realized_pnl")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
     try:
-        return float(row.get(key) or 0.0)
+        v = float(raw)
+    except (ValueError, TypeError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _f(row: dict, key: str) -> float:
+    raw = row.get(key)
+    if isinstance(raw, bool):
+        return 0.0
+    try:
+        return float(raw or 0.0)
     except (ValueError, TypeError):
         return 0.0
 
 
+def r_ozeti(trades: list[dict]) -> dict:
+    """R çarpanının SAĞLAM özeti (Tur-198, N3). Ham ortalama uçlara (minik risk, boşluk) esirdir; ortanca, dolar ağırlıklı
+    (ΣPnL / Σrisk — her işlem riskiyle ağırlıklı) ve ±`R_KIRP`'te kırpılmış ortalama birlikte okunur."""
+    rs: list[float] = []
+    pnl_t = risk_t = 0.0
+    kucuk = 0
+    for t in trades:
+        r = _sonlu(t.get("r_multiple"))
+        if r is None:
+            continue
+        rs.append(r)
+        p, rd = _sonlu_pnl(t), _sonlu(t.get("risk_dollars"))
+        if p is not None and rd is not None and rd > 0:
+            pnl_t += p
+            risk_t += rd
+            kucuk += rd < KUCUK_RISK
+    if not rs:
+        return {"n": 0, "ortalama": 0.0, "ortanca": 0.0, "dolar_agirlikli": 0.0, "kirpilmis": 0.0, "uc": 0,
+                "kucuk_risk": 0}
+    return {
+        "n": len(rs),
+        "ortalama": statistics.mean(rs),
+        "ortanca": statistics.median(rs),
+        "dolar_agirlikli": (pnl_t / risk_t) if risk_t > 0 else 0.0,
+        "kirpilmis": statistics.mean(max(-R_KIRP, min(R_KIRP, r)) for r in rs),
+        "uc": sum(1 for r in rs if abs(r) > R_KIRP),
+        "kucuk_risk": kucuk,
+    }
+
+
+def _sonlu(raw: object) -> float | None:
+    if isinstance(raw, bool) or raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        v = float(raw)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def compute_metrics(trades: list[dict], equity: list[float]) -> dict:
     """İşlem listesinden temel performans metrikleri."""
-    pnls = [_f(t, "realized_pnl") for t in trades]
+    gecerli: list[tuple[dict, float]] = []
+    for t in trades:
+        v = _sonlu_pnl(t)
+        if v is not None:
+            gecerli.append((t, v))
+    pnls = [v for _, v in gecerli]
     n = len(pnls)
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p < 0]
@@ -107,19 +168,14 @@ def compute_metrics(trades: list[dict], equity: list[float]) -> dict:
     total = sum(pnls)
     pf = (gross_win / gross_loss) if gross_loss > 0 else (math.inf if gross_win > 0 else 0.0)
     expectancy = (total / n) if n else 0.0
-    # İşlem-bazlı Sharpe = ort/std (BOYUTSUZ, örneklem sayısından bağımsız dağılım metriği).
-    # B6 (2026-07-09): eskiden buraya *sqrt(n) çarpılıyordu → o bir Sharpe DEĞİL, t-istatistiği
-    # (anlamlılık) idi; n büyüdükçe şişip yanıltıyordu. Şimdi ikisi AYRI raporlanıyor:
-    #   sharpe_trade = mean/std           → işlem-başı risk-ayarlı getiri (dürüst büyüklük)
-    #   t_stat       = mean/std*sqrt(n)   → "ort. PnL sıfırdan farklı mı?" anlamlılık testi
     sharpe = 0.0
     t_stat = 0.0
     if n > 1:
         sd = statistics.pstdev(pnls)
-        if sd > 0:
+        if sd > 0 and math.isfinite(sd):
             sharpe = statistics.mean(pnls) / sd
             t_stat = sharpe * math.sqrt(n)
-    rs = [_f(t, "r_multiple") for t in trades if t.get("r_multiple")]
+    r = r_ozeti(trades)
     return {
         "n": n,
         "win_rate": (len(wins) / n * 100) if n else 0.0,
@@ -129,12 +185,13 @@ def compute_metrics(trades: list[dict], equity: list[float]) -> dict:
         "total_pnl": total,
         "avg_win": (statistics.mean(wins) if wins else 0.0),
         "avg_loss": (statistics.mean(losses) if losses else 0.0),
-        "avg_r": (statistics.mean(rs) if rs else 0.0),
+        "avg_r": r["ortalama"],
+        "r": r,
         "sharpe_trade": sharpe,
         "t_stat": t_stat,
         "max_drawdown_pct": max_drawdown(equity) if equity else 0.0,
-        "best": max(trades, key=lambda t: _f(t, "realized_pnl")) if trades else None,
-        "worst": min(trades, key=lambda t: _f(t, "realized_pnl")) if trades else None,
+        "best": max(gecerli, key=lambda kv: kv[1])[0] if gecerli else None,
+        "worst": min(gecerli, key=lambda kv: kv[1])[0] if gecerli else None,
     }
 
 
@@ -142,7 +199,10 @@ def _breakdown(trades: list[dict], key: str) -> list[tuple[str, int, float]]:
     """key (strategy/sector) bazında (ad, işlem, toplam_pnl) — pnl'e göre azalan."""
     agg: dict[str, list[float]] = {}
     for t in trades:
-        agg.setdefault(t.get(key) or "—", []).append(_f(t, "realized_pnl"))
+        v = _sonlu_pnl(t)
+        if v is None:
+            continue
+        agg.setdefault(t.get(key) or "—", []).append(v)
     out = [(name, len(v), sum(v)) for name, v in agg.items()]
     return sorted(out, key=lambda x: x[2], reverse=True)
 
@@ -168,7 +228,11 @@ def render_markdown(trades: list[dict], equity: list[float], period: str | None)
         f"| Kazanma oranı (WR) | {m['win_rate']:.1f}% ({m['wins']}K/{m['losses']}Z) |",
         f"| Profit Factor | {_pf_str(m['profit_factor'])} |",
         f"| Expectancy ($/işlem) | {m['expectancy']:+.2f} |",
-        f"| Ortalama R | {m['avg_r']:+.2f} |",
+        f"| Ortalama R (ham — uçlara duyarlı) | {m['avg_r']:+.2f} |",
+        f"| R ortancası | {m['r']['ortanca']:+.2f} |",
+        f"| Dolar ağırlıklı R (ΣPnL / Σrisk) | {m['r']['dolar_agirlikli']:+.2f} |",
+        f"| Kırpılmış ort. R (±{R_KIRP:g}R; uç {m['r']['uc']}, risk<{KUCUK_RISK:g}$ {m['r']['kucuk_risk']}) "
+        f"| {m['r']['kirpilmis']:+.2f} |",
         f"| Toplam PnL | {m['total_pnl']:+,.2f} |",
         f"| Ort. kazanç / kayıp | {m['avg_win']:+,.2f} / {m['avg_loss']:+,.2f} |",
         f"| Sharpe (işlem-bazlı, ort/std) | {m['sharpe_trade']:.2f} |",

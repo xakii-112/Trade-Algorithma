@@ -20,11 +20,13 @@ neye bakıyor? (Sızıntı özellikleri burada anormal yüksek çıkar — teşh
     python -m research.purged_cv                          # en büyük dataset, logistic+gbm
     python -m research.purged_cv --model all --folds 5 --embargo 0.01
     python -m research.purged_cv --csv data/meta_dataset_pit_sp500_event_breakout_1d_2022-01-01.csv
+    python -m research.purged_cv --model logistic --cpcv 6,2   # kombinatoryal: 15 bölme, 5 OOS patikası (Tur-123)
 """
 from __future__ import annotations
 
 import argparse
 import glob
+import math
 import os
 import sys
 
@@ -73,8 +75,26 @@ def purged_folds(n: int, k: int, embargo: int, *, purge: int | None = None):
         gelecek-bilgisi eğitime sızar, OOS-AUC şişer. Sol purge bu sızıntıyı keser (kenarı
         UYDURMAZ; yalnız sahte şişkinliği kaldırır — sonuç daha katı/dürüst).
       purge=None → simetrik (embargo kadar). Etiket horizonu biliniyorsa purge>=horizon geç."""
+    # Tur-130 (BULGU-130-42): negatif embargo kıstırılmıyordu → `embargo=-5` sol/sağ eğitim aralıklarını test bloğunun
+    # İÇİNE taşıyıp 10 test satırını eğitime sızdırıyordu (`ml_hygiene.cpcv_splits` aynı girdiyi reddeder).
+    if int(embargo) < 0:
+        raise ValueError(f"embargo ≥ 0 olmalı (verilen {embargo})")
+    # Tur-165 (BULGU-165-1): n < k iken `linspace` sınırları tekrarlanıp BOŞ test katları, embargo/purge kümeyi aşınca BOŞ
+    # eğitim katları sessizce üretiliyordu (n=10, k=20 → 10 boş test; n=12, k=6, embargo=10 → 6/6 boş eğitim). Boş kümede
+    # model kurma/AUC aşağı akışta ya çöker ya da anlamsız kat sayılır → kurulum anında açıkça reddedilir.
+    if int(k) < 1 or int(n) < int(k):
+        raise ValueError(f"her katın en az bir test satırı olmalı: n={n} ≥ k={k} gerekir")
     left_purge = embargo if purge is None else max(int(purge), 0)
     bounds = np.linspace(0, n, k + 1).astype(int)
+    katlar = list(_katlar(n, k, embargo, purge, left_purge, bounds))
+    bos = [i for i, (tr, _) in enumerate(katlar) if tr.size == 0]
+    if bos:
+        raise ValueError(f"purge/embargo eğitim kümesini boşaltıyor (kat {bos}; n={n}, k={k}, embargo={embargo}, purge={purge})")
+    yield from katlar
+
+
+def _katlar(n: int, k: int, embargo: int, purge: int | None, left_purge: int, bounds: np.ndarray):
+    """`purged_folds` gövdesi (Tur-165: doğrulama için önce hepsi kurulur)."""
     for i in range(k):
         lo, hi = bounds[i], bounds[i + 1]
         test_idx = np.arange(lo, hi)
@@ -84,7 +104,9 @@ def purged_folds(n: int, k: int, embargo: int, *, purge: int | None = None):
         # Prado iki tarafı da horizon kadar purge eder, üstüne embargo). B2 yalnız SOL'u horizon-aware
         # yapmıştı; sağ ham embargo kalınca kümeli/çok-sembollü veride sağ AZ-purge edilip OOS-AUC'yi
         # şişirebiliyordu (kenar UYDURMAZ ama sahte-DAYANIKLI verdikt riski). max(embargo, sol-purge).
-        right = np.arange(min(hi + max(embargo, left_purge), n), n)
+        # Tur-128 (BULGU-128-54, Gemini 3. tur): yorumun söylediği gibi purge ÜSTÜNE embargo — açık purge verildiğinde
+        # sağ boşluk purge + embargo (eskiden max: purge ≥ embargo iken embargo etkisizdi). purge=None → eskisi gibi.
+        right = np.arange(min(hi + (left_purge + embargo if purge is not None else embargo), n), n)
         train_idx = np.concatenate([left, right])
         yield train_idx, test_idx
 
@@ -108,10 +130,15 @@ def suggest_purge(df: pd.DataFrame, *, q: float = 0.95, cap_frac: float = 1 / 3)
     if "bars_held" not in df.columns or len(df) == 0:
         return None
     bh = pd.to_numeric(df["bars_held"], errors="coerce").dropna()
-    bh = bh[bh > 0]
+    # Tur-166 (12Y-10): ±inf `dropna`dan geçer; inf'li q95 `int(ceil(inf))` ile OverflowError
+    # veriyordu (purge hesabı çöküyordu). Sonlu olmayan bars_held ölçüm değildir.
+    bh = bh[np.isfinite(bh.to_numpy(dtype=float)) & (bh > 0)]
     if bh.empty:
         return None
-    horizon = int(np.ceil(float(bh.quantile(q))))
+    q_val = float(bh.quantile(q))
+    if not math.isfinite(q_val):
+        return None
+    horizon = int(np.ceil(q_val))
     n = len(df)
     rows_per_bar = 1.0
     if "entry_time" in df.columns:
@@ -159,7 +186,9 @@ def null_auc_baseline(kind: str, X_all: np.ndarray, y_all: np.ndarray, n: int, f
         aucs: list[float] = []
         for tr_idx, te_idx in purged_folds(n, folds, embargo, purge=purge):
             ytr = y_perm[tr_idx]
-            if len(np.unique(ytr)) < 2:
+            # Tur-166 (12Y-10): tek sınıflı TEST fold'unda AUC tanımsızdır (`_auc` 0,5 uydurur) —
+            # null tabanı o sahte 0,5'e doğru çekiyordu (CPCV kolundaki kuralla aynı).
+            if len(np.unique(ytr)) < 2 or len(np.unique(y_perm[te_idx])) < 2:
                 continue
             model = _build_model(kind, X_all[tr_idx], ytr, l2=l2)
             aucs.append(_auc(y_perm[te_idx], model.predict_proba(X_all[te_idx])))
@@ -168,6 +197,147 @@ def null_auc_baseline(kind: str, X_all: np.ndarray, y_all: np.ndarray, n: int, f
     if not rep_means:
         return None
     return float(np.mean(rep_means)), float(np.std(rep_means))
+
+
+def cpcv_yollari(bolmeler: list, n_groups: int) -> list[list[tuple[int, int]]]:
+    """CPCV OOS PATİKALARI (López de Prado Ch.12): her grup C(N,k)·k/N bölmede test edilir; patika j,
+    her grup için o grubu test eden j-inci bölmeyi seçer. Dönüş: patika başına [(grup, bölme_no)] —
+    her patika TÜM grupları TAM BİR KEZ kapsar (tek bir OOS tarihi gibi)."""
+    gruba_gore: dict[int, list[int]] = {g: [] for g in range(n_groups)}
+    for si, (_, _, kombo) in enumerate(bolmeler):
+        for g in kombo:
+            gruba_gore[g].append(si)
+    n_yol = min(len(v) for v in gruba_gore.values()) if gruba_gore else 0
+    return [[(g, gruba_gore[g][j]) for g in range(n_groups)] for j in range(n_yol)]
+
+
+def cpcv_degerlendir(kind: str, X_all: np.ndarray, y_all: np.ndarray, pnl_all: np.ndarray, n: int,
+                     n_groups: int, n_test: int, embargo: int, *, purge: int | None, l2: float,
+                     thr: float, null_reps: int = 0) -> dict | None:
+    """Kombinatoryal purged CV (Tur-123; `nihai.ai.ml_hygiene.cpcv_splits` — yazılmış, testli, ÇAĞRILMAYAN
+    araştırma aracıydı). Klasik K-fold her bloğu BİR KEZ test eder → TEK OOS patikası; CPCV C(N,k) bölme
+    ve C(N,k)·k/N patika üretir → "kapı tabanı yeniyor mu?" sorusu tek bir tarih yerine bir patika
+    DAĞILIMINDA sorulur (PBO'nun girdisi). Purge/embargo `purged_folds` ile aynı sözleşmededir.
+
+    Patika AUC'si birleştirilmiş OOS tahminlerinden; patika kapısı aynı eşikle tutulan işlemlerin
+    beklentisi ↔ TABAN (tüm satırlar — her patika tüm grupları kapsadığı için taban HER patikada aynıdır)."""
+    from nihai.ai.ml_hygiene import cpcv_paths, cpcv_splits
+
+    bolmeler = cpcv_splits(n, n_groups, n_test, embargo=embargo, purge=purge)
+    yol_bilgi = cpcv_paths(n_groups, n_test)
+    if not bolmeler or not yol_bilgi:
+        print(f"  CPCV kurulamadı (n={n}, N={n_groups}, k={n_test})")
+        return None
+    sinir = np.linspace(0, n, n_groups + 1).astype(int)
+    tahmin: dict[tuple[int, int], np.ndarray] = {}      # (bölme, grup) → o grubun OOS olasılıkları
+    bolme_auc: list[float | None] = []
+    for si, (tr_idx, te_idx, kombo) in enumerate(bolmeler):
+        ytr = y_all[tr_idx]
+        if len(np.unique(ytr)) < 2:
+            print(f"  bölme {si} {kombo}: eğitimde tek sınıf, atlandı")
+            continue
+        model = _build_model(kind, X_all[tr_idx], ytr, l2=l2)
+        pte = model.predict_proba(X_all[te_idx])
+        yte = y_all[te_idx]
+        # Tur-159 (10Y-11): tek-sınıflı test bölmesine sahte AUC=0.5 yerine None yaz.
+        bolme_auc.append(_auc(yte, pte) if len(np.unique(yte)) >= 2 else None)
+        konum = {int(i): j for j, i in enumerate(te_idx)}
+        for g in kombo:
+            satir = np.arange(sinir[g], sinir[g + 1])
+            tahmin[(si, g)] = pte[[konum[int(i)] for i in satir]]
+    yollar = cpcv_yollari(bolmeler, n_groups)
+    base_pf, base_e, _ = _pf_exp(pnl_all)
+    yol_sonuc: list[dict] = []
+    for j, yol in enumerate(yollar):
+        if any((si, g) not in tahmin for g, si in yol):
+            continue                                       # atlanan bölme bu patikayı eksik bırakır
+        p = np.concatenate([tahmin[(si, g)] for g, si in yol])
+        auc = _auc(y_all, p)
+        kept = pnl_all[p >= thr]
+        g_pf, g_e, _ = _pf_exp(kept) if len(kept) >= 5 else (0.0, 0.0, 0.0)
+        yol_sonuc.append({"yol": j, "auc": float(auc), "kept": int(len(kept)), "gate_e": float(g_e),
+                          "gate_pf": float(g_pf), "olculdu": bool(len(kept) >= 5)})
+        print(f"  patika {j}: OOS-AUC {auc:.3f} | kapı(≥{thr}) al {len(kept):>5} E {g_e:+7.1f} PF {g_pf:4.2f}"
+              f" | taban E {base_e:+7.1f} PF {base_pf:4.2f}")
+    if not yol_sonuc:
+        print("  CPCV: tamamlanan patika yok")
+        return None
+    aucs = np.array([r["auc"] for r in yol_sonuc])
+    olc = [r for r in yol_sonuc if r["olculdu"]]
+    kazanan = sum(1 for r in olc if r["gate_e"] > base_e)
+    gecerli_auc = [float(a) for a in bolme_auc if a is not None and math.isfinite(a)]
+    ort_bolme = float(np.mean(gecerli_auc)) if gecerli_auc else None
+    std_bolme = float(np.std(gecerli_auc)) if gecerli_auc else None
+    bolme_txt = f"{ort_bolme:.3f} ± {std_bolme:.3f}" if ort_bolme is not None else "n/a"
+    print(f"\n  CPCV N={n_groups} k={n_test}: {len(bolmeler)} bölme · {len(yol_sonuc)}/{yol_bilgi['n_paths']} patika")
+    print(f"  bölme OOS-AUC ort {bolme_txt} · patika AUC "
+          f"{aucs.mean():.3f} (min {aucs.min():.3f} / max {aucs.max():.3f})")
+    separated: bool | None = None
+    if null_reps > 0 and ort_bolme is not None:
+        nb = _null_auc_bolmeler(kind, X_all, y_all, bolmeler, l2=l2, reps=null_reps)
+        if nb is not None:
+            margin = max(0.02, 2 * nb[1])
+            separated = bool(ort_bolme > nb[0] + margin)
+            print(f"  NULL taban (aynı CPCV bölmeleri, {null_reps} tekrar): ort {nb[0]:.3f} ± {nb[1]:.3f} "
+                  f"(marj {margin:.3f}) → {'AYRIŞIYOR' if separated else 'AYRIŞMIYOR'}")
+    durable = cpcv_hukum([r["auc"] for r in yol_sonuc], [r["gate_e"] for r in olc], base_e)
+    if separated is not None:
+        durable = durable and separated
+    print(f"  KAPI vs TABAN: kapının tabanı yendiği patika {kazanan}/{len(olc)} (ölçülen) · "
+          f"→ VERDİKT: {'DAYANIKLI (patika dağılımında)' if durable else 'kenar YOK / dayanıklı değil'}")
+    return {"yontem": "cpcv", "n_groups": n_groups, "n_test": n_test, "n_splits": len(bolmeler),
+            "n_paths": len(yol_sonuc),
+            "split_aucs": [None if a is None else float(a) for a in bolme_auc],
+            "auc": float(aucs.mean()), "auc_min": float(aucs.min()), "auc_max": float(aucs.max()),
+            "paths": yol_sonuc, "base_e": float(base_e), "gate_wins": kazanan,
+            "null_separated": separated, "durable": durable}
+
+
+def cpcv_hukum(yol_auc: list[float], kapi_e: list[float], base_e: float) -> bool:
+    """CPCV dayanıklılık hükmü — klasik K-fold verdiktinin (`main`) patika karşılığı: ortalama patika AUC > 0,53 VE
+    kapı, ÖLÇÜLEN patikaların en fazla birinde tabana yenilir VE kapının ortalama beklentisi hem tabanın hem 0'ın
+    üstünde. `kapi_e` yalnız kapının ölçüldüğü (≥5 işlem tutan) patikalardır; boşsa hüküm kurulmaz.
+    bool(): numpy karşılaştırması np.bool_ döndürür ve JSON'a yazılamaz (BULGU-123-4)."""
+    if not kapi_e or not yol_auc:
+        return False
+    if len(kapi_e) < max(3, len(yol_auc) - 1):
+        return False
+    kazanan = sum(1 for g in kapi_e if g > base_e)
+    return bool(float(np.mean(yol_auc)) > 0.53 and kazanan >= max(1, len(kapi_e) - 1)
+                and float(np.mean(kapi_e)) > max(base_e, 0.0))
+
+
+def _null_auc_bolmeler(kind: str, X_all: np.ndarray, y_all: np.ndarray, bolmeler: list, *, l2: float,
+                       reps: int) -> tuple[float, float] | None:
+    """`null_auc_baseline`ın CPCV karşılığı: etiket karıştırılır, AYNI bölmelerde ortalama OOS-AUC."""
+    rep_means: list[float] = []
+    for rep in range(reps):
+        y_perm = np.random.default_rng(1000 + rep).permutation(y_all)
+        aucs = []
+        for tr_idx, te_idx, _ in bolmeler:
+            ytr = y_perm[tr_idx]
+            yte_p = y_perm[te_idx]
+            if len(np.unique(ytr)) < 2 or len(np.unique(yte_p)) < 2:
+                continue
+            m = _build_model(kind, X_all[tr_idx], ytr, l2=l2)
+            aucs.append(_auc(yte_p, m.predict_proba(X_all[te_idx])))
+        if aucs:
+            rep_means.append(float(np.mean(aucs)))
+    if not rep_means:
+        return None
+    return float(np.mean(rep_means)), float(np.std(rep_means))
+
+
+def _cpcv_arg(deger: str | None) -> tuple[int, int] | None:
+    if not deger:
+        return None
+    try:
+        a, b = (int(x) for x in str(deger).split(","))
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("--cpcv N,K biçiminde olmalı (ör. 6,2)") from e
+    if a < 2 or b < 1 or b >= a:
+        raise argparse.ArgumentTypeError("--cpcv: N ≥ 2 ve 1 ≤ K < N olmalı")
+    return a, b
 
 
 def main():
@@ -185,6 +355,9 @@ def main():
     ap.add_argument("--null-reps", type=int, default=5,
                     help="etiket-karıştırma NULL taban tekrar sayısı (0=atla). Gözlenen AUC "
                          "bu tabandan ayrışmıyorsa kenar-yok ile tutarlı (KALEM 2)")
+    ap.add_argument("--cpcv", type=_cpcv_arg, default=None, metavar="N,K",
+                    help="kombinatoryal purged CV (López de Prado Ch.12): N grup, K test grubu → C(N,K) "
+                         "bölme, C(N,K)·K/N OOS patikası. Verilmezse klasik K-fold (bit-denk; Tur-123)")
     args = ap.parse_args()
 
     csv_path = args.csv
@@ -216,8 +389,18 @@ def main():
         args.model, [args.model])
     report = {"dataset": csv_path, "rows": n, "folds": args.folds, "embargo": embargo,
               "purge": purge, "models": {}}
+    if args.cpcv:
+        report["cpcv"] = list(args.cpcv)
 
     for kind in models:
+        if args.cpcv:
+            nG, nT = args.cpcv
+            print(f"\n{'='*68}\n  MODEL = {kind.upper()}  —  CPCV N={nG} k={nT}\n{'='*68}")
+            sonuc = cpcv_degerlendir(kind, X_all, y_all, pnl_all, n, nG, nT, embargo, purge=purge,
+                                     l2=args.l2, thr=args.thr, null_reps=args.null_reps)
+            if sonuc is not None:
+                report["models"][kind] = sonuc
+            continue
         print(f"\n{'='*68}\n  MODEL = {kind.upper()}  —  {args.folds}-fold purged CV\n{'='*68}")
         fold_aucs, fold_base_e = [], []
         # (kapı E, base E) ÇİFT olarak saklanır: kapı yalnız kept>=5 foldlarda ölçülür;
@@ -234,21 +417,24 @@ def main():
             model = _build_model(kind, X_all[tr_idx], ytr, l2=args.l2)
             Xte, yte, pnlte = X_all[te_idx], y_all[te_idx], pnl_all[te_idx]
             pte = model.predict_proba(Xte)
-            auc = _auc(yte, pte)
+            auc = _auc(yte, pte) if len(np.unique(yte)) >= 2 else float("nan")
             base_pf, base_e, base_wr = _pf_exp(pnlte)
             kept = pnlte[pte >= args.thr]
             g_pf, g_e, g_wr = _pf_exp(kept) if len(kept) >= 5 else (0.0, 0.0, 0.0)
-            fold_aucs.append(auc)
+            if math.isfinite(auc):
+                fold_aucs.append(auc)
             fold_base_e.append(base_e)
             if len(kept) >= 5:
                 fold_gate_pairs.append((g_e, base_e))
             kept_n_tot += len(kept)
             base_n_tot += len(pnlte)
             flag = "  ←" if (len(kept) >= 5 and g_e > base_e and g_pf > 1.0) else ""
-            print(f"  fold {fi}: OOS-AUC {auc:.3f} | base E {base_e:+7.1f} PF {base_pf:4.2f} "
+            auc_txt = f"{auc:.3f}" if math.isfinite(auc) else "n/a  "
+            print(f"  fold {fi}: OOS-AUC {auc_txt} | base E {base_e:+7.1f} PF {base_pf:4.2f} "
                   f"| kapı(≥{args.thr}) al {len(kept):>4} E {g_e:+7.1f} PF {g_pf:4.2f}{flag}")
-            for f, d in permutation_importance(model, Xte, yte, base_auc=auc, seed=fi).items():
-                imp_accum[f].append(d)
+            if math.isfinite(auc):
+                for f, d in permutation_importance(model, Xte, yte, base_auc=auc, seed=fi).items():
+                    imp_accum[f].append(d)
 
         if not fold_aucs:
             continue
@@ -278,7 +464,10 @@ def main():
             pos_folds = int((ge > be).sum())
             print(f"  KAPI vs BASE: kapı E ort {ge.mean():+.1f} | base E ort {be.mean():+.1f} | "
                   f"kapı kazandığı fold {pos_folds}/{len(ge)} | tutma %{100*kept_n_tot/base_n_tot:.0f}")
-            durable = (auc_arr.mean() > 0.53 and ge.mean() > be.mean() and pos_folds >= len(ge) - 1
+            durable = (auc_arr.mean() > 0.53 and ge.mean() > be.mean()
+                       and len(ge) >= max(3, len(fold_aucs) - 1)
+                       # Tur-203 (BULGU-203-24): payda DEĞERLENDİRİLEN fold'lar (live_retrain ile aynı kural, 132-Y22)
+                       and pos_folds >= max(1, len(fold_aucs) - 1)
                        and ge.mean() > 0)
             # KALEM 2: null hesaplandıysa AYRIŞMA da şart (AUC şans eseri yüksek olabilir).
             if separated is not None:

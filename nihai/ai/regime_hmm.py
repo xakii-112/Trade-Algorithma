@@ -219,18 +219,32 @@ def gaussian_hmm_fit(x: ArrayLike, n_states: int = 2, max_iter: int = 200,
     fit'i çağırır; kapıyı çağıranların her birine koymak aynı yamanın üç kopyası olurdu.
     """
     arr = _clean_1d(x, min_len=30)
-    if arr is None:
+    if arr is None or isinstance(n_states, bool):
+        return None
+    if isinstance(n_states, float) and not float(n_states).is_integer():
         return None
     try:
         k = int(n_states)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not 2 <= k <= 6 or arr.size < 10 * k:
         return None
-    if float(np.std(arr)) <= 0.0:
+    # Tur-166 (12Y-9): `max_iter`/`tol` doğrulanmıyordu — max_iter=0 EM'i hiç koşturmadan
+    # ilk tahmini "uyum" diye döndürüyor, tol=NaN yakınsama testini hep False yapıyor,
+    # negatif tol hiç yakınsamıyordu; bool (True=1) sessizce tek adıma iniyordu.
+    if isinstance(max_iter, bool) or isinstance(tol, bool):
+        return None
+    try:
+        mi = int(max_iter)
+        tl = float(tol)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if mi < 1 or not math.isfinite(tl) or tl < 0.0:
+        return None
+    if float(np.std(arr)) <= 1e-12 * max(1.0, abs(float(np.mean(arr)))):
         return None            # sabit seri: rejim kavramı tanımsız
     out = _hmm_fit_cached(np.ascontiguousarray(arr, dtype=float).tobytes(),
-                          k, int(max_iter), float(tol))
+                          k, mi, tl)
     # Önbellekteki sözlük PAYLAŞILIR; çağıran onu değiştirirse sonraki isabet kirlenirdi.
     return copy.deepcopy(out) if out is not None else None
 
@@ -314,8 +328,22 @@ def _unpack(model: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray
     k = means.size
     if k < 2 or stds.size != k or trans.shape != (k, k) or start.size != k:
         return None
-    if not (np.all(np.isfinite(means)) and np.all(stds > 0.0) and np.all(trans >= 0.0)):
+    # Tur-166 (12Y-9): σ=inf, NaN/inf geçiş ya da başlangıç, sıfır toplamlı satır eskiden
+    # geçiyordu → NaN olasılıklar "ölçüm" diye dönüyordu. Satırlar ve başlangıç 1'e
+    # normalize edilir (normalize olmayan bir geçiş matrisi olasılık kütlesi yaratır/yok eder).
+    if not (np.all(np.isfinite(means)) and np.all(np.isfinite(stds)) and np.all(stds > 0.0)):
         return None
+    if not (np.all(np.isfinite(trans)) and np.all(trans >= 0.0)):
+        return None
+    if not (np.all(np.isfinite(start)) and np.all(start >= 0.0)):
+        return None
+    row_sum = trans.sum(axis=1)
+    start_sum = float(start.sum())
+    if not (np.all(np.isfinite(row_sum)) and np.all(row_sum > 0.0)
+            and math.isfinite(start_sum) and start_sum > 0.0):
+        return None
+    trans = trans / row_sum[:, None]
+    start = start / start_sum
     return (means, stds, np.log(np.maximum(trans, _TRANS_FLOOR)),
             np.log(np.maximum(start, _TRANS_FLOOR)))
 
@@ -352,13 +380,20 @@ def hmm_filter(x: ArrayLike, model: dict) -> dict | None:
         predicted[t] = prior
         le = log_emis[t]
         m = float(le.max())
+        # Tur-166 (12Y-9): tüm yoğunluklar −inf (uç gözlem) iken `le − m` = NaN idi ve
+        # `NaN <= 0` False olduğu için NaN olasılıklar ölçüm gibi dönüyordu.
+        if not math.isfinite(m):
+            return None
         un = prior * np.exp(le - m)
         s = float(un.sum())
-        if s <= 0.0:                       # tüm durumlar imkânsız → ölçüm yapılamaz
+        if not math.isfinite(s) or s <= 0.0:   # tüm durumlar imkânsız → ölçüm yapılamaz
             return None
         total += m + math.log(s)
         filtered[t] = un / s
         prior = filtered[t] @ trans
+    if not (math.isfinite(total) and np.all(np.isfinite(filtered))
+            and np.all(np.isfinite(predicted))):
+        return None
     return {"filtered": filtered, "predicted": predicted, "loglik": float(total),
             "causal": True, "n": int(t_len)}
 
@@ -385,7 +420,11 @@ def hmm_smooth(x: ArrayLike, model: dict) -> dict | None:
     log_beta = _backward(log_emis, log_trans)
     log_gamma = log_alpha + log_beta
     log_gamma -= _lse(log_gamma, axis=1, keepdims=True)
-    return {"smoothed": np.exp(log_gamma), "loglik": float(ll), "causal": False,
+    smoothed = np.exp(log_gamma)
+    # Tur-166 (12Y-9): sonlu olmayan olasılık bir ölçüm değildir → None.
+    if not np.all(np.isfinite(smoothed)):
+        return None
+    return {"smoothed": smoothed, "loglik": float(ll), "causal": False,
             "n": int(arr.size)}
 
 
@@ -476,6 +515,10 @@ def hmm_transition_summary(model: dict) -> dict | None:
     try:
         vals, vecs = np.linalg.eig(trans.T)
         idx = int(np.argmin(np.abs(vals - 1.0)))
+        # Tur-128 (BULGU-128-87): 1 özdeğeri TEKRARLIYSA zincir indirgenebilirdir → durağan dağılım TEK değildir
+        # (docstring None söz veriyor; eskiden ilk özvektör [1, 0] dönüyordu).
+        if int(np.sum(np.abs(vals - 1.0) < 1e-6)) > 1:
+            raise np.linalg.LinAlgError("indirgenebilir zincir — durağan dağılım tek değil")
         if abs(vals[idx] - 1.0) < 1e-6:
             v = np.real(vecs[:, idx])
             total = float(v.sum())
@@ -516,6 +559,33 @@ def hmm_state_labels(model: dict, vol_low_q: float = 0.33,
     return labels
 
 
+def _tek_durum_bic(x: ArrayLike) -> float | None:
+    """Tek rejim (bağımsız Gauss) modelinin BIC'i: 2 parametre, kapalı form."""
+    arr = _clean_1d(x, min_len=30)
+    if arr is None:
+        return None
+    var = float(np.var(arr))
+    if not math.isfinite(var) or var <= 0.0:
+        return None
+    n = arr.size
+    return float(n * (math.log(2.0 * math.pi * var) + 1.0) + 2.0 * math.log(n))
+
+
+def _tek_durum_t_bic(x: ArrayLike) -> float | None:
+    """Tek rejimli KALIN KUYRUKLU (bağımsız Student-t, 3 parametre) modelin BIC'i."""
+    arr = _clean_1d(x, min_len=30)
+    if arr is None or float(np.std(arr)) <= 0.0:
+        return None
+    from scipy import stats
+    try:
+        olcek = float(np.std(arr))
+        nu, mu, s = stats.t.fit(arr / olcek)
+        ll = float(np.sum(stats.t.logpdf(arr / olcek, nu, mu, s))) - arr.size * math.log(olcek)
+    except (ValueError, RuntimeError, FloatingPointError):
+        return None
+    return -2.0 * ll + 3.0 * math.log(arr.size) if math.isfinite(ll) else None
+
+
 def hmm_select_states(x: ArrayLike, candidates: tuple[int, ...] = (2, 3, 4)) -> dict | None:
     """Durum SAYISINI veriden seçer (BIC en küçük). Rejim sayısı bir MODEL KARARIDIR;
     elle 2 seçmek "iki rejim vardır" varsayımını gizli bırakır.
@@ -537,5 +607,12 @@ def hmm_select_states(x: ArrayLike, candidates: tuple[int, ...] = (2, 3, 4)) -> 
         return None
     best_bic, best_k = scored[0]
     delta = float(scored[1][0] - best_bic) if len(scored) > 1 else None
-    return {"best": int(best_k), "decisive": bool(delta is not None and delta >= 2.0),
-            "delta_bic": delta, "fits": fits}
+    # Tur-203 (BULGU-203-26): k=1 aday değildi → rejimsiz gürültüde 12/12 "2 rejim, BIC kesin" deniyordu. Tek Gauss'un
+    # BIC'i kapalı formdadır; seçilen model onu da ≥2 puan geçmedikçe hüküm KESİN değildir.
+    # Tur-204 (BULGU-204-20): günlük getiri rejimsizken de kalın kuyrukludur; iki Gauss'un karışımı bu kuyruğu taklit edip
+    # tek Gauss'u hep yeniyordu ("2 rejim, kesin"). Tek rejimin adayı artık Gauss ile Student-t'nin iyisidir.
+    tekler = [b for b in (_tek_durum_bic(x), _tek_durum_t_bic(x)) if b is not None]
+    bic1 = min(tekler) if tekler else None
+    tek_yeterli = bic1 is not None and bic1 - best_bic < 2.0
+    return {"best": int(best_k), "decisive": bool(delta is not None and delta >= 2.0 and not tek_yeterli),
+            "delta_bic": delta, "bic_tek_durum": bic1, "tek_durum_yeterli": tek_yeterli, "fits": fits}

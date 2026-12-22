@@ -29,6 +29,7 @@ eksik submissions'ı vb. survivorship'i tam çözmez. Gerçek altın standart yi
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import threading
@@ -46,7 +47,9 @@ import pandas as pd
 from loguru import logger
 
 from nihai import net
+from nihai.atomic_io import atomic_write_text
 from nihai.config import DATA_DIR
+from nihai.data.yol_guvenligi import guvenli_sembol
 
 INSIDER_DIR = DATA_DIR / "insider_cache"
 INSIDER_DIR.mkdir(parents=True, exist_ok=True)
@@ -56,12 +59,13 @@ INSIDER_DIR.mkdir(parents=True, exist_ok=True)
 _THROTTLE = float(os.getenv("SEC_THROTTLE", "0.2"))   # ~5 req/s (SEC limiti 10/s)
 _request_lock = threading.Lock()
 _retry_after = 0.0
+_get_hata_sayaci = 0      # Tur-131 (BULGU-131-K5): başarısız EDGAR GET sayısı (geçici hata ↔ "veri yok" ayrımı)
 
 CIK_MAP_URL = "https://www.sec.gov/files/company_tickers.json"
 SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 
 _cik_map: dict[str, int] | None = None
-_events_cache: dict[str, pd.DataFrame | None] = {}
+_events_cache: dict[str, tuple[float, pd.DataFrame | None]] = {}
 
 
 def _headers() -> dict[str, str]:
@@ -71,7 +75,7 @@ def _headers() -> dict[str, str]:
 
 def _get(url: str, *, as_json: bool = True, timeout: float = 15.0):
     """EDGAR GET (kibar throttle + tek deneme). Hata → None (sessiz, çağıran karar verir)."""
-    global _retry_after
+    global _retry_after, _get_hata_sayaci
     try:
         import requests
     except Exception:
@@ -98,8 +102,12 @@ def _get(url: str, *, as_json: bool = True, timeout: float = 15.0):
         r.raise_for_status()
         return r.json() if as_json else r.text
     except Exception as e:
+        _get_hata_sayaci += 1          # Tur-131 (BULGU-131-K5): geçici hata, "Form 4 yok"tan AYRILSIN
         logger.debug(f"[insider] GET başarısız {url}: {e}")
         return None
+
+
+CIK_MAP_GUN = 30          # disk eşlemesinin ömrü
 
 
 def _load_cik_map() -> dict[str, int]:
@@ -108,10 +116,14 @@ def _load_cik_map() -> dict[str, int]:
     if _cik_map is not None:
         return _cik_map
     disk = INSIDER_DIR / "_cik_map.json"
+    eski: dict[str, int] = {}
     if disk.exists():
         try:
-            _cik_map = {k: int(v) for k, v in json.loads(disk.read_text("utf-8")).items()}
-            return _cik_map
+            eski = {k: int(v) for k, v in json.loads(disk.read_text("utf-8")).items()}
+            # Tur-204 (BULGU-204-17): eşleme hiç yenilenmiyordu → yeni halka arzlar/kod değişiklikleri kalıcı "CIK yok".
+            if time.time() - disk.stat().st_mtime < CIK_MAP_GUN * 86400:
+                _cik_map = eski
+                return _cik_map
         except Exception:
             pass
     data = _get(CIK_MAP_URL)
@@ -124,10 +136,14 @@ def _load_cik_map() -> dict[str, int]:
                 continue
     if out:
         try:
-            disk.write_text(json.dumps(out), "utf-8")
+            atomic_write_text(disk, json.dumps(out))
         except Exception:
             pass
-    _cik_map = out
+        _cik_map = out
+    elif eski:                       # yenileme başarısız: bayat eşleme > eşleme yok (sonraki çağrı yeniden dener)
+        return eski
+    # Tur-131 (BULGU-131-K5): boş eşleme (ağ hatası) süreç belleğine YAZILMAZ — eskiden `{}` süreç ömrü boyunca
+    # önbellekte kalıp HER sembolü "CIK yok" yapıyordu (BULGU-14 hata yapışması).
     return out
 
 
@@ -245,11 +261,13 @@ def _parse_form4(cik: int, accession: str, primary_doc: str) -> list[dict]:
         ad = None
         if amounts is not None:
             try:
-                shares = float(_val(amounts, "transactionShares") or 0)
+                sv = float(_val(amounts, "transactionShares") or 0)
+                shares = sv if (math.isfinite(sv) and sv >= 0.0) else None
             except (TypeError, ValueError):
                 shares = None
             try:
-                price = float(_val(amounts, "transactionPricePerShare") or 0)
+                pv = float(_val(amounts, "transactionPricePerShare") or 0)
+                price = pv if (math.isfinite(pv) and pv >= 0.0) else None
             except (TypeError, ValueError):
                 price = None
             ad = _val(amounts, "transactionAcquiredDisposedCode")
@@ -295,37 +313,76 @@ def _build_events(symbol: str) -> pd.DataFrame | None:
     return df.sort_index()
 
 
+def _disk_taze(raw: dict, p) -> bool:
+    """Tur-131 (BULGU-131-K5, Gemini 4. denetim): disk önbelleğinde TTL yoktu — 25 Haziran'da yazılan AAPL.json
+    süresiz servis ediliyordu (yeni Form 4'ler hiç görünmez). Dolu kayıt `INSIDER_CACHE_TTL_DAYS` (vars. 7) gün,
+    boş kayıt (CIK/Form 4 yok) `INSIDER_NEG_TTL_HOURS` (vars. 24) saat geçerlidir. Yaş `as_of`tan, yoksa dosya
+    zamanından ölçülür."""
+    try:
+        gun = float(os.getenv("INSIDER_CACHE_TTL_DAYS", "7"))
+        neg_saat = float(os.getenv("INSIDER_NEG_TTL_HOURS", "24"))
+    except ValueError:
+        gun, neg_saat = 7.0, 24.0
+    try:
+        yazildi = time.mktime(time.strptime(str(raw["as_of"]), "%Y-%m-%d"))
+    except Exception:
+        try:
+            yazildi = p.stat().st_mtime
+        except OSError:
+            return False
+    yas_sn = time.time() - yazildi
+    sinir = (gun * 86400.0) if raw.get("events") else (neg_saat * 3600.0)
+    return yas_sn < sinir
+
+
 def insider_events(symbol: str, *, refresh: bool = False) -> pd.DataFrame | None:
     """Sembolün insider olay tablosu (filing-tarihli, cache'li: bellek + disk).
 
-    İndeks = datetime.date (filing günü). None → CIK yok / Form 4 yok / ağ hatası."""
-    s = symbol.upper()
+    İndeks = datetime.date (filing günü). None → CIK yok / Form 4 yok / ağ hatası.
+    Geçersiz sembol `ValueError` (Tur-131: yol geçişi)."""
+    s = guvenli_sembol(symbol)
     if not refresh and s in _events_cache:
-        return _events_cache[s]
+        entry = _events_cache[s]
+        if isinstance(entry, tuple) and len(entry) == 2:
+            ts_c, df_c = entry
+            ttl = (7 * 86400.0) if (df_c is not None and not df_c.empty) else (24 * 3600.0)
+            if time.time() - float(ts_c) < ttl:
+                return df_c
+        _events_cache.pop(s, None)
     p = INSIDER_DIR / f"{s}.json"
     if not refresh and p.exists():
         try:
             raw = json.loads(p.read_text("utf-8"))
+            if not _disk_taze(raw, p):
+                raise LookupError("bayat")
             ev = raw.get("events", {})
             if ev:
                 df = pd.DataFrame.from_dict(ev, orient="index")
                 df.index = [pd.Timestamp(i).date() for i in df.index]
                 df = df.sort_index()
-                _events_cache[s] = df
+                _events_cache[s] = (time.time(), df)
                 return df
-            _events_cache[s] = None
+            _events_cache[s] = (time.time(), None)
             return None
         except Exception:
             pass
+    hata_once = _get_hata_sayaci
     df = _build_events(s)
+    if _get_hata_sayaci != hata_once:
+        # Tur-131 (BULGU-131-K5): kurulum sırasında EDGAR isteği başarısız oldu (429/ağ). Eskiden `{"events": {}}`
+        # diske KALICI yazılıyordu → tek geçici hata sembolü süresiz "içeriden işlem yok" yapıyordu. Artık disk
+        # önbelleğine yazılmaz; sonuç None ise süreç belleğine de yazılmaz (sonraki çağrı yeniden dener).
+        if df is not None:
+            _events_cache[s] = (time.time(), df)
+        return df
     try:
         payload = {"as_of": time.strftime("%Y-%m-%d"),
                    "events": {} if df is None else
                    {str(i): r for i, r in df.to_dict(orient="index").items()}}
-        p.write_text(json.dumps(payload), "utf-8")
+        atomic_write_text(p, json.dumps(payload))
     except Exception:
         pass
-    _events_cache[s] = df
+    _events_cache[s] = (time.time(), df)
     return df
 
 
@@ -344,10 +401,28 @@ def insider_signal(events: pd.DataFrame | None, prev_date,
     row = events.loc[prev_date]
     if isinstance(row, pd.DataFrame):       # aynı tarih birden çok kez (olmamalı ama güvenli)
         row = row.iloc[-1]
-    n_buy = int(row.get("n_buy_filings", 0))
-    n_sell = int(row.get("n_sell_filings", 0))
-    buy_sh = float(row.get("buy_shares", 0.0))
-    sell_sh = float(row.get("sell_shares", 0.0))
+    def _int0(x) -> int:
+        if isinstance(x, bool) or x is None:
+            return 0
+        try:
+            fx = float(x)
+            return int(fx) if (math.isfinite(fx) and fx >= 0.0) else 0
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    def _flt0(x) -> float:
+        if isinstance(x, bool) or x is None:
+            return 0.0
+        try:
+            fx = float(x)
+            return fx if (math.isfinite(fx) and fx >= 0.0) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    n_buy = _int0(row.get("n_buy_filings", 0))
+    n_sell = _int0(row.get("n_sell_filings", 0))
+    buy_sh = _flt0(row.get("buy_shares", 0.0))
+    sell_sh = _flt0(row.get("sell_shares", 0.0))
     if n_buy >= min_buyers and buy_sh > sell_sh:
         return "LONG", [f"INSIDER_BUY_cluster_{n_buy}", f"filed_{prev_date}"]
     if allow_short and n_sell >= min_buyers and sell_sh > buy_sh:

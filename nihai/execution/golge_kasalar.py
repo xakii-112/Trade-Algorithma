@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import threading
 import time
@@ -69,6 +70,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
@@ -83,7 +85,14 @@ from nihai.config import (
 )
 from nihai.data.market_calendar import can_enter_new_position
 from nihai.execution.state import StateStore
-from nihai.risk.position_manager import PositionManager
+from nihai.risk.position_manager import (
+    BAR_TELAFI_MAX,
+    PositionManager,
+    _gun_kapanis_ani,
+    _gun_tarihleri,
+    gunluk_telafi_sonu,
+    net_rr_red,
+)
 from nihai.risk.prob_sizing import prob_to_size_mult
 from nihai.risk.risk_manager import RiskManager
 from nihai.signals.strategy import Signal, SignalAction, generate_signal, reanchor_to_live
@@ -116,7 +125,8 @@ def etkin() -> bool:
 
 def _envf(ad: str, varsayilan: float) -> float:
     try:
-        return float(os.getenv(ad) or varsayilan)
+        val = float(os.getenv(ad) or varsayilan)
+        return val if math.isfinite(val) else varsayilan
     except (TypeError, ValueError):
         return varsayilan
 
@@ -150,18 +160,27 @@ def karar(kasa: str, o: Olcum, *, meta_esik: float, noral_esik: float | None) ->
     if kasa == "kontrol":
         return True, 1.0, "taban"
     if kasa == "meta_kapi":
+        if not math.isfinite(meta_esik):
+            return False, 0.0, "meta_esik tanımsız (NaN)"  # Tur-161 (11Y-11)
         if o.meta_p is None:
             return True, 1.0, "meta_p yok (geçer)"
+        if not math.isfinite(o.meta_p):
+            return False, 0.0, "meta_p tanımsız (NaN)"      # Tur-128: NaN kapıyı geçemez
         if o.meta_p < meta_esik:
             return False, 0.0, f"meta_p {o.meta_p:.3f} < {meta_esik:.2f}"
         return True, 1.0, f"meta_p {o.meta_p:.3f}"
     if kasa == "ai_karar":
         if o.ai_veto is None:
             return True, 1.0, "AI verdikti yok (geçer)"
+        from nihai.execution.ai_advisor import KAPSAM_DISI
+        if o.ai_action == KAPSAM_DISI:
+            return True, 1.0, "AI kapsam dışı (canlı advise ile aynı: tam boyut)"   # Tur-132 Y10
         # Tur-105: yalnız TERS yön veto eder; ABSTAIN geçer ve boyutu posterior rampası verir. `ai_veto` canlı
         # enforce'un cevabıdır (ABSTAIN dahil) ve deftere öyle yazılır — kasanın hükmü ondan ayrıdır.
         if o.ai_veto and o.ai_action != "ABSTAIN":
             return False, 0.0, f"AI {o.ai_action} (ters yön, veto)"
+        if o.ai_post is not None and not math.isfinite(o.ai_post):
+            return False, 0.0, "AI post tanımsız (NaN)"     # Tur-161 (11Y-11)
         from nihai.execution.ai_advisor import enforce_boyut
         return True, enforce_boyut(float(o.ai_post or 0.0)), f"AI {o.ai_action} post={o.ai_post}"
     if kasa == "golge_kopru":
@@ -169,21 +188,31 @@ def karar(kasa: str, o: Olcum, *, meta_esik: float, noral_esik: float | None) ->
             return False, 0.0, "veri karantinası"
         for ad, esik in KOPRU_KURALLARI.items():
             v = getattr(o, ad)
+            if v is not None and not math.isfinite(v):
+                # Tur-131 (BULGU-131-M2a, Gemini 4. denetim): `nan < eşik` False → NaN ölçüm köprü kurallarını GEÇİYORDU
+                # (meta_kapi/noral'a Tur-128'de eklenen kural burada eksikti). Tanımsız ölçüm kapıyı geçemez.
+                return False, 0.0, f"{ad} tanımsız (NaN)"
             if v is not None and v < esik:
                 return False, 0.0, f"{ad} {v:.2f} < {esik:.2f}"
         eksik = [ad for ad in KOPRU_KURALLARI if getattr(o, ad) is None]
         return True, 1.0, f"ölçüm yok (geçer): {','.join(eksik)}" if eksik else "kurallar geçti"
     if kasa == "noral":
-        if o.noral_p is None:
-            return False, 0.0, "nöral p yok"
+        if o.noral_p is None or not math.isfinite(o.noral_p):
+            # Tur-128 (BULGU-128-74): `nan < eşik` False → NaN olasılık İŞLEM AÇTIRIYORDU.
+            return False, 0.0, "nöral p yok/tanımsız"
         if noral_esik is None:
             return False, 0.0, f"ısınma (<{NORAL_ISINMA} ölçüm)"
+        if not math.isfinite(noral_esik):
+            return False, 0.0, "nöral eşik tanımsız (NaN)"   # Tur-161 (11Y-11)
         if o.noral_p < noral_esik:
             return False, 0.0, f"nöral p {o.noral_p:.3f} < {noral_esik:.2f}"
         return True, 1.0, f"nöral p {o.noral_p:.3f}"
     if kasa == "olasilik_boyut":
         m = o.guven * prob_to_size_mult(o.meta_p, p_lo=PROB_SIZING_P_LO, p_hi=PROB_SIZING_P_HI,
                                         floor=PROB_SIZING_FLOOR)
+        if not math.isfinite(m):
+            # Tur-131 (BULGU-131-M2b): NaN güven → NaN çarpan → `kasa_adedi` `int(nan)` ValueError ile çöküyordu.
+            return False, 0.0, "boyut tanımsız (NaN güven/olasılık)"
         return True, m, f"boyut×{m:.2f}"
     raise ValueError(f"bilinmeyen kasa: {kasa}")
 
@@ -202,8 +231,11 @@ def kasa_adedi(risk_adet: int, fiyat: float, ozsermaye: float, carpan: float, pa
     ilk adayı bütün alım gücünü alır (canlı ölçüm: IBM 9.104 hisse ≈ 2,0 M$, sonraki adaylar 1-4 hisse; olasılık kasası
     ×0,25'le AYNI adet). Pozisyon payı sermayeyi adaylara yayar, çarpan tavandan SONRA uygulanır → boyut mekanizması
     kasada gerçekten boyut değiştirir."""
-    if fiyat <= 0 or ozsermaye <= 0:
+    if not (fiyat > 0 and ozsermaye > 0 and math.isfinite(fiyat) and math.isfinite(ozsermaye)):
         return 0
+    if not (math.isfinite(carpan) and carpan > 0):       # Tur-131 (BULGU-131-M2b): NaN çarpan çökertiyordu
+        return 0
+    carpan = min(float(carpan), 1.0)
     return int(min(risk_adet, int(ozsermaye * pay // fiyat)) * carpan)
 
 
@@ -297,16 +329,54 @@ def _utc_index(idx) -> pd.DatetimeIndex:
     return i.tz_convert("UTC").tz_localize(None) if i.tz is not None else i
 
 
+_BIR_DK = pd.Timedelta(minutes=1)
+_KAPANIS = datetime.min.time().replace(hour=15, minute=59)      # günlük telafi barının etiketi (kapanış kesiminden sonra: giriş açılmaz)
+
+
 def _et_naive(ts) -> datetime:
     return _utc(ts).tz_localize("UTC").tz_convert("America/New_York").tz_localize(None).to_pydatetime()
 
 
+def bar_suresi(df: pd.DataFrame | None) -> pd.Timedelta:
+    """Barın süresi = dizindeki ardışık damgaların ORTANCA farkı (gün-içi; en az 1 dk). Çıkarılamazsa 1 dk.
+
+    Tur-130 (BULGU-130-50, Gemini 3. denetim): motor "1m" varsayıyordu; `PREDICT_INTERVAL` ayarsız bir kurulumda
+    tahmin servisi `HTF_INTERVAL` (1h) barı verir ve (a) oluşan 1h bar +1 dk'da "kapalı" sayılıp 1 dakikalık yarım
+    OHLC ile işleniyor, kalan 59 dk bir daha işlenmiyordu; (b) sonraki bar hep > 5 dk sonra geldiği için bekleyen
+    emirlerin %100'ü "bayat" iptal ediliyordu; (c) telafi 1m barları 1h çerçevenin başına ekliyordu."""
+    if df is None or len(df) < 2:
+        return _BIR_DK
+    farklar = pd.Series(_utc_index(df.index[-50:])).diff().dropna()
+    farklar = farklar[farklar > pd.Timedelta(0)]
+    if farklar.empty:
+        return _BIR_DK
+    orta = farklar.median()
+    # Tur-131 (BULGU-131-H8a, Gemini 4. denetim): tavan 6 saatti → günlük barda (ortanca 24 sa) 00:00 UTC damgalı
+    # BUGÜNÜN oluşan barı 06:00 UTC'de (02:00 ET, seans açılmadan 7,5 sa önce) "kapalı" sayılıyordu (ileri bakış).
+    # Tavan 1 gün: günlük bar ertesi 00:00 UTC'de (seans kapanışından sonra) kapanır.
+    return max(_BIR_DK, min(orta, pd.Timedelta(days=1)))
+
+
 def kapali_barlar(df: pd.DataFrame, simdi: datetime | None = None) -> pd.DataFrame:
-    """Yalnız KAPANMIŞ 1m barlar (başlangıç + 1 dk ≤ şimdi, UTC). Oluşan bar kasaya girmez."""
+    """Yalnız KAPANMIŞ barlar (başlangıç + bar süresi ≤ şimdi, UTC). Oluşan bar kasaya girmez."""
     if df is None or df.empty:
         return df
-    simdi_utc = pd.Timestamp(simdi) if simdi is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
-    return df[_utc_index(df.index) + pd.Timedelta(minutes=1) <= simdi_utc]
+    # Tur-128 (BULGU-128-74): saat dilimli `simdi` naive UTC indeksle kıyaslanınca TypeError veriyordu → önce UTC'ye.
+    simdi_utc = _utc(simdi) if simdi is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+    sure = bar_suresi(df)
+    bas = _utc_index(df.index)
+    kapali = np.asarray(bas + sure <= simdi_utc, dtype=bool)
+    # Tur-131 (BULGU-131-H8b, Gemini 4. denetim): seans kapanışını kesen bar (09:30 ızgarasında 15:30-16:00 1h barı)
+    # `başlangıç + 1 sa` = 16:30'a kadar "açık" sayılıyordu; tahmin servisi 16:00'da kasayı durdurduğundan günün son barı
+    # ertesi sabaha kalıyordu. Henüz kapalı sayılmayan son barlar `data_provider.bar_bitis_utc` (seans kapanışıyla kırpar)
+    # ile yeniden sınanır — sağlayıcıların "oluşan barı at" kuralıyla aynı tanım (Tur-128 BULGU-128-77).
+    if _BIR_DK < sure < pd.Timedelta(days=1) and not kapali.all():
+        from nihai.data.data_provider import bar_bitis_utc
+        dk = max(1, int(sure / _BIR_DK))
+        for j in np.flatnonzero(~kapali)[-3:]:
+            if bar_bitis_utc(bas[j], dk) <= simdi_utc:
+                kapali[j] = True
+    return df[kapali]
 
 
 # --------------------------------------------------------------------------- kasa + motor
@@ -348,16 +418,20 @@ class Motor:
         except (OSError, ValueError):
             self._son_bar = {}
         self._motor_yazildi = 0.0
+        self._aralik: dict[str, pd.Timedelta] = {}     # Tur-130: sembol başına bar süresi (bayatlık eşiği)
         self._noral: deque[float] = deque(_noral_gecmisi(self.kok / "kararlar.csv"), maxlen=NORAL_PENCERE)
         self.sayac = {"bar": 0, "aday": 0, "acilan": 0, "kapanan": 0, "iptal": 0, "seans_kapisi": 0,
                       "rr_kapisi": 0}
 
     # ------------------------------------------------------------------
     def bar_isle(self, symbol: str, df: pd.DataFrame, shared=None, *,
-                 simdi: datetime | None = None, conf_bar: float | None = None) -> None:
+                 simdi: datetime | None = None, conf_bar: float | None = None, getir=None) -> None:
+        """`getir(interval, n)`: sembolün son n barı (tahmin servisinin sağlayıcısı). Verilirse ve kesinti `df`
+        penceresini aştıysa (Tur-110, BULGU-110-1) kaçırılan barlar ondan telafi edilir."""
         kapali = kapali_barlar(df, simdi)
         if kapali is None or kapali.empty:
             return
+        self._aralik[symbol] = bar_suresi(df)
         son = _utc(kapali.index[-1])
         with self._kilit:
             onceki = self._son_bar.get(symbol)
@@ -369,18 +443,32 @@ class Motor:
         sig = aday(symbol, kapali, paylasim)
         olcum = (olc(symbol, kapali, sig, paylasim, conf_bar=conf_bar if tam else None)
                  if sig is not None else None)
+        islenecek: pd.DataFrame = kapali
+        gunluk: list[tuple[pd.Timestamp, pd.Series]] = []
+        bugun = _et_naive(son).date()
+        bolunmeler, temettuler = self._kurumsal_takvim(symbol, bugun) if getir is not None else ({}, {})   # ağ: kilit dışı
+        if getir is not None and onceki is not None and _utc(kapali.index[0]) > pd.Timestamp(onceki) + _BIR_DK:
+            islenecek, gunluk = self._telafi(symbol, kapali, pd.Timestamp(onceki), simdi, getir,   # ağ: kilit dışı
+                                             temettuler.get(symbol.upper()))
         with self._kilit:
             onceki = self._son_bar.get(symbol)
             if onceki is not None and pd.Timestamp(onceki) >= son:
                 return   # başka iş parçacığı aynı barı işledi
-            yeni = kapali[_utc_index(kapali.index) > pd.Timestamp(onceki)] if onceki is not None else kapali.iloc[-1:]
-            degisen: set[str] = set()
+            degisen = self._kurumsal_isle(bugun, bolunmeler, temettuler)
+            for ts, bar in gunluk:            # kesintinin tam günleri (günlük bar, 15:59 ET etiketi)
+                if onceki is None or ts > pd.Timestamp(onceki):
+                    degisen |= self._bar(symbol, ts, bar)
+                    onceki = ts.isoformat()
+            yeni = (islenecek[_utc_index(islenecek.index) > pd.Timestamp(onceki)] if onceki is not None
+                    else kapali.iloc[-1:])
             for ts, bar in yeni.iterrows():
                 degisen |= self._bar(symbol, _utc(ts), bar)
             if sig is not None and olcum is not None:
                 degisen |= self._aday_kaydet(symbol, son, sig, olcum)
             self._son_bar[symbol] = son.isoformat()
-            if degisen or time.monotonic() - self._motor_yazildi >= 60:
+            # Tur-203 (BULGU-203-18): aday satırı deftere yazıldıysa imleç de yazılır; yoksa yeniden başlatma aynı barın
+            # adayını ikinci kez deftere ekliyordu.
+            if degisen or sig is not None or time.monotonic() - self._motor_yazildi >= 60:
                 # TUTARLI anlık görüntü: altı kasa + son bar AYNI anda. Yalnız `motor.json` ilerleseydi kaydedilmemiş
                 # güncellemeler (izleyen stop, işaret) yeniden başlatmada atlanırdı; böyle son kayıttan sonraki barlar
                 # aynen yeniden işlenir.
@@ -388,6 +476,77 @@ class Motor:
                     k.store.save()
                 atomic_write_text(self._motor_yolu, json.dumps(self._son_bar, indent=0))
                 self._motor_yazildi = time.monotonic()
+
+    def _kurumsal_takvim(self, symbol: str, bugun) -> tuple[dict, dict]:
+        """Tur-204 (BULGU-204-14): kasalar bölünme/temettü bilmiyordu — geceye kalan LONG 4:1 bölünmede −%75 "stop" yazar.
+        Takvim yalnız sembolde önceki günden açık pozisyon varsa sorulur (1 saat önbellekli)."""
+        from nihai.risk.temettu import kurumsal_takvim
+        with self._kilit:
+            acik = [p for k in self.kasalar.values() for p in k.portfoy.open_positions if p.symbol == symbol]
+        return kurumsal_takvim(acik, bugun) if acik else ({}, {})
+
+    def _kurumsal_isle(self, bugun, bolunmeler: dict, temettuler: dict) -> set[str]:
+        """Bölünmeyi hemen uygula, temettü takvimini kasalara ver (bar işlenirken uygulanır). Çağıran kilidi tutar."""
+        degisen: set[str] = set()
+        if not bolunmeler and not temettuler:
+            return degisen
+        from nihai.risk.bolunme import acik_pozisyon_bolunmeleri
+        for k in self.kasalar.values():
+            k.pm.temettuler = {**k.pm.temettuler, **temettuler}
+            for o in acik_pozisyon_bolunmeleri(k.pm, bugun, getir=bolunmeler.get):
+                degisen.add(k.ad)
+                logger.info(f"[golge_kasalar] {k.ad}/{o['symbol']}: {o['tarih']} bölünmesi (oran {o['oran']:g}) uygulandı")
+        return degisen
+
+    def _telafi(self, symbol: str, kapali: pd.DataFrame, onceki: pd.Timestamp, simdi, getir, temettuler=None
+                ) -> tuple[pd.DataFrame, list[tuple[pd.Timestamp, pd.Series]]]:
+        """Tur-110 (BULGU-110-1): imleç (`motor.json`) kesintiyi biliyordu ama işlenen pencere tahmin servisinin
+        220 barıydı → 220 dakikadan uzun kesintide imleçle pencere başı arasındaki barlar SESSİZCE atlanıyordu
+        (15 Eki 14:40 ET'de açık kalan 11 gölge pozisyonu yeniden açılışta haftalar sonraki ilk bardan kapanırdı).
+        1m pencere imlece kadar uzatılır (`BAR_TELAFI_MAX`); yetmezse tam günler günlük barla (15:59 ET etiketiyle
+        `_bar`dan geçer: çıkışlar o günün OHLC'siyle, giriş kapısı kapanış kesiminde kapalı). Kalan aralık
+        ölçülemez ve adıyla yazılır."""
+        dk = int((_utc(kapali.index[-1]) - onceki).total_seconds() // 60) + 2
+        genis = None
+        # Tur-130 (BULGU-130-50): gün-içi genişletme yalnız 1m çerçevede — başka aralıkta 1m barları çerçevenin başına
+        # eklemek iki farklı bar boyunu tek seride karıştırıyordu (o durumda yalnız tam günler günlük barla).
+        if bar_suresi(kapali) <= _BIR_DK:
+            try:
+                genis = kapali_barlar(getir("1m", min(BAR_TELAFI_MAX, max(dk, len(kapali)))), simdi)
+            except Exception as exc:  # noqa: BLE001 — telafi kasayı düşürmez
+                logger.debug(f"[golge_kasalar] {symbol} telafi 1m: {exc}")
+                genis = None
+        ilk = _utc(kapali.index[0])
+        if genis is not None and not genis.empty and _utc(genis.index[0]) < ilk:
+            kapali = pd.concat([genis[_utc_index(genis.index) < ilk], kapali])
+            ilk = _utc(kapali.index[0])
+        gunluk: list[tuple[pd.Timestamp, pd.Series]] = []
+        ilk_et, onceki_et = _et_naive(ilk), _et_naive(onceki)
+        if ilk > onceki + _BIR_DK and ilk_et.date() > onceki_et.date():
+            bugun = _et_naive(kapali.index[-1]).date()
+            ust = gunluk_telafi_sonu(ilk_et, bugun)          # Tur-201: canlı motorla tek kural
+            try:
+                gd = getir("1d", (bugun - onceki_et.date()).days + 5)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[golge_kasalar] {symbol} telafi 1d: {exc}")
+                gd = None
+            gunler = (_gun_tarihleri(gd.index) if gd is not None and not gd.empty else None) or []
+            if gunler and temettuler:         # Tur-204: günlük bar temettü düzeltmeli, pozisyon ham tabanda
+                from nihai.risk.temettu import duzeltmeyi_geri_al, gunluk_barlar_temettulu
+                if gunluk_barlar_temettulu():
+                    gd = duzeltmeyi_geri_al(gd, gunler, temettuler, _et_naive(simdi or kapali.index[-1]).date())
+            for j, gun in enumerate(gunler):
+                if onceki_et.date() < gun <= ust:
+                    # Tur-130 (BULGU-130-50): sabit 15:59 yarım günde (13:00 kapanış) seans DIŞIDIR → SESSION_FLAT
+                    # atlanıp gün-içi pozisyon geceye taşınıyordu. Takvimin kapanışı (yarım günde 12:59; Tur-128'in
+                    # `position_manager._gun_kapanis_ani`'si — iki motor aynı kural).
+                    ts = (pd.Timestamp(_gun_kapanis_ani(gun)).tz_localize("America/New_York")
+                          .tz_convert("UTC").tz_localize(None))
+                    gunluk.append((ts, gd.iloc[j]))
+        if ilk > onceki + _BIR_DK:
+            logger.warning(f"[golge_kasalar] {symbol}: {onceki_et:%m-%d %H:%M} → {ilk_et:%m-%d %H:%M} ET kesinti; "
+                           f"{len(gunluk)} gün günlük barla, kalan kısmi aralık ÖLÇÜLEMEDİ")
+        return kapali, gunluk
 
     def _bar(self, symbol: str, ts: pd.Timestamp, bar) -> set[str]:
         """Tek kapalı bar: önce açık pozisyonlar (çıkış), sonra bekleyen giriş (açılışta)."""
@@ -410,7 +569,8 @@ class Motor:
             if emir is None or ts <= emir.karar_bar:
                 continue
             del k.bekleyen[symbol]
-            if ts - emir.karar_bar > _BAYAT:
+            # Tur-130 (BULGU-130-50): bayatlık eşiği bar süresine göre (1m'de 5 dk = eski davranış; 1h'de 2 bar).
+            if ts - emir.karar_bar > max(_BAYAT, 2 * self._aralik.get(symbol, _BIR_DK)):
                 self.sayac["iptal"] += 1
                 continue
             # Tur-106 (BULGU-106-8): canlı yol yeni girişi `can_enter_new_position` ile kapıdan geçirir (açılışın
@@ -425,23 +585,39 @@ class Motor:
             # fiyata çapalanır (Tur-39 STALE_SIGNAL), aynı `min_rr` kaymalı DOLUM fiyatında yeniden sınanır (Tur-89
             # FILL_SLIPPAGE). Kasa ikisini de atlıyordu: 1m sinyalin medyan riski %0,108 iken açılış kovalaması +
             # %0,10 taban kayma RR'ı 2,0'dan 0,44'e indiriyordu; kontrol kasasında girişlerin %88'i bu kapıdan
-            # geçemezdi ve −268,6 k$ zararın −244,4 k$'ı onlardandı (kasa canlının asla girmeyeceği dolumu ölçüyordu).
+            # geçemezdi ve [gizli] zararın [gizli]'ı onlardandı (kasa canlının asla girmeyeceği dolumu ölçüyordu).
             min_rr = CONFIG.strategy.min_rr_ratio
             sig_o, _ = reanchor_to_live(emir.sig, o, min_rr=min_rr)
-            if sig_o is None or reanchor_to_live(sig_o, k.pm.slip.apply_entry(o, taraf, "stock"), min_rr=min_rr)[1]:
+            if sig_o is None or not (math.isfinite(o) and o > 0):
+                # Tur-161 (11Y-11): NaN/<=0 açılış fiyatı `apply_entry`ye gitmeden kapıda reddedilir.
+                self.sayac["rr_kapisi"] += 1
+                continue
+            dolum = k.pm.slip.apply_entry(o, taraf, "stock")
+            # Tur-131 (BULGU-131-C5): canlı yolla AYNI net-RR kapısı (`RR_CIKIS_KAYMASI`, varsayılan kapalı → no-op).
+            if (not (math.isfinite(dolum) and dolum > 0)
+                    or reanchor_to_live(sig_o, dolum, min_rr=min_rr)[1]
+                    or net_rr_red(k.pm.slip, sig_o, dolum)):
                 self.sayac["rr_kapisi"] += 1
                 continue
             # Çarpan size_stock'a VERİLMEZ (BULGU-102-7): frenler/tavanlar orada, pozisyon payı + çarpan `kasa_adedi`nde.
-            rc = k.risk.size_stock(entry=o, stop=emir.sig.stop, sector=get_sector(symbol), symbol=symbol, side=taraf)
+            # Tur-130 (BULGU-130-50, Gemini 3. denetim): çapalanmış sinyal `sig_o` hesaplanıp ÇÖPE atılıyordu — boyut,
+            # risk ve açılış eski `emir.sig`'i kullanıyordu. quant_trend'de çapa stop/hedefi dolum fiyatına taşır
+            # (`quant_capala`): aşağı boşlukla açılışta geçerli çapalı stop (75) yerine eski stop (90 > 85) STOP_WRONG_SIDE
+            # ile pozisyonu reddediyordu; TA'da çapalı RR ve LIVE_ANCHOR gerekçesi kayboluyordu. Canlı yol (`main`)
+            # çapalı sinyalle boyutlar — kasa da öyle.
+            # Tur-137 (BULGU-137-2): boyut DOLUM fiyatıyla (canlı `main` `size_stock(entry=fill_px)`; Tur-136 backtest
+            # düzeltmesinin kardeşi). Kapılar zaten `dolum`la soruluyordu, boyut/risk/nominal kayma ÖNCESİ açılışla
+            # kuruluyordu → kasanın gerçek riski bütçeyi kayma kadar aşıyordu.
+            rc = k.risk.size_stock(entry=dolum, stop=sig_o.stop, sector=get_sector(symbol), symbol=symbol, side=taraf)
             if not rc.approved:
                 continue
-            adet = kasa_adedi(int(rc.sizing["shares"]), o, k.portfoy.equity, emir.carpan, poz_payi())
+            adet = kasa_adedi(int(rc.sizing["shares"]), dolum, k.portfoy.equity, emir.carpan, poz_payi())
             if adet <= 0:
                 continue
-            boyut = {**rc.sizing, "shares": adet, "risk_dollars": adet * abs(o - emir.sig.stop),
-                     "notional": adet * o, "confidence_mult": emir.carpan}
+            boyut = {**rc.sizing, "shares": adet, "risk_dollars": adet * abs(dolum - sig_o.stop),
+                     "notional": adet * dolum, "confidence_mult": emir.carpan}
             etiket = (emir.sig.metadata or {}).get("strategy", "EventBreakout")
-            k.pm.open_from_signal(replace(emir.sig, price=o), boyut, now=simdi, sector=get_sector(symbol),
+            k.pm.open_from_signal(replace(sig_o, price=o), boyut, now=simdi, sector=get_sector(symbol),
                                   strategy_name=f"{etiket} V1", signal_price=emir.sig.price)
             self.sayac["acilan"] += 1
             degisen.add(k.ad)
@@ -470,7 +646,8 @@ class Motor:
             else:
                 satir[ad] = f"veto: {neden}"
         _csv_ekle(self.kok / "kararlar.csv", _KARAR_KOLON, satir)
-        if o.noral_p is not None:
+        if o.noral_p is not None and math.isfinite(o.noral_p):
+            # Tur-131 (BULGU-131-M2c): NaN p kuyruğa giriyordu; 30 NaN → eşik NaN → `p < nan` False → nöral kapı kalıcı açık.
             self._noral.append(o.noral_p)   # eşik yalnız ÖNCEKİ ölçümlerden (bu aday kendi eşiğine girmez)
         return degisen
 
@@ -485,10 +662,22 @@ class Motor:
 
 def _noral_gecmisi(yol: Path) -> list[float]:
     """Yeniden başlatmada nöral eşiğin penceresi DEFTERDEN kurulur (ayrı durum dosyası yok)."""
+    if not yol.exists():
+        return []
+    degerler: list[float] = []
     try:
-        with yol.open(encoding="utf-8", newline="") as f:
-            degerler = [float(r["noral_p"]) for r in csv.DictReader(f) if r.get("noral_p")]
-    except (OSError, ValueError, KeyError):
+        with yol.open(encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                ham = r.get("noral_p")
+                if not ham:
+                    continue
+                try:
+                    v = float(ham)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(v):
+                    degerler.append(v)
+    except OSError:
         return []
     return degerler[-NORAL_PENCERE:]
 
@@ -504,18 +693,32 @@ def _csv_ekle(yol: Path, kolonlar: tuple[str, ...], satir: dict) -> None:
 
 # --------------------------------------------------------------------------- rapor
 def _islem_istatistik(kok: Path) -> dict[str, dict]:
-    out: dict[str, dict] = {ad: {"n": 0, "kazanan": 0, "brut_kar": 0.0, "brut_zarar": 0.0} for ad in KASALAR}
+    out: dict[str, dict] = {ad: {"n": 0, "kazanan": 0, "brut_kar": 0.0, "brut_zarar": 0.0, "hacim": 0.0}
+                            for ad in KASALAR}
+    yol = kok / "islemler.csv"
+    if not yol.exists():
+        return out
     try:
-        with (kok / "islemler.csv").open(encoding="utf-8", newline="") as f:
+        with yol.open(encoding="utf-8-sig", newline="") as f:
             for r in csv.DictReader(f):
                 s = out.get(r.get("kasa") or "")
                 if s is None:
                     continue
-                kz = float(r["kz"])
+                try:
+                    kz = float(r["kz"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if not math.isfinite(kz):
+                    continue
                 s["n"] += 1
                 s["kazanan"] += kz > 0
                 s["brut_kar" if kz > 0 else "brut_zarar"] += abs(kz)
-    except (OSError, ValueError, KeyError):
+                try:
+                    hacim = abs(float(r["adet"]) * float(r["giris"]))
+                except (TypeError, ValueError, KeyError):
+                    hacim = math.nan
+                s["hacim"] += hacim            # ölçülemeyen tek satır toplamı NaN yapar → baz puan "—" (uydurma yok)
+    except OSError:
         pass
     return out
 
@@ -535,10 +738,19 @@ def _ozet(portfoyler: dict, bekleyen: dict, kok: Path, bakiye: float, sayac: dic
             "getiri_pct": round((mtm / bakiye - 1) * 100, 4), "acik": acik, "bekleyen": bekleyen.get(ad, 0),
             "islem": s["n"], "isabet": round(s["kazanan"] / s["n"], 4) if s["n"] else None,
             "kar_faktoru": (round(s["brut_kar"] / s["brut_zarar"], 3) if s["brut_zarar"] > 0
-                            else None)}
+                            else None),
+            "hacim": round(s["hacim"], 2) if math.isfinite(s["hacim"]) else None,
+            "kz_bps": (round((s["brut_kar"] - s["brut_zarar"]) / s["hacim"] * 1e4, 2)
+                       if math.isfinite(s["hacim"]) and s["hacim"] > 0 else None)}
     taban = kasalar["kontrol"]["getiri_pct"]
+    taban_bps = kasalar["kontrol"]["kz_bps"]
     for v in kasalar.values():
         v["fark_kontrol_pp"] = round(v["getiri_pct"] - taban, 4)
+        # Tur-202 (BULGU-202-2): kaybeden bir akışta AZ işlem yapan her kasa getiri farkında "iyi" görünür (18 Ara: beş
+        # kasa +9..+44 pp). Seçim becerisi işlem gören DOLAR başına K/Z farkıdır: aynı defterde hiçbiri kontrolden
+        # anlamlı iyi değil (gün-kümeli %95 aralık), meta kapı −5,3 bps ile anlamlı KÖTÜ. Yalnız kapanmış işlemler.
+        v["fark_kontrol_bps"] = (round(v["kz_bps"] - taban_bps, 2)
+                                 if v["kz_bps"] is not None and taban_bps is not None else None)
     return {"etkin": etkin(), "strateji": strateji(), "dizin": str(kok), "kasalar": kasalar,
             "sayac": sayac, "son_hata": _son_hata}
 
@@ -586,14 +798,14 @@ def motor() -> Motor | None:
     return _MOTOR
 
 
-def isle(symbol: str, df: pd.DataFrame, shared=None, *, conf_bar: float | None = None) -> None:
+def isle(symbol: str, df: pd.DataFrame, shared=None, *, conf_bar: float | None = None, getir=None) -> None:
     """Tahmin servisinin tek çağrısı. FAIL-SOFT: kasa hatası tahmin servisini ASLA düşürmez."""
     if not etkin():
         return
     try:
         m = motor()
         if m is not None:
-            m.bar_isle(symbol, df, shared, conf_bar=conf_bar)
+            m.bar_isle(symbol, df, shared, conf_bar=conf_bar, getir=getir)
     except Exception as exc:  # noqa: BLE001
         _hata(f"bar_isle {symbol}", exc)
 
@@ -642,11 +854,13 @@ def main() -> None:
         return
     d = durum_diskten()
     print(f"Gölge kasalar — strateji {d['strateji']}, dizin {d['dizin']}")
-    print(f"{'kasa':15} {'MTM $':>14} {'getiri %':>9} {'fark pp':>8} {'işlem':>6} {'isabet':>7} {'KF':>6} açık")
+    print(f"{'kasa':15} {'MTM $':>14} {'getiri %':>9} {'fark pp':>8} {'K/Z bps':>8} {'fark bps':>8} {'işlem':>6} "
+          f"{'isabet':>7} {'KF':>6} açık")
     for ad, k in d["kasalar"].items():
         isb = "—" if k["isabet"] is None else f"{k['isabet']:.1%}"
         kf = "—" if k["kar_faktoru"] is None else f"{k['kar_faktoru']:.2f}"
-        print(f"{ad:15} {k['mtm']:>14,.2f} {k['getiri_pct']:>9.3f} {k['fark_kontrol_pp']:>8.3f} "
+        bps, fbps = ("—" if v is None else f"{v:+.2f}" for v in (k["kz_bps"], k["fark_kontrol_bps"]))
+        print(f"{ad:15} {k['mtm']:>14,.2f} {k['getiri_pct']:>9.3f} {k['fark_kontrol_pp']:>8.3f} {bps:>8} {fbps:>8} "
               f"{k['islem']:>6} {isb:>7} {kf:>6} {len(k['acik'])}")
 
 

@@ -73,6 +73,7 @@ KARAR-DIŞIDIR: "K üye hemfikir" bir kenar kanıtı değildir (hepsi aynı veri
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
@@ -148,6 +149,8 @@ class _NeuralShadow:
     n_ood: int = 0
     n_saturated: int = 0
     max_z_seen: float = 0.0
+    # Tur-114: yüklenen modelin GÖVDE ölçümü (ACIK|KAPALI|OLCULEMEDI) — bkz. `_govde_olc`.
+    govde: dict[str, Any] | None = None
 
     def __init__(self) -> None:
         self.tier: str | None = None        # yüklü modelin katmanı ("deep_mlp" vb.)
@@ -176,7 +179,9 @@ class _NeuralShadow:
         raw_max_z = os.getenv("NEURAL_SHADOW_MAX_Z", "6.0").strip().lower()
         self._max_z_mode = "auto" if raw_max_z == "auto" else "fixed"
         try:
-            self._max_z = 6.0 if self._max_z_mode == "auto" else float(raw_max_z)
+            cand_z = 6.0 if self._max_z_mode == "auto" else float(raw_max_z)
+            # Tur-161 (11D-1): NaN/Inf/negatif eşik OOD kapısını sessizce kilitlemez veya kapatmaz
+            self._max_z = cand_z if (np.isfinite(cand_z) and cand_z >= 0.0) else 6.0
         except ValueError:
             self._max_z = 6.0
             self._max_z_mode = "fixed"
@@ -196,12 +201,19 @@ class _NeuralShadow:
         if x.shape != self._mu.shape:
             return None
         live = self._sigma > 1e-9
+        # Tur-132 (BULGU-132-6 K6-B): sonluluk denetimi `live` dönüşünden ÖNCE ve TÜM vektörde (σ'sı hep 0 eski
+        # artefaktta NaN girdi None dönüp kapıyı atlıyordu; modele yine de giriyordu).
+        if not np.all(np.isfinite(x)):
+            # Tur-128 (BULGU-128-75, Gemini 3. tur): NaN/±inf özellik dağılım-DIŞIdır → sonsuz |z| (guard tetiklenir).
+            # Eskiden sonsuz z'ler maksimumdan ÖNCE atılıyor, inf taşıyan vektör OOD guard'ını sessizce geçiyordu.
+            return float("inf")
         if not bool(live.any()):
             return None
-        with np.errstate(divide="ignore", invalid="ignore"):
-            z = (x[live] - self._mu[live]) / self._sigma[live]
-        z = z[np.isfinite(z)]
-        return float(np.abs(z).max()) if z.size else None
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            z = np.abs((x[live] - self._mu[live]) / self._sigma[live])
+        # Tur-132 (BULGU-132-6 K6-B): sonlu girdinin TAŞAN bölümü (1e305 / 1e-8 = inf) süzülüp atılıyordu → [1e305,
+        # 0,5] 0,5 görülüp OOD kapısı geçiliyordu. Girdi sonlu olduğundan sonsuz z ancak taşmadır = sonsuz uzak.
+        return float(np.where(np.isfinite(z), z, np.inf).max())
 
     # ------------------------------------------------------------------ yükleme
     def _pick(self) -> tuple[Path | None, dict[str, Any] | None]:
@@ -299,13 +311,21 @@ class _NeuralShadow:
         # olmalı; sabit 6,0 farklı özellik setlerinde ya çok gevşek ya çok sıkı kalıyordu.
         # Eski artefaktlarda (q99 alanı yok) sessizce sabit eşiğe düşer — geriye uyum.
         zq = getattr(model, "train_zmax_q99", None)
+        zq_ok: float | None = None
+        if zq is not None and not isinstance(zq, bool):
+            try:
+                zq_f = float(zq)
+            except (TypeError, ValueError, OverflowError):
+                zq_f = float("nan")
+            if math.isfinite(zq_f) and zq_f > 0.0:
+                zq_ok = zq_f
         if self._max_z_mode == "auto":
-            if zq:
-                self._max_z = max(4.0, round(1.5 * float(zq), 2))
+            if zq_ok is not None:
+                self._max_z = max(4.0, round(1.5 * zq_ok, 2))
             else:
-                logger.warning("[neural-shadow] MAX_Z=auto istendi ama artefaktta "
+                logger.warning("[neural-shadow] MAX_Z=auto istendi ama artefaktta geçerli "
                                "train_zmax_q99 YOK — sabit 6.0'a düşülüyor")
-        self.train_zmax_q99 = (float(zq) if zq else None)
+        self.train_zmax_q99 = zq_ok
         # OOD guard için modelin KENDİ eğitim normalizasyon istatistikleri
         mu, sigma = getattr(model, "_feat_mu", None), getattr(model, "_feat_sigma", None)
         if mu is not None and sigma is not None:
@@ -313,6 +333,12 @@ class _NeuralShadow:
             self._sigma = np.asarray(sigma, dtype=float).reshape(-1)
         else:
             logger.warning("[neural-shadow] modelde feat_mu/feat_sigma yok — OOD guard PASİF")
+        govde = self._govde_olc(model)
+        self.govde = govde
+        if govde is not None and govde.get("kod") == "KAPALI":
+            logger.warning(f"[neural-shadow] {self.tier} GÖVDESİ KAPALI (p std "
+                           f"{govde.get('p_std')}): model her girdiye ≈aynı olasılığı veriyor; "
+                           "MC-dropout oynaması bilgi DEĞİLDİR (Tur-107/114)")
         # Eğitim bar aralığı + taban oranı (kalibrasyon referansı; yalnız raporlama)
         if card:
             data = card.get("data") or {}
@@ -326,12 +352,38 @@ class _NeuralShadow:
                     f"eğitim-aralığı={self.train_interval or '?'} taban={self.train_pos_rate} "
                     f"maxZ={self._max_z} (KARAR-DIŞI: yalnız predictions_log'a yazılır)")
 
+    def _govde_olc(self, model: Any) -> dict[str, Any] | None:
+        """Tur-114: yükleme anında TEK bir gövde ölçümü. Girdi modelin KENDİ eğitim
+        normalizasyonundan üretilen 128 satırlık sabit tohumlu örneklemdir (numpy üreteci —
+        torch RNG'si ve MC-dropout akışı TÜKETİLMEZ; değerlendirme kipinde çıkarım). Ölçüm
+        karar yoluna girmez; yalnız `status()` ve `selfcheck()` hükmüne yansır. Herhangi bir
+        hata gölgeyi düşürmez → None ("ölçülmedi")."""
+        olc = getattr(model, "body_check", None)
+        if not callable(olc) or self._mu is None or self._sigma is None:
+            return None
+        try:
+            rng = np.random.default_rng(114)
+            X = self._mu + self._sigma * rng.standard_normal((128, self._mu.size))
+            res = olc(X)
+            return {"kod": res.get("kod"), "neden": res.get("neden"), "p_std": res.get("p_std"),
+                    "p_aralik": res.get("p_aralik"), "esik": res.get("esik")}
+        except Exception as e:   # noqa: BLE001 — teşhis asla gölgeyi düşürmemeli
+            logger.debug(f"[neural-shadow] gövde ölçülemedi: {e}")
+            return None
+
     # ------------------------------------------------------------------ çıkarım
     @property
     def active(self) -> bool:
         return self._model is not None
 
-    def pwin(self, feats: dict[str, float], side: str) -> tuple[float, float] | None:
+    def pwin(
+        self,
+        feats: dict[str, float],
+        side: str,
+        *,
+        sayac_guncelle: bool = True,
+        sayac_out: dict[str, float] | None = None,
+    ) -> tuple[float, float] | None:
         """Aday işlem TARAFI için (p_win, std) — MC-dropout. Pasif/hatalıysa None.
 
         `side` ("LONG"/"SHORT") özellik vektöründeki `is_long`'u BELİRLER: model bu
@@ -345,15 +397,47 @@ class _NeuralShadow:
         try:
             row = dict(feats)
             row["is_long"] = 1.0 if s == "LONG" else 0.0
+            # Tur-200 (17K-1): features_to_vector NaN/±inf özellikleri nötr varsayılanlara çevirip
+            # _abs_z_max OOD kapısını sessizce bypass ediyordu. Ham değerlerden herhangi biri
+            # sonlu olmayan sayı (veya bool) ise vektöre çevirmeden doğrudan OOD olarak reddet.
+            if self._max_z > 0:
+                for fname in self._features:
+                    if fname not in row:
+                        continue
+                    raw_v = row[fname]
+                    if raw_v is None:
+                        continue
+                    if isinstance(raw_v, bool):
+                        ham_ok = False
+                    else:
+                        try:
+                            ham_ok = math.isfinite(float(raw_v))
+                        except (TypeError, ValueError, OverflowError):
+                            ham_ok = False
+                    if not ham_ok:
+                        if sayac_guncelle:
+                            self.max_z_seen = float("inf")
+                            self.n_ood += 1
+                        if sayac_out is not None:
+                            sayac_out["max_z_seen"] = float("inf")
+                            sayac_out["n_ood"] = sayac_out.get("n_ood", 0.0) + 1.0
+                        logger.debug(f"[neural-shadow] sonlu olmayan ham özellik ({fname}) — OOD reddedildi")
+                        return None
             vec = features_to_vector(row, self._features)
             # DAĞILIM-DIŞI (OOD) GUARD'ı — modül docstring'i B-2. Doygunluk guard'ından
             # ÖNCE çalışır: girdi eğitim dağılımının dışındaysa çıkarımın kendisi anlamsızdır.
             if self._max_z > 0:
                 zmax = self._abs_z_max(vec)
                 if zmax is not None:
-                    self.max_z_seen = max(self.max_z_seen, zmax)
+                    if sayac_guncelle:
+                        self.max_z_seen = max(self.max_z_seen, zmax)
+                    if sayac_out is not None:
+                        sayac_out["max_z_seen"] = max(sayac_out.get("max_z_seen", 0.0), zmax)
                     if zmax > self._max_z:
-                        self.n_ood += 1
+                        if sayac_guncelle:
+                            self.n_ood += 1
+                        if sayac_out is not None:
+                            sayac_out["n_ood"] = sayac_out.get("n_ood", 0.0) + 1.0
                         logger.debug(f"[neural-shadow] dağılım-dışı girdi (max|z|={zmax:.1f} > "
                                      f"{self._max_z}) — kaydedilmiyor")
                         return None
@@ -373,11 +457,20 @@ class _NeuralShadow:
             # MC-dropout varyansı TAM 0. Bu "kesin tahmin" değil, ölçüm dışı bir artefakttır;
             # loglanırsa learning.py'nin Brier'ini sahte-kesin değerlerle kirletir. Dropout
             # aktifken gerçek bir tahminin std'si asla tam 0 olmaz → güvenli ayrım.
+            if not (math.isfinite(p_f) and math.isfinite(sd_f)):
+                logger.debug("[neural-shadow] sonlu olmayan çıktı — kaydedilmiyor (Tur-128)")
+                return None
             if sd_f == 0.0 and (p_f <= 1e-3 or p_f >= 1.0 - 1e-3):
-                self.n_saturated += 1
+                if sayac_guncelle:
+                    self.n_saturated += 1
+                if sayac_out is not None:
+                    sayac_out["n_saturated"] = sayac_out.get("n_saturated", 0.0) + 1.0
                 logger.debug("[neural-shadow] doygun çıktı (dağılım-dışı girdi) — kaydedilmiyor")
                 return None
-            self.n_ok += 1
+            if sayac_guncelle:
+                self.n_ok += 1
+            if sayac_out is not None:
+                sayac_out["n_ok"] = sayac_out.get("n_ok", 0.0) + 1.0
             return p_f, sd_f
         except Exception as e:
             logger.debug(f"[neural-shadow] çıkarım atlandı: {e}")
@@ -388,10 +481,15 @@ class _NeuralShadow:
         return {"active": self.active, "tier": self.tier, "card": self.card_hash,
                 "mc_passes": self._passes, "reason": self.reason, "device": self.device,
                 "train_interval": self.train_interval, "train_pos_rate": self.train_pos_rate,
-                "max_z": self._max_z, "max_z_seen": round(self.max_z_seen, 2),
+                # Tur-132 (BULGU-132-M4): tek NaN girdiden sonra max_z_seen kalıcı inf → sıkı JSON (allow_nan=False)
+                # serileştirmesi ValueError veriyordu. Sonsuz değer null + ayrı bayrakla taşınır.
+                "max_z": self._max_z,
+                "max_z_seen": round(self.max_z_seen, 2) if math.isfinite(self.max_z_seen) else None,
+                "max_z_seen_sonsuz": not math.isfinite(self.max_z_seen),
                 "max_z_mode": self._max_z_mode, "train_zmax_q99": self.train_zmax_q99,
                 "ensemble": self.n_members,
-                "n_ok": self.n_ok, "n_ood": self.n_ood, "n_saturated": self.n_saturated}
+                "n_ok": self.n_ok, "n_ood": self.n_ood, "n_saturated": self.n_saturated,
+                "govde": self.govde}
 
 
 _SHADOW: _NeuralShadow | None = None
@@ -453,14 +551,39 @@ def selfcheck(sample: int = 300) -> dict:
         return out
 
     pwins: list[float] = []
+    # Tur-200 (17O-10a): paralel worker'lar aynı singleton'da pwin() çağırırken sayaçları
+    # geri sarmak canlı sayımları siliyordu → sayac_guncelle=False destekliyse hiç dokunulmaz,
+    # minimal duck-type testlerde eski geri-sarma yolu yalnız imza desteklemiyorsa kullanılır.
+    import inspect
+    _pwin_imza = inspect.signature(sh.pwin)
+    _sayac_izole = "sayac_guncelle" in _pwin_imza.parameters
+    _sayac_out_var = "sayac_out" in _pwin_imza.parameters
+    _yerel_sayac: dict[str, float] = {"n_ok": 0.0, "n_ood": 0.0, "n_saturated": 0.0, "max_z_seen": 0.0}
+    _sayaclar = ("n_ok", "n_ood", "n_saturated")
+    _once = {k: getattr(sh, k, None) for k in _sayaclar} if not _sayac_izole else {}
+    _once_z = getattr(sh, "max_z_seen", None) if not _sayac_izole else None
     for _, r in df.iterrows():
-        feats = {k: float(r[k]) for k in FEATURE_NAMES if k in r and pd.notna(r[k])}
+        feats: dict[str, float] = {}
+        for k in FEATURE_NAMES:
+            if k not in r or pd.isna(r[k]):
+                continue
+            try:
+                val = float(r[k])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(val):
+                feats[k] = val
         if not feats:
             continue
         for side in ("LONG", "SHORT"):
             feats["is_long"] = 1.0 if side == "LONG" else 0.0
             out["denenen"] += 1
-            res = sh.pwin(dict(feats), side)
+            if _sayac_izole and _sayac_out_var:
+                res = sh.pwin(dict(feats), side, sayac_guncelle=False, sayac_out=_yerel_sayac)
+            elif _sayac_izole:
+                res = sh.pwin(dict(feats), side, sayac_guncelle=False)
+            else:
+                res = sh.pwin(dict(feats), side)
             if res is None:
                 out["susturuldu"] += 1
             else:
@@ -478,6 +601,21 @@ def selfcheck(sample: int = 300) -> dict:
         st = sh.status()
     except (AttributeError, Exception):  # noqa: BLE001 — tanılama asla selfcheck'i düşürmemeli
         st = {}
+    st = dict(st)
+    if _sayac_izole and _sayac_out_var:
+        st["n_ok"] = int(_yerel_sayac["n_ok"])
+        st["n_ood"] = int(_yerel_sayac["n_ood"])
+        st["n_saturated"] = int(_yerel_sayac["n_saturated"])
+        mz = _yerel_sayac["max_z_seen"]
+        st["max_z_seen"] = round(mz, 2) if math.isfinite(mz) else None
+    elif not _sayac_izole:
+        for k in _sayaclar:
+            simdi, once = getattr(sh, k, None), _once.get(k)
+            if isinstance(simdi, int) and isinstance(once, int):
+                st[k] = simdi - once                  # bu denetimin payı (çıktıda)
+                setattr(sh, k, simdi - st[k])         # canlı sayaç denetim öncesine döner
+        if isinstance(_once_z, (int, float)) and hasattr(sh, "max_z_seen"):
+            sh.max_z_seen = _once_z
     out["ood_susturulan"] = st.get("n_ood")
     out["doygun_susturulan"] = st.get("n_saturated")
     out["max_z_gorulen"] = st.get("max_z_seen")
@@ -487,6 +625,20 @@ def selfcheck(sample: int = 300) -> dict:
     sapma = (abs(out["pwin_ort"] - float(base))
              if (out["pwin_ort"] is not None and isinstance(base, (int, float))) else None)
     out["kalibrasyon_sapmasi"] = round(sapma, 4) if sapma is not None else None
+    govde = st.get("govde") if isinstance(st.get("govde"), dict) else None
+    out["govde"] = govde.get("kod") if govde else None
+    if out["ok"] and govde and govde.get("kod") == "KAPALI":
+        # Tur-114: "köprü canlı + kalibrasyon tutarlı" kapalı bir gövdede DOĞRU CÜMLE, YANLIŞ
+        # BİLGİDİR (Tur-86 dersi): sabit p doğal olarak taban oranına yakındır.
+        neden = govde.get("neden")
+        ek = ("optimizatör LayerScale γ'yı başlangıçta DONDURMUŞ (reçete kusuru, Tur-107/114)"
+              if neden == "GAMMA_DONUK" else
+              "bloklar açık ama model girdiyi YOK SAYMAYI öğrenmiş (veride sinyal olmayabilir)"
+              if neden == "GIRDI_YOK_SAYILIYOR" else "neden ölçülemedi")
+        out["verdikt"] = (f"GÖVDE KAPALI: köprü çıktı üretiyor ama model girdiye bakmıyor "
+                          f"(değerlendirme kipinde p std {govde.get('p_std')}; {ek}). p_win'in "
+                          "taban oranına yakınlığı kalibrasyon DEĞİL sabitliktir.")
+        return out
     if not out["ok"] and (st.get("n_ood") or 0) > 0:
         out["verdikt"] = ("DAĞILIM-DIŞI: canlı özellikler modelin eğitim dağılımının dışında "
                           f"(max|z|={st.get('max_z_seen')}, eşik={st.get('max_z')}); "

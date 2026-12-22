@@ -37,8 +37,8 @@ six sections). The Turkish part of this README has a table that maps each articl
 
 The images below come from the English mode of the dashboard (`?lang=en`). They were taken in a sandbox with no
 market-data access, so the prices are **synthetic**, and the six open positions were opened through the
-dashboard's manual-order endpoint. Some free text produced by the backend (indicator comments, AI notes) is still
-in Turkish.
+dashboard's manual-order endpoint. They predate the December 2026 update, so the tab
+bar and some then-untranslated Turkish text differ from the current version.
 
 | | |
 |---|---|
@@ -50,7 +50,7 @@ candlestick chart (Ichimoku, TD Sequential, forecast band, MACD, RSI) and an ind
 
 ![Stock detail](docs/screenshots/stock-detail.png)
 
-**Quant Models:** 19 model panels. Each one states the question it answers, explains how to read it and lists the
+**Quant Models:** 21 model panels. Each one states the question it answers, explains how to read it and lists the
 source functions. Four examples:
 
 | | |
@@ -111,18 +111,19 @@ There are 15 strategy modes (`ACTIVE_STRATEGY` or `--strategy`). The default is 
 
 ### Dashboard tour
 
-The dashboard has 17 tabs in five groups.
+The dashboard has 19 tabs in five groups.
 
 - **Trade:** Overview, Open Positions, Watchlist, Signal Feed (with a decision funnel that shows why candidates were
   rejected), Trade Journal.
 - **Analysis:** Live Forecast, Stock Detail, Order Flow (footprint, volume profile, large trades, net gamma exposure;
-  a liquidity heatmap for crypto), Greeks & Risk.
+  a liquidity heatmap for crypto), Greeks & Risk, Options Desk (prices a contract with nine models, checks the chain
+  against a fitted SVI surface and draws strategy payoffs).
 - **Brain:** Quant Brain (the AI layer's state, learning, memory and model cards), Evidence & Validation (forward
   test, gate simulation, tear sheet), Shadow Accounts, Market Intelligence.
-- **Models:** Quant Models (19 panels: tail risk, volatility, regimes, Monte Carlo, Black-Scholes and Greeks,
+- **Models:** Quant Models (21 panels: tail risk, volatility, regimes, Monte Carlo, Black-Scholes and Greeks,
   smile, portfolio allocation, statistical arbitrage, microstructure, optimal liquidation, Kelly sizing, option flow,
   yield curve, macro regime, company fundamentals, model drift, DCC/FIGARCH/wavelets, topological data analysis,
-  dispersion), Lab (backtest and walk-forward jobs from the browser).
+  dispersion, signal families, trend portfolio), 3D Models (26 interactive models with OBJ/PLY/GLB/STL export), Lab (backtest and walk-forward jobs from the browser).
 - **System:** System & Tools (API budget, stream health, data files, decision bridges), Operator Control (close or
   flatten positions, edit stops and targets, manual orders, settings, kill-switch reset).
 
@@ -140,8 +141,8 @@ Setting `WEB_TOKEN` protects every endpoint that changes state. The server binds
   It is connected to the live scan through `AI_LIVE_MODE`: `off` (default), `advise` (its opinion is written to the
   signal reasons and the Telegram alert) or `enforce` (it may only veto or shrink a signal; it can never create or
   reverse one).
-- A neural capacity ladder from a 187k-parameter MLP to a 2.0-billion-parameter sparse mixture-of-experts
-  transformer. The live shadow model logs a p(win) next to each candidate and never touches the decision.
+- A neural capacity ladder from a 187k-parameter MLP to multi-billion-parameter sparse mixture-of-experts
+  transformers (the largest ones are research only). The live shadow model logs a p(win) next to each candidate and never touches the decision.
   **Trained weights are not included.**
 - Shadow accounts: six separate virtual accounts, one per decision mechanism plus a control account, so each
   mechanism can be judged on its own live P&L.
@@ -150,7 +151,7 @@ Setting `WEB_TOKEN` protects every endpoint that changes state. The server binds
 
 `research/` holds the offline experiments: meta-labeling, purged and embargoed K-fold CV, a deflated Sharpe ratio, an
 edge lab that keeps a ledger of every candidate family (so the multiple-testing penalty grows with the search), runs
-over 14 market groups, and two pre-registered forward tests.
+over 14 market groups, and three pre-registered forward tests.
 
 The project records its negative results:
 
@@ -164,7 +165,8 @@ The project records its negative results:
   it did **not** beat buy-and-hold.
 
 The reports do not claim a tradable edge. The lessons are collected in `CLAUDE.md` (section "ACI DERSLER") and
-`docs/EDGE_FINDINGS.md`. The dated round reports in `docs/` record each change with its measurements.
+`docs/EDGE_FINDINGS.md`. The dated round reports in `docs/` record each change with its measurements. The latest full audit, with a
+strict category-by-category score (44.4/100), is `docs/TUR204_RAPORU_2026-12-23.md` (in Turkish).
 
 ### What is in the repository
 
@@ -174,16 +176,19 @@ The reports do not claim a tradable edge. The lessons are collected in `CLAUDE.m
 | Risk engine (`nihai/risk`) | Position sizing, portfolio and sector caps, Reg T buying power, PDT tracking, kill switch, option analysis and Greek limits. |
 | Signals (`nihai/signals`) | Strategies, the quant trend core, market breadth, meta-labeling features and the meta gate. |
 | Backtesting | Bar-by-bar engine with Monte Carlo, walk-forward, portfolio mode, a synthetic option mode and an isolated replay of the live pipeline. |
-| Dashboard (`nihai/web`) | FastAPI app with the 17 tabs described above and an English translation layer (`pano_en.json`, `pano_i18n.js`). |
+| Dashboard (`nihai/web`) | FastAPI app with the 19 tabs described above and an English translation layer (`pano_en.json`, `pano_i18n.js`). |
 | Notifications (`nihai/notifier`) | Telegram alerts and commands (`/status`, `/watchlist`, `/add`, `/remove`, `/dur` to pause signals, `/devam` to resume, `/beyin` for the AI scorecard), a daily health summary and a dead-man's switch. |
+| Native core (`nihai/native`) | Optional C kernel for the slowest quant loops (`python -m tools.build_native`). Without it the Python fallback is used. |
 | AI layer (`nihai/ai`) | See above. Runs in shadow or advisory mode by default. |
 | Research lab (`research/`) | Offline experiments and evidence gates. |
 | Data | yfinance out of the box. Optional: Alpaca (REST and streaming through the hub), SEC EDGAR, FRED, CBOE, DoltHub options, Binance/Bybit/OKX public data for crypto order flow, and Ken French factors. |
-| Tests | About 5,500 offline tests; network access is blocked while they run. |
+| Tests | About 8,150 offline tests; network access is blocked while they run. |
 
 ### Quick start
 
-Requires Python 3.11 or newer (developed on Windows with Python 3.12).
+Requires **Python 3.12** (developed and tested on Windows). `requirements.txt` reads `constraints.txt`, which pins
+every package to the tested version; some of those versions do not support 3.11 or 3.13. On Windows, PyPI ships a
+CPU-only PyTorch; for GPU support use the command at the top of `requirements-lock.txt`.
 
 ```bash
 git clone https://github.com/xakii-112/Trade-Algorithma.git
@@ -224,7 +229,9 @@ To run the tests and quality checks:
 
 ```bash
 pip install -r requirements-dev.txt
-pytest
+pytest                                    # everyday suite
+pytest -m "arastirma or not arastirma"    # full suite, including the slow research tests
+python -m tools.build_native              # optional, needs a C compiler; enables the native-core tests
 ruff check .
 mypy .
 ```
@@ -243,7 +250,7 @@ datasets or caches that you must build first.
 - Order-flow sides for US stocks are estimated with the tick rule, because US exchanges do not report the aggressor
   side. There is no free level-2 data, so the stock liquidity heatmap is not available.
 - Much of the operations tooling is Windows PowerShell.
-- Backend free text and most documentation are in Turkish.
+- Log lines, code comments and most documentation are in Turkish.
 
 ### Repository layout
 
@@ -270,6 +277,14 @@ nothing in it is investment advice.
 
 ## Mimari Özet
 
+**Canlı düzen (2026-12):** iki süreç — veri hub'ı `nihai.data.hub_server` (8799; tek Alpaca akış bağlantısı, diğer
+süreçler buradan okur) ve kayıtçı/pano `nihai.execution.main --serve-web` (8765; tarama, tahmin servisi, gölge kasalar).
+`proje-ac.ps1` açar, `proje-kapat.ps1` kapatır. Canlı `.env`: `DATA_PROVIDER=hub`, `ACTIVE_STRATEGY=quant_trend`
+(kod varsayılanları `yfinance` / `quant_trend`). Güncel ayrıntılı fotoğraf: `docs/MIMARI_2026-12-15.md`.
+Canlı `quant_trend`, 53 maddelik spec'in bir kısmından (Madde 1/8/11/16/18, meta kapı, iç AI köprüsü) BİLİNÇLİ olarak
+muaftır — liste ve gerekçe: "Madde Eşlemesi" tablosunun altındaki not (Tur-136; Tur-198 A5).
+Aşağıdaki çizim tek sürecin iç akışıdır.
+
 ```
                         ┌─────────────────────────┐
                         │   main.py (orkestra)    │
@@ -278,8 +293,8 @@ nothing in it is investment advice.
    ┌──────────────┬──────────────────┼──────────────────┬──────────────┐
    ▼              ▼                  ▼                  ▼              ▼
 calendar      data_provider     strategy           risk_manager    safety
-(RTH, DST)    (yfinance impl,   (event-based,      (Madde 2,9,     (devre
-              Madde 34/45)      Madde 1/16/17/18)  10,13,14,27)   kesici)
+(RTH, DST)    (hub|alpaca|      (quant_trend +     (Madde 2,9,     (devre
+              yfinance; 34/45)  TA, Madde 1/16/17) 10,13,14,27)   kesici)
                                      │                  │
                                      └───────┬──────────┘
                                              ▼
@@ -339,7 +354,7 @@ calendar      data_provider     strategy           risk_manager    safety
 | 6 | Disiplinli çıkış | `position_manager.PositionManager._close` |
 | 38 | Otomatik post-mortem | `position_manager._close` → `signal_engine.log_trade_postmortem` |
 | 2,16,17,21,27,28 | Opsiyon end-to-end | `option_strategy.select_option_contract` |
-| 5 | 1m granüler stop | `position_manager.update_all_with_1m_bars` |
+| 5 | 1m granüler stop | `position_manager.update_all_with_1m_bars` (pozisyon başına imleç `son_bar_ts`: kaçırılan barlar sırayla, kesintide tam günler günlük barla — Tur-109) |
 | 16 | IV Rank persistent cache | `iv_history.append_iv_today / get_iv_rank` |
 | 17 | IV crush filtresi | `event_calendar.iv_crush_guard_for_option` |
 | 26 | Olay/bilanço takvimi | `event_calendar.get_company_events / event_guard` |
@@ -351,7 +366,7 @@ calendar      data_provider     strategy           risk_manager    safety
 | 14 | Net yönsel maruziyet tavanı | `RiskManager.portfolio_caps_breach` (signed notional / equity) |
 | 16 | Canlı IV Rank → sinyal kalitesi | `options_analyzer.estimate_atm_iv` → `iv_history.get_iv_rank` (main.scan_symbol) |
 | 24 | Halt / LULD koruması | `market_structure.halt_or_luld_guard` |
-| 25 | Kurumsal aksiyon (split) + ex-temettü erken kullanım | `event_calendar.corporate_action_guard` · `options_analyzer.early_exercise_risk` (`EXDIV_GUARD`) |
+| 25 | Kurumsal aksiyon (split) + ex-temettü erken kullanım | `event_calendar.corporate_action_guard` · `options_analyzer.early_exercise_risk` (`EXDIV_GUARD`) · açık pozisyon muhasebesi: `bolunme.acik_pozisyon_bolunmeleri` (bölünme) + `temettu.vadesi_gelenler` (nakit temettü, Tur-201) |
 | 30 | SSR (Reg SHO Rule 201) farkındalığı | `market_structure.ssr_short_guard` (SHORT sinyallerinde) |
 | 53 | Wash-sale izleme (çapraz + §1256 muaf) | `state.register_close_for_wash_sale` / `wash_sale_check` |
 | 23 | T+1 takas / good-faith izleme | `state.add_unsettled_proceeds` / `settle_matured` / `good_faith_warning` |
@@ -359,6 +374,14 @@ calendar      data_provider     strategy           risk_manager    safety
 | 42 | Devre kesici dur/sürdür (operatör) | Telegram `/dur` · `/devam` (`main.py` `tg_handlers` → `CircuitBreaker.trip/reset`) |
 | — | Eşzamanlılık (web↔döngü yarış) | `concurrency.PORTFOLIO_LOCK` |
 | — | Canlı equity eğrisi | `main.append_equity_point` → `data/equity_curve.csv` |
+
+> **Canlı strateji `quant_trend` (Tur-97'den beri, `.env` `ACTIVE_STRATEGY`) bu tablonun bir kısmından BİLİNÇLİ olarak
+> muaftır (Tur-136, BULGU-136-O5):** giriş olay tetiğiyle değil 21/63/252 günlük ufuk uzlaşmasıyla verilir (Madde 1);
+> RR kapısı yapısal olarak etkisizdir — 3σ stop + 3R nominal hedef her zaman RR = 3,0 üretir (Madde 8); kalite skoru
+> kapı DEĞİLDİR (Madde 18); ADX/EMA50/RSI kapıları (Madde 16) ve meta kapı uygulanmaz; zaman stopu ve seans sonu
+> düzleşme (Madde 11, Tur-39) yoktur, çıkış yalnız oynaklık izleyen stopudur. Geçerli kalanlar: Madde 2/9/10/12/13/14
+> boyut ve tavanları, Madde 17 ATR patlama filtresi (günlük barla), Madde 20/22/24/25/30/34. Madde 10/20 frenleri
+> `.env`'de kapalıysa `validate_config` başlangıçta `CANLI RİSK FRENİ KAPALI` uyarısı basar.
 
 ## Dizin Yapısı
 
@@ -376,9 +399,8 @@ nihai/
 research/                    # ablation, bench, *_test, exit_grid, xsect, pead_*, build_*/train_* (manuel araçlar)
 tests/                       # offline test paketi
 docs/                        # tur raporları, spec'ler, denetim/entegrasyon belgeleri (tarihli)
-CLAUDE.md                    # proje asistanı yönergesi + ACI DERSLER (institutional knowledge)
-CHANGELOG.md                 # sürüm günlüğü
-OPTIMIZASYON_LOG.md          # tur-tur hata/optimizasyon kaydı — ölçüm ve denklik kanıtları
+CLAUDE.md                    # proje asistanı yönergesi + ACI DERSLER (çekirdek; tam eski hâli docs/arsiv/)
+docs/arsiv/                  # CLAUDE_TAM_2026-12-16.md · CHANGELOG.md · OPTIMIZASYON_LOG.md (tarihsel)
 ```
 
 **Çalıştırma** (modül formu — kök dizinden):
@@ -392,8 +414,8 @@ python -m research.xsect --universe nasdaq100    # araştırma scripti
 ## Kurulum
 
 ```bash
-# Python 3.11+ önerilir
-cd NihaiAlgoritma
+# Python 3.12 gerekir (constraints.txt sınanmış sürümleri sabitler)
+cd Trade-Algorithma
 python -m venv .venv
 .venv\Scripts\activate      # Windows
 pip install -r requirements.txt
@@ -489,7 +511,7 @@ orta-bant hedef. Kalite skoru (Madde 18) ve min R:R (Madde 8) tüm modlara uygul
 ### Testler & kod kalitesi
 ```powershell
 pip install -r requirements-dev.txt   # pytest, pytest-cov, ruff, mypy
-pytest                 # tests/ — offline (ağ yok), ≈5.500 test
+pytest                 # tests/ — offline (ağ yok), ≈8.150 test
 ruff check .           # lint (pyproject.toml)
 mypy .                 # tip kontrolü
 ```
@@ -625,12 +647,16 @@ python -m nihai.execution.backtest --symbol AAPL --interval 1h --period 1y --pro
 
 1. **Sinyal-only:** Broker entegrasyonu yok. Tüm pozisyonlar `state.json`'da "sanal" — gerçek dünyada bunu sen elle uygularsın veya ileride canlı emir katmanı eklersin (interface hazır).
 
-2. **Data provider soyut:** İki implementasyon hazır:
-   - `yfinance` (varsayılan, ücretsiz, ~15dk gecikmeli)
+2. **Data provider soyut:** implementasyonlar (`DATA_PROVIDER`):
+   - `hub` (CANLI `.env`: yerel hub'dan okur; hub tek Alpaca akış bağlantısını tutar, yedek yfinance — `FailoverProvider`)
+   - `alpaca` / `alpaca_stream` (doğrudan Alpaca REST / WebSocket)
+   - `yfinance` (kod varsayılanı, ücretsiz, ~15dk gecikmeli)
    - `tradingview` (tvDatafeed üzerinden; **resmî değil**, ToS riskini kullanıcı üstlenir; login ile real-time, anonim ile delayed)
    Geçiş için `.env`'de `DATA_PROVIDER=tradingview` yeterli. **Opsiyon zinciri** TV'de yok — TradingViewProvider opsiyon için yfinance'a fallback eder.
 
-3. **Greekler kendin hesaplanır:** `py_vollib` ile Black-Scholes; yfinance'in verdiği son işlem fiyatından implied vol çözülür. Eksiksiz değil ama makul.
+3. **Greekler kendin hesaplanır:** Black-Scholes; implied vol `nihai/ai/options_math.implied_vol` (Brent kök bulma) ile
+   kotasyondan çözülür (eski `py_vollib` yolu kaldırıldı). Opsiyon Masası'nın çok modelli fiyatlaması
+   `nihai/ai/opsiyon_degerleme.py`dedir (Tur-196).
 
 4. **PDF madde numaraları docstring'lerde:** Hangi kuralın hangi kodda olduğunu izlemek için kaynak dosyalarında `Madde X` referansları var.
 

@@ -22,7 +22,7 @@ import json
 import pickle
 import subprocess
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +34,7 @@ if sys.platform == "win32":
     except Exception:
         pass
 
+from nihai.atomic_io import atomic_replace, atomic_write_text, tmp_path
 from nihai.config import DATA_DIR, ROOT
 from nihai.signals.meta_features import FEATURE_NAMES, ensure_feature_columns
 
@@ -42,18 +43,24 @@ from nihai.signals.meta_features import FEATURE_NAMES, ensure_feature_columns
 # Metrikler
 # ---------------------------------------------------------------------------
 def _auc(y: np.ndarray, p: np.ndarray) -> float:
-    pos_n = int((y == 1).sum())
-    neg_n = int((y == 0).sum())
+    p_arr = np.asarray(p, dtype=float)
+    y_arr = np.asarray(y, dtype=float)
+    if not np.all(np.isfinite(p_arr)):
+        return float("nan")      # Tur-128 (BULGU-128-60): NaN tahminler en yüksek sıraya dizilip AUC = 1,0 üretiyordu
+    ok = (y_arr == 0.0) | (y_arr == 1.0)
+    y_arr, p_arr = y_arr[ok], p_arr[ok]
+    pos_n = int((y_arr == 1.0).sum())
+    neg_n = int((y_arr == 0.0).sum())
     if pos_n == 0 or neg_n == 0:
         return 0.5
-    _, inv, counts = np.unique(p, return_inverse=True, return_counts=True)
+    _, inv, counts = np.unique(p_arr, return_inverse=True, return_counts=True)
     # D2 (Tur-10): saf-Python rank döngüsü → cumsum ile vektörize. Bit-exact: her eleman
     # eskisi gibi int + (c+1)/2.0 float64 toplamı (parite: test_perf_parity_round10).
     cum = np.concatenate(([0], np.cumsum(counts)[:-1]))
     avg_rank = cum + (counts + 1) / 2.0
     ranks = avg_rank[inv]
-    sum_pos = ranks[y == 1].sum()
-    return (sum_pos - pos_n * (pos_n + 1) / 2.0) / (pos_n * neg_n)
+    sum_pos = ranks[y_arr == 1.0].sum()
+    return float((sum_pos - pos_n * (pos_n + 1) / 2.0) / (pos_n * neg_n))
 
 
 def _pf_exp(pnls: np.ndarray) -> tuple[float, float, float]:
@@ -71,15 +78,23 @@ def _ece(y: np.ndarray, p: np.ndarray, *, bins: int = 10) -> float:
     her kovada |ort tahmin − gerçek frekans| kova-ağırlığıyla topla. 0'a yakın = kalibre
     (model 0.6 dediğinde canlıda ~%60 kazanıyor). prob_sizing güvenilirliğinin ölçüsü —
     kenar İDDİASI DEĞİL, olasılığın ne kadar dürüst okunabileceğinin tanısıdır."""
+    # Tur-157 (BULGU-157-O10, Gemini 9. nesil): üç ECE tek kural — kova sayısı ≥ 1 (`bins ≤ 0` sahte 0,0 veriyordu), boş →
+    # NaN (eskiden 0,0 = "kusursuz"), sonlu olmayan çift DIŞARIDA (learning/forward_harness gibi), aralık dışı → NaN.
+    bins = max(1, int(bins))
+    y = np.asarray(y, dtype=float)
+    p = np.asarray(p, dtype=float)
+    if np.any(np.isfinite(p) & ((p < 0.0) | (p > 1.0))):
+        return float("nan")
+    ok = np.isfinite(p) & np.isfinite(y) & ((y == 0.0) | (y == 1.0))
+    y, p = y[ok], p[ok]
     n = len(y)
     if n == 0:
-        return 0.0
-    edges = np.linspace(0.0, 1.0, bins + 1)
+        return float("nan")
+    from nihai.ai.learning import kova_indeksi  # Tur-154 (BULGU-154-2): tek kova tanımı (floor(p·n))
+    kova = np.array([kova_indeksi(float(x), bins) for x in p], dtype=int)
     ece = 0.0
     for b in range(bins):
-        lo, hi = edges[b], edges[b + 1]
-        # son kova [lo,1.0] kapalı; diğerleri [lo,hi) — her tahmin tam bir kovaya düşer.
-        mask = (p >= lo) & (p <= hi) if b == bins - 1 else (p >= lo) & (p < hi)
+        mask = kova == b
         cnt = int(mask.sum())
         if cnt == 0:
             continue
@@ -98,11 +113,13 @@ def _chrono_key(s: pd.Series) -> pd.Series:
 
 def chrono_sort(df: pd.DataFrame) -> pd.DataFrame:
     """df'i entry_time'a göre KRONOLOJİK sırala (karışık-format güvenli, bkz _chrono_key).
-    entry_time yoksa df aynen döner. Orijinal entry_time kolonu (string) korunur — yalnız
-    satır sırası değişir. train_meta/purged_cv/live_retrain aynı sıralamayı paylaşır."""
+    entry_time yoksa df aynen döner. Orijinal entry_time kolonu (string) korunur; parse
+    edilemeyen NaT satırları düşürülür. train_meta/purged_cv/live_retrain aynı sıralamayı paylaşır."""
     if "entry_time" not in df.columns:
         return df
-    return (df.assign(_ord=_chrono_key(df["entry_time"]))
+    ord_s = _chrono_key(df["entry_time"])
+    valid = ord_s.notna()
+    return (df.loc[valid].assign(_ord=ord_s.loc[valid])
               .sort_values("_ord", kind="stable")
               .drop(columns="_ord").reset_index(drop=True))
 
@@ -245,6 +262,14 @@ class XGBModel:
 # ---------------------------------------------------------------------------
 def split_time(df, frac):
     df = chrono_sort(df)   # ek-bulgu #3: string değil datetime sıralaması (karışık format)
+    if "entry_time" in df.columns and len(df):
+        ord_ts = _chrono_key(df["entry_time"])
+        uniq = pd.DatetimeIndex(ord_ts.dropna().unique()).sort_values()
+        if len(uniq) >= 2:
+            cut_u = max(1, min(int(len(uniq) * frac), len(uniq) - 1))
+            cutoff = uniq[cut_u]
+            return df.loc[ord_ts < cutoff], df.loc[ord_ts >= cutoff]
+        return df.iloc[:0], df.iloc[0:]
     cut = int(len(df) * frac)
     return df.iloc[:cut], df.iloc[cut:]
 
@@ -369,16 +394,25 @@ def _provenance(*, dataset_path: str, n_rows: int, train_frac: float, min_gate_k
     }
 
 
+def _yedekle(yol: Path, stamp: str) -> None:
+    """Dosyayı `<ad>.bak-<stamp>[-k]` adına taşı; var olan yedeğin üstüne ASLA yazmaz (Windows saati ~15 ms adımlı)."""
+    hedef, k = yol.with_name(f"{yol.name}.bak-{stamp}"), 1
+    while hedef.exists():
+        hedef, k = yol.with_name(f"{yol.name}.bak-{stamp}-{k}"), k + 1
+    yol.replace(hedef)
+
+
 def save_model(model, *, trained_on: str, oos_auc: float, gate_threshold: float,
                provenance: dict | None = None, output_dir: Path | None = None):
     """Modeli üretim formatında data/'ya yaz (meta_gate.py'nin okuduğu sözleşme).
-    Mevcut model dosyası varsa üzerine yazmadan önce .bak-<tarih> olarak arşivlenir
-    (kötü giden terfi geri alınabilsin). Yazılan yolu döndürür.
+    Mevcut model dosyası varsa üzerine yazmadan önce .bak-<tarih-saat> olarak arşivlenir
+    (kötü giden terfi geri alınabilsin). Tur-203 (BULGU-203-22): ad yalnız GÜNdü → aynı gün ikinci kayıt ilk (asıl)
+    yedeği eziyordu; dosyalar da yarım yazılabiliyordu (artık geçici dosya + atomik yer değiştirme). Yazılan yolu döndürür.
 
     provenance verilirse meta['provenance']'a gömülür (json + pkl + meta_model_info.json).
     meta_gate._load yalnız bilinen anahtarları okur → fazla alan sözleşmeyi bozmaz.
     `output_dir` verilirse aday ayrı dizine yazılır; üretim dosyaları değişmez."""
-    stamp = date.today().isoformat()
+    stamp = datetime.now().strftime("%Y-%m-%dT%H%M%S")
     meta: dict = {"features": FEATURE_NAMES, "kind": model.kind, "trained_on": str(trained_on),
                   "oos_auc": round(float(oos_auc), 4), "gate_threshold": float(gate_threshold)}
     if provenance is not None:
@@ -389,24 +423,29 @@ def save_model(model, *, trained_on: str, oos_auc: float, gate_threshold: float,
     pkl_path = target / "meta_model.pkl"
     if model.kind == "logistic":
         if json_path.exists():
-            json_path.replace(json_path.with_suffix(f".json.bak-{stamp}"))
+            _yedekle(json_path, stamp)
         # B3 (2026-07-09): BAYAT .pkl'i de arşivle. meta_gate._load .pkl'i .json'dan ÖNCE
         # okur → kalan eski GBM/XGB .pkl'i yeni lojistik modeli SESSİZCE gölgeler (yanlış
         # model üretime çıkar). Arşivleyerek yalnız yeni lojistik yüklenir.
         if pkl_path.exists():
-            pkl_path.replace(pkl_path.with_suffix(f".pkl.bak-{stamp}"))
+            _yedekle(pkl_path, stamp)
         meta.update({"w": model.w.tolist(), "mu": model.mu.tolist(), "sd": model.sd.tolist()})
-        json_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        atomic_write_text(json_path, json.dumps(meta, indent=2))
         return json_path
     if pkl_path.exists():
-        pkl_path.replace(pkl_path.with_suffix(f".pkl.bak-{stamp}"))
+        _yedekle(pkl_path, stamp)
     # B3 simetrik: gbm/xgb kaydında bayat .json'ı arşivle. Öncelik .pkl'de olduğundan
     # yükleme doğru olurdu, ama eski .json geri-dönüş/denetimde yanıltmasın diye arşivlenir.
     if json_path.exists():
-        json_path.replace(json_path.with_suffix(f".json.bak-{stamp}"))
-    with open(pkl_path, "wb") as f:
-        pickle.dump({"clf": model.clf, **meta}, f)
-    (target / "meta_model_info.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _yedekle(json_path, stamp)
+    gecici = tmp_path(pkl_path)
+    try:
+        with open(gecici, "wb") as f:
+            pickle.dump({"clf": model.clf, **meta}, f)
+        atomic_replace(gecici, pkl_path)
+    finally:
+        gecici.unlink(missing_ok=True)
+    atomic_write_text(target / "meta_model_info.json", json.dumps(meta, indent=2))
     return pkl_path
 
 

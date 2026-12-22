@@ -170,6 +170,9 @@ def _collect(days: int, horizon: int, exec_lag: int, max_symbols: int,
             continue
         n = closes.size
         start = max(_MIN_WARMUP, n - days - horizon - exec_lag)
+        # Tur-134 (BULGU-134-K9): bağlam bar TARİHİNİ de taşır (kronolojik bölme bar indisiyle değil zamanla yapılır).
+        idx = getattr(df, "index", None)
+        tarihli = isinstance(idx, pd.DatetimeIndex) and len(idx) == n
         for i in range(start, n - horizon - exec_lag, max(1, step)):
             hist = closes[: i + 1]
             entry = float(closes[i + exec_lag])
@@ -178,7 +181,9 @@ def _collect(days: int, horizon: int, exec_lag: int, max_symbols: int,
                 continue
             mom = float(hist[-1] / hist[-6] - 1.0) if hist.size >= 6 else 0.0
             ctxs.append({"symbol": sym, "i": i, "hist": hist, "mom": mom,
-                         "fwd": exit_ / entry - 1.0})
+                         "fwd": exit_ / entry - 1.0,
+                         "t": idx[i] if tarihli else None,
+                         "t_son": idx[i + exec_lag + horizon] if tarihli else None})
     return ctxs
 
 
@@ -225,9 +230,19 @@ def lambda_sweep(days: int = 180, horizon: int = 5, exec_lag: int = 1,
     ctxs = _collect(days, horizon, exec_lag, max_symbols, step)
     if not ctxs:
         return {"hata": "karar bağlamı toplanamadı"}
-    ctxs.sort(key=lambda c: (c["i"], str(c["symbol"])))
-    k = int(len(ctxs) * split)
-    ic, oos = ctxs[:k], ctxs[k:]
+    # Tur-134 (BULGU-134-K9, Gemini 6. denetim): sıralama sembol-içi bar indisi `i` ile yapılıyordu → kısa geçmişli yeni
+    # halka arzın (NBIS) GÜNCEL barları eğitime (SEÇİM), uzun geçmişli AAPL'ın ESKİ barları teste (DOĞRULAMA) düşüyordu
+    # (37 gün gelecek sızıntısı) ve `exec_lag + horizon` ileri etiketi için hiç arındırma yoktu. Bölme TARİHLE yapılır;
+    # etiketi doğrulama başlangıcına uzanan seçim satırları atılır. Tarihsiz bağlamda eski davranış.
+    if ctxs and all(c.get("t") is not None for c in ctxs):
+        ctxs.sort(key=lambda c: (c["t"], str(c["symbol"])))
+        sinir = ctxs[int(len(ctxs) * split)]["t"] if int(len(ctxs) * split) < len(ctxs) else ctxs[-1]["t"]
+        ic = [c for c in ctxs if c["t"] < sinir and c["t_son"] < sinir]
+        oos = [c for c in ctxs if c["t"] >= sinir]
+    else:
+        ctxs.sort(key=lambda c: (c["i"], str(c["symbol"])))
+        k = int(len(ctxs) * split)
+        ic, oos = ctxs[:k], ctxs[k:]
     cost = 2.0 * cost_bps / 1e4
 
     tablo: list[dict[str, Any]] = []
@@ -237,7 +252,10 @@ def lambda_sweep(days: int = 180, horizon: int = 5, exec_lag: int = 1,
                       "DOGRULAMA": _eval_lambda(oos, lam, cost)})
 
     def _f(row: dict[str, Any], bolme: str, alan: str, vars: float = -9e9) -> float:
-        return float((row.get(bolme) or {}).get(alan, vars) or vars)
+        # Tur-134 (BULGU-134-Y9): `x or vars` Python'da 0,0'ı da `vars`a (−9e9) çeviriyordu → SEÇİM fazlalığı tam 0,0 olan
+        # λ = 0,5 daha kötü bir adaya yeniliyor, hüküm DOGRULANDI yerine KAL çıkıyordu. Yalnız None/eksik → vars.
+        v = (row.get(bolme) or {}).get(alan)
+        return float(vars if v is None else v)
 
     # λ*: SEÇİM bölmesinde fazlalığı en yüksek olan (yön üretebilenler arasında)
     aday = [r for r in tablo if _f(r, "SECIM", "n_yonlu", 0.0) > 0]

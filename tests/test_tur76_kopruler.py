@@ -87,8 +87,8 @@ def test_zincir_EKLEMESI_dosyayi_TARAMIYOR(tmp_path, monkeypatch):
     okunan: list[int] = []
     gercek = audit_chain.tail_lines
 
-    def sayan(path, n):
-        out = gercek(path, n)
+    def sayan(path, n, **kw):          # Tur-130: son_halka `hata_firlat=True` geçer
+        out = gercek(path, n, **kw)
         okunan.append(len(out))
         return out
 

@@ -320,6 +320,13 @@ def build(horizon: int, cost_volpts: float, feature_lag: int, min_rank_obs: int,
         df["iv_current"] = df.groupby("symbol", sort=False)["iv_current"].shift(feature_lag)
 
     vix = _load_vix()
+    if feature_lag and len(vix):
+        # Tur-132 (BULGU-132-7, Gemini 5. denetim K7): Dolt IV özellikleri ve işlem fiyatı `iv_current` t−lag'e
+        # kaydırılırken VIX özellikleri t'de GECİKMESİZ birleşiyordu → model t kapanışındaki VIX şokunu görüp
+        # dünkü (şok öncesi) IV'den prim satmayı öğreniyordu (var olmayan zaman uyuşmazlığı arbitrajı). Aynı
+        # gecikme VIX'in kendi işlem günü takviminde uygulanır.
+        vix = vix.sort_values("date", ignore_index=True)
+        vix[["f_vix", "f_vix_ts"]] = vix[["f_vix", "f_vix_ts"]].shift(feature_lag)
     df = df.merge(vix, on="date", how="left") if len(vix) else df.assign(f_vix=np.nan, f_vix_ts=np.nan)
 
     df = df.merge(px, on=["symbol", "date"], how="inner")

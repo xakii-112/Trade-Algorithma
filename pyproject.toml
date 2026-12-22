@@ -38,7 +38,7 @@ exclude = ["\\.venv", "tests", "backtest\\.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -m \"not arastirma\""
 filterwarnings = ["ignore::DeprecationWarning"]
 
 # Kapsama GÖRÜNÜRLÜK içindir, hedef/kapı değil (GELISTIRME_RAPORU 2.3 / P2-3).

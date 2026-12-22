@@ -391,7 +391,10 @@ def johansen_test(panel: ArrayLike, det_order: int = 0, k_ar_diff: int = 1) -> d
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
             if np.any(np.ptp(arr, axis=0) == 0.0):
                 return None
-            if _coint_johansen is not None:
+            # Tur-128 (BULGU-128-49, Gemini 3. tur): statsmodels `coint_johansen` k_ar_diff = 0'da ΔY_t'yi gecikmeli
+            # Y_{t−1} yerine EŞZAMANLI Y_t'ye regrese ediyor (lx = endog[1:]) → gerçek rank 1'lik sistemde sahte rank 2.
+            # Yerel indirgenmiş-rank yolu (Tur-72'de statsmodels'e 1e-11 eşit doğrulanan, lags ≥ 1) lags = 0'da doğrudur.
+            if _coint_johansen is not None and lags > 0:
                 with warnings.catch_warnings():
                     # Tablo kapsamı zaten `neden` ile döner; konsola uyarı yazılmaz.
                     warnings.filterwarnings(

@@ -73,7 +73,9 @@ def _mc_referans(trade_pnls, initial_equity, n_iters=1000, seed=42):
         rng.shuffle(order)
         curve = [initial_equity]
         for pnl in order:
-            curve.append(curve[-1] + pnl)
+            # Tur-157 (BULGU-157-Y6): iflas EMİCİDİR — sermaye ≤ 0'a değdiği anda hesap silinir, sonrası 0.
+            nxt = curve[-1] + pnl
+            curve.append(0.0 if (curve[-1] <= 0 or nxt <= 0) else nxt)
         fe.append(curve[-1])
         dd.append(max_drawdown(curve))
         iflas += min(curve) <= 0    # Tur-95 (BULGU-95-2): iflas YOL İÇİNDE sayılır
@@ -116,6 +118,10 @@ def _boot_referans(returns, horizon, n_paths, seed, block=5):
 
 
 # --- 1. monte_carlo_paths BİT-DENK -------------------------------------------------
+_BOOTSTRAP_ALANLARI = {"ruin_probability_bootstrap", "final_equity_bootstrap_p05", "final_equity_bootstrap_p50",
+                       "final_equity_bootstrap_p95", "max_drawdown_bootstrap_p95"}
+
+
 @pytest.mark.parametrize(("n_tr", "iters", "eq", "seed"), [
     (60, 300, 100_000.0, 42),
     (200, 200, 100_000.0, 42),
@@ -125,7 +131,10 @@ def _boot_referans(returns, horizon, n_paths, seed, block=5):
 ])
 def test_mc_paths_bit_denk(n_tr, iters, eq, seed):
     pnls = list(np.random.default_rng(11).normal(20, 900, n_tr))
-    assert monte_carlo_paths(pnls, eq, iters, seed) == _mc_referans(pnls, eq, iters, seed)
+    got, ref = monte_carlo_paths(pnls, eq, iters, seed), _mc_referans(pnls, eq, iters, seed)
+    # Tur-136 (BULGU-136-Y5): yerine koyarak bootstrap alanları EKLENDİ (ayrı RNG akışı); permütasyon alanları BİT-DENK.
+    assert {k: got[k] for k in ref} == ref
+    assert set(got) - set(ref) == _BOOTSTRAP_ALANLARI
 
 
 def test_mc_paths_bos_ve_iflas():
@@ -133,7 +142,8 @@ def test_mc_paths_bos_ve_iflas():
     assert monte_carlo_paths([], 100.0, 50) == {} == _mc_referans([], 100.0, 50)
     pnls = [-100_000.0] * 3
     got = monte_carlo_paths(pnls, 1_000.0, 40, 3)
-    assert got == _mc_referans(pnls, 1_000.0, 40, 3)
+    ref = _mc_referans(pnls, 1_000.0, 40, 3)
+    assert {k: got[k] for k in ref} == ref and got["ruin_probability_bootstrap"] == 1.0
     assert got["ruin_probability"] == 1.0, "her yol iflasla bitmeli"
 
 

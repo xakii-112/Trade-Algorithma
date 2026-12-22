@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -117,6 +118,10 @@ def probe(symbol: str = DEFAULT_SYMBOL, option_symbol: str = DEFAULT_OPTION_SYMB
         iex, sip = _bars(stock, symbol, "iex"), _bars(stock, symbol, "sip")
         j = iex.join(sip, lsuffix="_iex", rsuffix="_sip", how="inner").tail(3)
         pay = float((j["volume_iex"] / j["volume_sip"].replace(0, float("nan"))).mean() * 100.0)
+        # Tur-134 (BULGU-134-M9b, Gemini 6. denetim): SIP boş çerçeve (0 satır, istisnasız) döndüğünde diğer yetenekler
+        # gibi `len > 0` denetlenmiyor, "%nan'ini görüyor" + ok=True sahte pozitif basılıyordu.
+        if len(j) == 0 or not math.isfinite(pay):
+            raise ValueError("SIP/IEX ortak bar yok (boş yanıt) — yetki ölçülemedi")
         caps["sip_tarihsel_bar"] = _res(
             True, f"SIP tarihsel bar YETKİLİ · IEX konsolide hacmin %{pay:.1f}'ini görüyor "
                   f"({symbol}, son {len(j)} gün)",

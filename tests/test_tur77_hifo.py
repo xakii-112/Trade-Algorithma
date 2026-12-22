@@ -8,7 +8,10 @@ from nihai import tax_report as tr
 
 YONTEMLER = ("position", "fifo", "hifo")
 YENI_ALANLAR = {"lot_method", "n_overlap_dispositions", "unmatched",
-               "n_option_position_fallback", "option_position_fallback_reason"}
+               "n_option_position_fallback", "option_position_fallback_reason",
+               "defter_mutabakati",   # Tur-153: defter ↔ 8949 mutabakatı (eski alanlar bit-denk kalır)
+               "cift_kapanis",        # Tur-188 (BULGU-188-7): çift kapanış uyarısı (toplamları değiştirmez)
+               "ikinci_kapanis"}      # Tur-198 (N2b): aynı girişin sonraki kapanışları uyarısı (toplamları değiştirmez)
 
 
 def _islem(giris, cikis, qty=10, ep=100, xp=110, **ek):

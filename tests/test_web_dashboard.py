@@ -257,7 +257,7 @@ def _write_pred_log(path, rows):
 def test_forward_test_coverage_and_verdict(tmp_path, monkeypatch):
     import nihai.execution.prediction_tracker as pt
     log = tmp_path / "predictions_log.csv"
-    # 8 çözülmüş (6 isabet → %75 → WEAK_POSITIVE) + 2 bekleyen (hit boş).
+    # 8 çözülmüş (6 isabet → %75; örneklem kapısı altında) + 2 bekleyen (hit boş).
     base = {"interval": "1m", "direction": "+", "confidence": "0.6", "prob_cal": "0.6",
             "price": "100", "horizon_bars": "5", "resolved_at": "2026-06-24T10:05:00",
             "fwd_price": "101", "fwd_ret_pct": "1.0"}
@@ -279,7 +279,9 @@ def test_forward_test_coverage_and_verdict(tmp_path, monkeypatch):
     cov = body["coverage"]
     assert cov["total"] == 10 and cov["resolved"] == 8 and cov["pending"] == 2
     assert cov["days_span"] >= 0.0 and cov["symbols"] >= 1
-    assert body["verdict"]["label"] == "WEAK_POSITIVE"   # %75 isabet
+    # Tur-112 (BULGU-112-3): 8 çözümde %75 isabet eskiden WEAK_POSITIVE basıyordu (gürültü iddiası); hüküm artık
+    # gece raporuyla aynı örneklem kapısını uygular.
+    assert body["verdict"]["label"] == "INSUFFICIENT"
     assert body["report"]["resolved"] == 8
     assert "target_days" in body
 

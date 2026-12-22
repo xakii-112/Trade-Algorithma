@@ -399,6 +399,12 @@ def test_formul_referanslari_GERCEK_fonksiyonlara_isaret_ediyor():
                 "econometrics": "nihai.ai.econometrics",     # Tur-79: DCC/FIGARCH/MODWT
                 "tda": "nihai.ai.tda",                       # Tur-79: kalıcı homoloji
                 "etf_holdings": "nihai.data.etf_holdings",   # Tur-79: SPDR sepeti
+                "quant_portfoy": "nihai.signals.quant_portfoy",   # Tur-121: hedef-ağırlık kurucusu
+                "econophysics": "nihai.ai.econophysics",     # Tur-123: LPPLS balon teşhisi (risk paneli)
+                "risk_geritest": "nihai.ai.risk_geritest",   # Tur-129: VaR/ES geri testi + MCS (risk paneli)
+                "gun_ici_rv": "nihai.data.gun_ici_rv",       # Tur-192: yerel SIP 1 dk → günlük getiri + RV
+                "quant": "nihai.signals.quant",                   # Tur-121: canlı TSMOM çekirdeği
+                "quant_aileler": "nihai.signals.quant_aileler",   # Tur-122: yedi sinyal ailesi
                 "risk.prob_sizing": "nihai.risk.prob_sizing",
                 "risk.options_analyzer": "nihai.risk.options_analyzer"}
     checked = 0

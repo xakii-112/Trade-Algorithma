@@ -581,7 +581,10 @@ def test_kapanmis_gunluk_yalniz_seans_acikken_bugunu_atar():
     acik, kapali, sabah = datetime(2026, 9, 30, 11, 0), datetime(2026, 9, 30, 17, 0), datetime(2026, 9, 30, 8, 0)
     assert str(kapanmis_gunluk(df, acik).index[-1].date()) == "2026-09-29"       # seans açık → yarım bar atılır
     assert len(kapanmis_gunluk(df, kapali)) == len(df)                           # kapanış sonrası bar kapanmıştır
-    assert len(kapanmis_gunluk(df, sabah)) == len(df)                            # seans öncesi (bugün barı yok)
+    # Tur-137 (BULGU-137-1): seans ÖNCESİNDE bugün tarihli bar da oluşmaktadır (eskiden tutuluyor ve tüm ET günü
+    # önbellekte kalıyordu); bugün barı olmayan çerçeve dokunulmadan döner (aşağıdaki `dun` satırı).
+    assert str(kapanmis_gunluk(df, sabah).index[-1].date()) == "2026-09-29"
+    assert len(kapanmis_gunluk(_gunluk_df("2026-09-29"), sabah)) == len(_gunluk_df("2026-09-29"))
     dun = _gunluk_df("2026-09-29")
     assert len(kapanmis_gunluk(dun, acik)) == len(dun)                           # sağlayıcı bugünü vermediyse dokunma
 
@@ -814,10 +817,9 @@ def test_golge_gorev_betigi_yalniz_hafta_ici_ve_tek_kanonik():
     tur17 = (KOK / "tur17-shadow-gorev.ps1").read_text(encoding="utf-8-sig")
     assert "New-ScheduledTaskTrigger -Daily" not in tur17
     assert "-DaysOfWeek Monday, Tuesday, Wednesday, Thursday, Friday -At $At" in tur17
-    assert "market_calendar --at" in tur17                       # saat hâlâ seanstan türetiliyor (Tur-58)
+    assert "market_calendar --dst-kapsayan" in tur17             # saat seans takviminden türetiliyor (Tur-58 → Tur-109)
     assert "09:30'dan itibaren 7 saat" not in tur17               # bayat kullanım satırı
-    tur20 = (KOK / "tur20-shadow-gorev.ps1").read_text(encoding="utf-8-sig")
-    assert tur20.lstrip("<#\r\n").startswith("ESKI (Tur-106): kanonik betik tur17-shadow-gorev.ps1")
+    assert not (KOK / "tur20-shadow-gorev.ps1").exists()          # eski yönlendirme saplaması 2026-12-16'da silindi
 
 
 # ---------------------------------------------------------------------------
@@ -835,7 +837,6 @@ def test_lab_hub_baslat_kanonik_hubu_bu_depodan_acar(tmp_path, monkeypatch):
     (tmp_path / "logs").mkdir()
     (tmp_path / "logs" / "hub.web-stopped").write_text("Panelden durduruldu\n", encoding="utf-8")
     monkeypatch.setattr(ops, "ROOT", kok)
-    monkeypatch.setattr(ops, "MAINHUB", tmp_path / "MainHub")
     monkeypatch.setattr(ops, "LOG_DIR", tmp_path / "logs")
     monkeypatch.setattr(ops, "HUB_URL", "http://127.0.0.1:8799")
     saglik = iter([RuntimeError("kapalı"), {"pid": 4242, "service_root": str(kok)}])
@@ -968,6 +969,7 @@ def test_emir_akisi_kapali_seansta_capali_pencereyi_yeniden_cekmez():
 
     OF._HISSE_DEPO.clear()
     OF._CAPA.clear()
+    OF._BOS_YOKLAMA.clear()
     kapanis = [datetime(2026, 10, 2, 20, 0, tzinfo=UTC)]            # cuma son işlem
     cagrilar = []
 
@@ -985,7 +987,7 @@ def test_emir_akisi_kapali_seansta_capali_pencereyi_yeniden_cekmez():
     try:
         ilk = OF._hisse_akisi("AAA", 60, 60, "iex", 0.0, 50, simdi, cek)
         assert ilk["ok"] and len(cagrilar) == 3                      # boş yoklama + çapa + çapalı pencere
-        assert ilk["yenile_sn"] == 60 and any("çapalandı" in u for u in ilk["uyari"])
+        assert ilk["yenile_sn"] == 15 and any("çapalandı" in u for u in ilk["uyari"])   # Tur-126: 60 → 15 sn
         for k in (1, 2, 3):
             n0 = len(cagrilar)
             d = OF._hisse_akisi("AAA", 60, 60, "iex", 0.0, 50, simdi + timedelta(seconds=60 * k), cek)
@@ -997,10 +999,11 @@ def test_emir_akisi_kapali_seansta_capali_pencereyi_yeniden_cekmez():
         acik = OF._hisse_akisi("AAA", 60, 60, "iex", 0.0, 50, simdi + timedelta(hours=2), cek)
         assert acik["ok"] and acik["son"] > ilk["son"] and acik["uyari"] == [] and acik["yenile_sn"] == 5
         OF._HISSE_DEPO.clear()
-        assert OF._hisse_akisi("AAA", 60, 60, "sip", 0.0, 50, simdi + timedelta(hours=2), cek)["yenile_sn"] == 30
+        assert OF._hisse_akisi("AAA", 60, 60, "sip", 0.0, 50, simdi + timedelta(hours=2), cek)["yenile_sn"] == 10
     finally:
         OF._HISSE_DEPO.clear()
         OF._CAPA.clear()
+        OF._BOS_YOKLAMA.clear()
 
 
 _OF_HATA_JS = r"""
@@ -1141,8 +1144,13 @@ def test_detay_quant_kipinde_gun_ici_aralikta_canli_karari_gosterir(monkeypatch,
 
 
 def test_detay_quant_karari_olusmakta_olan_bugun_barini_okumaz(monkeypatch, tmp_path):
+    from datetime import datetime as _dt
+
     from nihai.data import market_calendar
 
+    # Tur-160 (BULGU-160-4): "kapanıştan sonra" dalı duvar saatine bağlıydı → hafta içi seans öncesinde (Tur-137: bugünün
+    # barı oluşuyor) kırmızıydı. Saat bir işlem gününün kapanış sonrasına dondurulur (düzenek de bu tarihten kurulur).
+    monkeypatch.setattr(market_calendar, "now_et", lambda: _dt(2026, 12, 4, 17, 30, tzinfo=market_calendar.ET))
     wd, _ = _detay_duzenegi(monkeypatch, tmp_path, "quant_trend", bugun_cokus=True)
     monkeypatch.setattr(market_calendar, "is_market_open", lambda dt=None: True)     # seans açık: bugün barı yarım
     assert wd.analyze_symbol("AAA", "1h")["signal"]["action"] == "LONG"             # karar T−1 kapanışında (106-17)
@@ -1347,7 +1355,9 @@ def test_pano_operator_eylemleri_canli_portfoye_uygulanir_ve_dongu_geri_yazmaz(m
     r = c.post("/api/update-position-limits", json={"symbol": "AAA", "asset_type": "stock", "stop": 97.0, "target": 120.0})
     assert r.status_code == 200, r.text
     assert (ps.open_positions[0].stop, ps.open_positions[0].target) == (97.0, 120.0)      # BELLEKTEKİ pozisyon
-    assert next(iter(pmgr._trackers.values())).initial_stop == 97.0
+    # Tur-130 (BULGU-130-64): yeniden kurulan izleyici başlangıç stopunu (95) taşır; Tur-128 kuralı gereği elle taşınan
+    # stop 1R'yi DEĞİŞTİRMEZ (eskiden izleyici 0 kurulduğu için ilk elle stop 1R sayılıyordu).
+    assert next(iter(pmgr._trackers.values())).initial_stop == 95.0
     store.kill_switch_active = True
     assert c.post("/api/reset-killswitch").status_code == 200 and store.kill_switch_active is False
     r = c.post("/api/close-position", json={"symbol": "AAA", "asset_type": "stock"})
@@ -1394,6 +1404,7 @@ def test_pano_tek_basina_ana_surec_baska_surecteyse_eylemi_reddeder(monkeypatch,
 def test_pano_tek_basina_ana_surec_yokken_diske_yazar_ve_defteri_kendi_tutar(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
 
+    monkeypatch.setattr("nihai.risk.temettu.kurumsal_takvim", lambda *_a: ({}, {}))      # Tur-204: ağsız takvim
     wd, _store, _ps, _pmgr, yol = _operator_duzenegi(monkeypatch, tmp_path)
     r = TestClient(wd.app).post("/api/close-position", json={"symbol": "AAA", "asset_type": "stock"})
     assert r.status_code == 200, r.text
@@ -1457,7 +1468,10 @@ def test_yeniden_baslatmada_quant_riski_rr_ve_tepe_giristeki_mesafeden_kurulur()
     tq, tt = (next(t for t in pmgr._trackers.values() if t.pos is x) for x in (quant, ta))
     assert tq.sizing["risk_dollars"] == pytest.approx(24.72 * 5)         # eskiden |448,62 − 450,04| × 5 = 7,1 $
     assert tq.rr_planned == pytest.approx((521.55 - 448.62) / 24.72, abs=0.01)   # eskiden 51,36
-    assert tq.high_water == pytest.approx(450.04 + 24.72) and tq.initial_stop == 450.04
+    # Tur-128 (BULGU-128-8): başlangıç stopu artık GİRİŞTEKİ stoptur (giriş − kalıcı mesafe = 423,90). Eskiden o anki
+    # (lehe kaymış) stop yazılıyordu (450,04) → yeniden başlatmadan sonra 1R = 1,42 $ sanılıp MFE give-back/başabaş
+    # kuralları ilk küçük geri çekilmede tetikleniyordu. Taze süreçte `update_with_bar` de giriş stopunu yazar.
+    assert tq.high_water == pytest.approx(450.04 + 24.72) and tq.initial_stop == pytest.approx(448.62 - 24.72)
     assert tq.mfe_pct == pytest.approx((474.76 - 448.62) / 448.62 * 100)  # tepe yeniden başlatmada kaybolmaz
     # TA pozisyonu (kalıcı mesafe yok): eski kural aynen
     assert tt.sizing["risk_dollars"] == pytest.approx(50.0) and tt.rr_planned == 2.0 and tt.high_water == 0.0
@@ -1749,6 +1763,7 @@ def test_gece_gorevi_seans_acikken_kosmaz_kapanisi_bekler_ya_da_atlar(tmp_path):
     iz = "import pathlib, sys\npathlib.Path('izler.txt').open('a').write({ad!r} + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
     (kok / "research" / "forward_harness.py").write_text(iz.format(ad="harness"), encoding="utf-8")
     (kok / "research" / "calibrate_forecast.py").write_text(iz.format(ad="kalibrasyon"), encoding="utf-8")
+    (kok / "research" / "ileri_quant_portfoy.py").write_text(iz.format(ad="ileri"), encoding="utf-8")   # Tur-122
     (kok / "nihai" / "notifier" / "daily_summary.py").write_text(iz.format(ad="ozet"), encoding="utf-8")
     # sahte takvim: kalan.txt'in İLK cevabını basar ve tüketir (bekleme sonrası ikinci soru sıradaki cevabı alır)
     (kok / "nihai" / "data" / "market_calendar.py").write_text(
@@ -1773,7 +1788,8 @@ def test_gece_gorevi_seans_acikken_kosmaz_kapanisi_bekler_ya_da_atlar(tmp_path):
         oku = lambda ad: (kok / ad).read_text(encoding="utf-8-sig").splitlines() if (kok / ad).exists() else []  # noqa: E731
         return r.returncode, oku("izler.txt"), "\n".join(oku("logs/forward-harness.log")), oku("sorular.txt")
 
-    tam = ["harness --resolve --snapshot --report", "kalibrasyon ", "ozet --calib --send"]
+    tam = ["harness --resolve --snapshot --report", "kalibrasyon ", "ileri guncelle --en-az-gun 6",
+           "ozet --calib --send"]
     # kapalı seans: eskisi gibi koşar (takvime BİR kez sorulur)
     kod, izler, gunluk, sorular = kos("-1")
     assert (kod, izler, sorular) == (0, tam, ["--kalan-sn"]) and "forward-harness calisiyor" in gunluk and "BITTI" in gunluk

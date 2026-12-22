@@ -170,10 +170,27 @@ def list_models(artifacts_base_path: Path | str | None = None, *,
     return out
 
 
+def _kart_yolu(base: Path, model_hash: str) -> Path | None:
+    """Tur-130 (BULGU-130-16): `model_hash` doğrulanmadan yola ekleniyordu → `../x` ya da mutlak yol
+    AI_MODELS_DIR DIŞINDAKİ bir card.json'u okuyabiliyor (`get_card`) ya da üstüne yazabiliyordu
+    (`deprecate`/`undeprecate`). Ad yalnız tek bir dizin bileşeni olabilir ve çözülen yol tabanın içinde kalmalı."""
+    ad = str(model_hash)
+    if not ad or ad in (".", "..") or any(c in ad for c in ("/", "\\", ":", "\x00")):
+        return None
+    yol = base / ad / CARD_FILENAME
+    try:
+        if not yol.resolve().is_relative_to(base.resolve()):
+            return None
+    except (OSError, ValueError):
+        return None
+    return yol
+
+
 def get_card(model_hash: str, artifacts_base_path: Path | str | None = None) -> dict[str, Any] | None:
-    """Tek bir modelin kartı (hash ile). Yok/bozuk → None."""
+    """Tek bir modelin kartı (hash ile). Yok/bozuk/geçersiz ad → None."""
     base = _resolve_base(artifacts_base_path)
-    return _load_card(base / str(model_hash) / CARD_FILENAME)
+    yol = _kart_yolu(base, model_hash)
+    return _load_card(yol) if yol is not None else None
 
 
 def latest(tier: str | None = None, artifacts_base_path: Path | str | None = None, *,
@@ -200,10 +217,10 @@ def deprecate(model_hash: str, reason: str,
     if not str(reason or "").strip():
         raise ValueError("deprecate(): 'reason' boş olamaz (gerekçesiz emeklilik yasak)")
     base = _resolve_base(artifacts_base_path)
-    card_path = base / str(model_hash) / CARD_FILENAME
-    card = _load_card(card_path)
-    if card is None:
-        logger.warning(f"[ai.registry] emekliye ayrılamadı (kart yok/bozuk): {model_hash}")
+    card_path = _kart_yolu(base, model_hash)
+    card = _load_card(card_path) if card_path is not None else None
+    if card is None or card_path is None:
+        logger.warning(f"[ai.registry] emekliye ayrılamadı (kart yok/bozuk/geçersiz ad): {model_hash}")
         return None
     card["deprecated"] = {"at": _utc_now_iso(), "reason": str(reason).strip()}
     atomic_write_text(card_path, json.dumps(card, ensure_ascii=False, indent=2, default=str))
@@ -216,10 +233,10 @@ def undeprecate(model_hash: str,
     """`deprecate`'in tersi: emeklilik bayrağını kaldırır. Kart yok/bozuksa None.
     Zaten emekli değilse kart olduğu gibi döner (idempotent)."""
     base = _resolve_base(artifacts_base_path)
-    card_path = base / str(model_hash) / CARD_FILENAME
-    card = _load_card(card_path)
-    if card is None:
-        logger.warning(f"[ai.registry] bayrak kaldırılamadı (kart yok/bozuk): {model_hash}")
+    card_path = _kart_yolu(base, model_hash)
+    card = _load_card(card_path) if card_path is not None else None
+    if card is None or card_path is None:
+        logger.warning(f"[ai.registry] bayrak kaldırılamadı (kart yok/bozuk/geçersiz ad): {model_hash}")
         return None
     if card.pop("deprecated", None) is not None:
         atomic_write_text(card_path, json.dumps(card, ensure_ascii=False, indent=2, default=str))
@@ -324,7 +341,12 @@ def _read_ab_rows(path: Path, model_a_hash: str, model_b_hash: str) -> list[dict
         try:
             p_a_raw, p_b_raw = float(row["p_a"]), float(row["p_b"])
             y = int(row["outcome"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        # Tur-130 (BULGU-130-35): tek NaN satırı Brier'i NaN yapıyor, `NaN >= 0,5` sessizce 0 tahmini sayılıyordu.
+        # Tur-166 (12O-6): [0,1] dışı olasılık (1e200) Brier'i şişirip A/B hükmünü kirletiyordu.
+        if not (math.isfinite(p_a_raw) and 0.0 <= p_a_raw <= 1.0
+                and math.isfinite(p_b_raw) and 0.0 <= p_b_raw <= 1.0) or y not in (0, 1):
             continue
         if a == a_key:
             rows.append({"p_a": p_a_raw, "p_b": p_b_raw, "y": y})

@@ -23,10 +23,12 @@ from nihai.web import lab_jobs as jobs
 
 def operator_request(request: Request) -> None:
     if request.method == "POST":
-        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+        # Tur-135 (BULGU-135-8M5): RFC 9110'da medya türü büyük/küçük harf duyarsızdır; `Application/JSON` ve
+        # `application/json ; charset=utf-8` (CSRF katmanının kabul ettiği) burada 415 alıyordu.
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
             raise HTTPException(415, "application/json gerekli.")
-        origin = request.headers.get("origin")
-        if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+        from nihai.web.web_dashboard import _capraz_tarayici
+        if _capraz_tarayici(request):
             raise HTTPException(403, "İşlemi aynı panel üzerinden başlatın.")
 
 
@@ -117,8 +119,19 @@ def job_cancel(job_id: str):
 
 @router.get("/api/jobs")
 def job_list():
+    # Tur-130 (BULGU-130-44): web_jobs altındaki 32-hex OLMAYAN (elle kopyalanmış/yarım) bir klasör `status`ta
+    # HTTPException(404) atıp tüm listeyi (ve ona bağlı /api/research/feature-importance, /api/ml/training-status
+    # uçlarını) çökertiyordu → geçersiz/bozuk iş atlanır.
     paths = sorted(jobs.JOBS_DIR.glob("*/request.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return {"jobs": [jobs.status(p.parent.name) for p in paths[:30]]}
+    out = []
+    for p in paths:
+        try:
+            out.append(jobs.status(p.parent.name))
+        except (HTTPException, OSError, ValueError, KeyError):
+            continue
+        if len(out) >= 30:
+            break
+    return {"jobs": out}
 
 
 @router.get("/api/research/edge-lab/summary")
@@ -142,7 +155,8 @@ def tax_report(year: int | None = Query(default=None, ge=1900, le=2200)):
                   long_term_total=round(sum(r["gain_loss"] for r in rows if r["part"].startswith("II (")), 2),
                   total=round(sum(r["gain_loss"] for r in rows), 2),
                   total_1256=round(sum(r["gain_loss"] for r in other), 2),
-                  n_wash_candidates=sum(bool(r["wash_sale_candidate"]) for r in rows + other),
+                  # Tur-134 (BULGU-134-Y35): §1256 (Form 6781) wash-sale'den muaf → yalnız 8949 satırları (`ozetle` ile aynı).
+                  n_wash_candidates=sum(bool(r["wash_sale_candidate"]) for r in rows),
                   virtual=True)
     return jobs.clean(result)
 
@@ -150,12 +164,12 @@ def tax_report(year: int | None = Query(default=None, ge=1900, le=2200)):
 @router.get("/api/reports/tax-8949/download")
 def tax_download(year: int | None = Query(default=None, ge=1900, le=2200),
                  section: Literal["8949", "6781"] = "8949"):
-    from nihai.tax_report import FORM_8949_COLS
+    from nihai.tax_report import FORM_8949_COLS, csv_guvenli
     result = tax_report(year)
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=FORM_8949_COLS)
     writer.writeheader()
-    writer.writerows(result["section_1256" if section == "6781" else "rows"])
+    writer.writerows(csv_guvenli(r) for r in result["section_1256" if section == "6781" else "rows"])
     return Response("\ufeff" + output.getvalue(), media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="virtual_form_{section}_{year or "all"}.csv"'})
 
@@ -168,10 +182,20 @@ def audit_chain():
     return result
 
 
+_SAAT_ONB: dict = {"ts": 0.0, "v": None}
+
+
 @router.get("/api/system/clock-drift")
 def clock_drift():
+    """Tur-134 (BULGU-134-Y31, Gemini 7. denetim): önbelleksizdi — her kimliksiz çağrı pool.ntp.org'a 3 sn bloklayıcı
+    UDP isteği atıyordu (`observability`'nin kendi uyarısının tersi). 60 sn önbellek + uç token listesinde."""
     from nihai.audit_chain import clock_drift as measure
-    return measure()
+    simdi = time.monotonic()
+    if _SAAT_ONB["v"] is not None and simdi - _SAAT_ONB["ts"] < 60.0:
+        return _SAAT_ONB["v"]
+    v = measure()
+    _SAAT_ONB.update(ts=simdi, v=v)
+    return v
 
 
 @router.get("/api/screener/last-report")
@@ -375,9 +399,15 @@ def execute(kind: str, params: dict, path: Path):
             raise ValueError("En az 20 dönem ve eksiksiz, sonlu getiri değerleri gerekli.")
         output = []
         n_trials = max(dsr_input.n_trials, len(dsr_input.columns))
+        moms = {col: sharpe_moments(matrix[col].to_numpy()) for col in dsr_input.columns}
+        # Tur-128 (BULGU-128-58): V = denemeler-ARASI Sharpe varyansı (Bailey-López de Prado). ≥5 hizalı sütunda
+        # ölçülür; daha azında H0 varsayılanı (SR = 0'daki tahminci varyansı, 1/(n−1)). Eskiden her sütunun KENDİ
+        # ŜR'sinde değerlendirilen tahminci varyansı veriliyordu (çarpıklıkla yanlış PASS/FAIL, negatifte deflasyon 0).
+        srs = np.array([m["sr"] for m in moms.values()], dtype=float)
+        capraz = float(np.var(srs, ddof=1)) if srs.size >= 5 and np.isfinite(srs).all() else None
         for col in dsr_input.columns:
-            m = sharpe_moments(matrix[col].to_numpy())
-            variance = sharpe_estimator_var(m["sr"], m["n"], m["skew"], m["kurt"])
+            m = moms[col]
+            variance = capraz if capraz is not None and capraz > 0 else sharpe_estimator_var(0.0, m["n"])
             output.append(dict(column=col, **m, dsr=dsr(m["sr"], m["n"], n_trials,
                                                        variance, m["skew"], m["kurt"])))
         return {"columns": output, "n_trials": n_trials,
@@ -405,6 +435,24 @@ _DATE = {"label": "Başlangıç", "type": "date", "default": "2022-01-01"}
 _BOOL = {"type": "bool", "default": False}
 
 # Modül/adres/çıktı yolu istemciden alınmaz. UI ve doğrulama AYNI kayıtları okur.
+def _varsayilan(spec: dict):
+    """Alanın varsayılanı. Tur-130 (BULGU-130-44): `date.today()` varsayılanları İÇE AKTARMA anında donuyordu —
+    uzun ömürlü sunucuda ertesi gün `since=bugün` verilip `until` boş bırakılınca since > until hatası. `dinamik`
+    (gün kayması) taşıyan alan her çağrıda bugünden yeniden hesaplanır."""
+    if "dinamik" in spec:
+        return (date.today() + timedelta(days=int(spec["dinamik"]))).isoformat()
+    return spec["default"]
+
+
+def _tools_guncel() -> dict:
+    """Pano listesi için varsayılanları bugüne göre çözülmüş TOOLS kopyası."""
+    out = {}
+    for ad, spec in TOOLS.items():
+        alanlar = {k: ({**f, "default": _varsayilan(f)} if "dinamik" in f else f) for k, f in spec["fields"].items()}
+        out[ad] = {**spec, "fields": alanlar}
+    return out
+
+
 TOOLS: dict[str, dict] = {
     "purged_cv": {"label": "Purged CV ve özellik önemi", "group": "research", "module": "research.purged_cv",
                   "fields": {"csv": _DATASET, "model": _MODELS, "folds": _FOLDS}, "json": True},
@@ -443,7 +491,14 @@ TOOLS: dict[str, dict] = {
     "train_neural": {"label": "Nöral model eğitimi", "group": "ml", "module": "research.train_neural",
                      "fields": {"dataset": _DATASET, "tier": choice("Mimari", ["deep_mlp", "quant_transformer", "quant_transformer_xl"]),
                                 "folds": _FOLDS, "max-epochs": number("Azami epoch", 40, 1, 500),
-                                "device": choice("Hesaplama", ["cpu", "auto", "cuda"])}, "json": True},
+                                # 2026-12-16 (operatör kararı): Lab'den başlatılan eğitim varsayılanı GPU.
+                                # `auto` CUDA yoksa sessizce CPU'ya düşer. CLI varsayılanı BİLEREK `cpu`
+                                # kalır (test_tur65_katalog); GPU/bf16 sonuçları geçmiş CPU koşularıyla
+                                # bit-denk DEĞİLDİR — tekrar-üretim gereken koşuda burada `cpu` seçin.
+                                "device": choice("Hesaplama", ["cpu", "auto", "cuda"], default="auto"),
+                                # Yalnız CUDA'da etkili (bf16 autocast); ölçüm: quant_transformer 74,7×.
+                                "amp": {**_BOOL, "default": True, "label": "Karma hassasiyet (bf16, yalnız GPU)"}},
+                     "json": True},
     "option_archive": {"label": "OPRA günlük opsiyon arşivi", "group": "data", "module": "nihai.data.option_archive",
                        "fields": {"symbols": _SYMBOLS, "expiries": number("Vade sayısı", 1, 1, 12)}},
     "float": {"label": "Float / devir hızı önbelleği", "group": "data", "module": "nihai.data.market_structure",
@@ -459,18 +514,18 @@ TOOLS: dict[str, dict] = {
         "note": "Alpaca: GLD/USO, CPER/GLD, HYG/LQD ve BIL geçmiş toplam getirisi. Temettü düzeltmesi gerekli."},
     "fda_calendar": {"label": "FDA sponsor onay geçmişi", "group": "data", "fields": {
         "sponsor": {"label": "FDA sponsor adı (borsa sembolü değil)", "type": "text", "default": "MODERNA", "max_length": 120},
-        "since": _DATE, "until": {**_DATE, "label": "Bitiş", "default": date.today().isoformat()},
+        "since": _DATE, "until": {**_DATE, "label": "Bitiş", "default": date.today().isoformat(), "dinamik": 0},
         "force": {**_BOOL, "label": "Önbelleği yenile"}},
         "note": "Geçmiş onay kayıtlarını gösterir; gelecekteki PDUFA tarihleri bu API'de yoktur."},
     "pdufa_calendar": {"label": "PDUFA takvimi (SEC 8-K/6-K bültenleri)", "group": "data", "fields": {
-        "since": {**_DATE, "default": (date.today() - timedelta(days=400)).isoformat()},
-        "until": {**_DATE, "label": "Bitiş", "default": date.today().isoformat()},
+        "since": {**_DATE, "default": (date.today() - timedelta(days=400)).isoformat(), "dinamik": -400},
+        "until": {**_DATE, "label": "Bitiş", "default": date.today().isoformat(), "dinamik": 0},
         "force": {**_BOOL, "label": "Önbelleği yenile"}},
         "note": "Tarih ŞİRKET BEYANIDIR, FDA takvimi değildir; uzatma/erken onay ancak sonraki dosyalamada görünür."},
     "wiki_trends": {"label": "Wikipedia günlük ilgi ölçümü", "group": "data", "fields": {
         "article": {"label": "Wikipedia sayfa adı", "type": "text", "default": "Apple_Inc.", "max_length": 200},
         "since": {**_DATE, "default": "2025-01-01"},
-        "until": {**_DATE, "label": "Bitiş", "default": date.today().isoformat()},
+        "until": {**_DATE, "label": "Bitiş", "default": date.today().isoformat(), "dinamik": 0},
         "force": {**_BOOL, "label": "Önbelleği yenile"}},
         "note": "İngilizce Wikipedia'da insan görüntülenmeleri; yalnız tamamlanmış UTC günleri."},
     "dolt": {"label": "DoltHub toplu veri", "group": "data", "fields": {
@@ -493,7 +548,7 @@ class ToolInput(Input):
             raise ValueError("Aracın tanımında olmayan parametre.")
         values = {}
         for key, spec in fields.items():
-            v = self.parameters.get(key, spec["default"])
+            v = self.parameters.get(key, _varsayilan(spec))
             typ = spec["type"]
             if typ == "choice" and v not in spec["choices"]:
                 raise ValueError(f"{key}: geçersiz seçim.")
@@ -530,7 +585,7 @@ class ToolInput(Input):
 def lab_catalog():
     from nihai.signals.strategy import BASE_STRATEGY_MODES
     files = sorted(DATA_DIR.glob("*.csv"), key=lambda p: p.name)
-    return {"tools": TOOLS, "datasets": [{"name": p.name, "bytes": p.stat().st_size} for p in files],
+    return {"tools": _tools_guncel(), "datasets": [{"name": p.name, "bytes": p.stat().st_size} for p in files],
             "strategies": [*BASE_STRATEGY_MODES, "ensemble", "confluence"]}
 
 
@@ -669,7 +724,9 @@ def execute_tool(kind: str, params: dict, path: Path):
             # Yeni artefakt iş dizininde incelenir; registry/canlı model seçimi değişmez.
             args += ["--save", str(path / "neural_candidate"), "--register", "--registry-dir", str(path / "models"), "--progress"]
         _cli(spec["module"], args)
-        if not out_path.exists():
+        # Tur-130 (BULGU-130-44): JSON üretmesi gereken araç (`spec["json"]`) rapor yazmadığında da bu dal "completed"
+        # dönüyordu → aşağıdaki hata yalnız JSON'suz araçlara özgü bu nota DÜŞMEZ.
+        if not out_path.exists() and not spec.get("json"):
             return {"tool": req.tool, "note": "Araç süreci tamamlandı. Veri önkoşulları ve ölçülebilen sonuçlar iş günlüğündedir.",
                     "artifacts": [p.name for p in path.glob("neural_candidate.*")]}
     else:

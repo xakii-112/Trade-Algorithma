@@ -21,13 +21,15 @@ Kurulum:
 from __future__ import annotations
 
 import logging
+import math
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pandas as pd
 from loguru import logger
 
-from nihai.data.data_provider import DataProvider, Interval, Quote, YFinanceProvider
+from nihai.config import INTERVAL_MINUTES
+from nihai.data.data_provider import DataProvider, Interval, Quote, YFinanceProvider, bar_bitis_utc, rth_mask
 
 # tvDatafeed kütüphanesi, bizim failover'la sessizce ele aldığımız bağlantı/boş-veri
 # durumlarını kendi stdlib logger'ından stderr'e ERROR olarak basar (örn.
@@ -95,6 +97,19 @@ def _tv_interval(interval: Interval):
 # ---------------------------------------------------------------------------
 # TradingViewProvider
 # ---------------------------------------------------------------------------
+
+def _naive_utc(idx) -> pd.DatetimeIndex:
+    """tvDatafeed indeksi → naive UTC. tz'li indeks UTC'ye çevrilir; naive indeks makinenin YEREL saatidir
+    (`datetime.fromtimestamp`) → `.timestamp()` (yerel yorum, DST dahil) epoch'a, oradan naive UTC'ye."""
+    di = pd.DatetimeIndex(idx)
+    if di.tz is not None:
+        return di.tz_convert("UTC").tz_localize(None)
+    # Tur-134 (BULGU-134-M6, Gemini 6. denetim): `NaT.timestamp()` yakalanmayan ValueError atıyordu (get_bars'taki
+    # try yalnız indirmeyi sarar). NaT, NaT kalır; çağıran o satırları düşürür.
+    return pd.DatetimeIndex(pd.to_datetime([t.timestamp() if not pd.isna(t) else float("nan")
+                                            for t in di.to_pydatetime()], unit="s"))
+
+
 class TradingViewProvider(DataProvider):
     name = "tradingview"
 
@@ -153,16 +168,23 @@ class TradingViewProvider(DataProvider):
         if "symbol" in df.columns:
             df = df.drop(columns=["symbol"])
 
+        # Tur-132 (BULGU-132-5, Gemini 5. denetim K5 + L5/L6): sistem sözleşmesi naive-UTC indekstir
+        # (data_provider). tvDatafeed damgayı `datetime.fromtimestamp` ile makinenin YEREL saatine (TR UTC+3) çevirir
+        # → indeks 3 saat kaymış dönüyor, oturum/RTH/bar-sonu mantığı yanlış saatte çalışıyordu. Oluşan bar
+        # bekçisi `"1H"` (pandas 4'te ValueError → `except: pass` altında sessizce ölür) ve ham süre kullanıyordu;
+        # diğer sağlayıcılar gibi seans kapanışını bilen `bar_bitis_utc` + RTH süzgeci.
+        df = df.copy()
+        df.index = _naive_utc(df.index)
+        df = df[~df.index.isna()]                       # Tur-134 (M6): zaman damgası okunamayan bar yok sayılır
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        dk = INTERVAL_MINUTES.get(interval, 60)
+        if interval != "1d":
+            df = df[rth_mask(df.index, dk)]
         # Madde 3 — look-ahead guard: TV'nin canlı oluşmakta olan barı varsa at
-        if interval != "1d" and len(df) > 1:
-            now = datetime.now(tz=df.index.tz) if df.index.tz else datetime.now()
-            unit_map = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1H", "1d": "1D"}
-            try:
-                bar_delta = pd.Timedelta(unit_map[interval])
-                if now - df.index[-1].to_pydatetime() < bar_delta:
-                    df = df.iloc[:-1]
-            except Exception:
-                pass
+        # Tur-134 (M6): `len(df) > 1` tek satırlı yanıtta oluşmakta olan barı elemiyordu → `> 0`.
+        if interval != "1d" and len(df) > 0:
+            if datetime.now(UTC).replace(tzinfo=None) < bar_bitis_utc(df.index[-1], dk):
+                df = df.iloc[:-1]
 
         return df.tail(lookback_bars)
 
@@ -175,6 +197,8 @@ class TradingViewProvider(DataProvider):
                 return None
             last = df.iloc[-1]
             close = float(last["close"])
+            if not (math.isfinite(close) and close > 0):
+                return None
             # Sentetik bid/ask (TV makas vermez)
             return Quote(
                 symbol=symbol, bid=close * 0.999, ask=close * 1.001,

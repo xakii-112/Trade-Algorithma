@@ -243,7 +243,7 @@ def sigma_rapor(kull: list[tuple[str, str]]) -> dict:
                 continue
             blok[pen] = {"ewma": {**C.seri_metrik(b.to_numpy(), gun), "islem": islem.get(f"ewma_{pen}")},
                          "ml": {**C.seri_metrik(a.to_numpy(), gun), "islem": islem.get(f"ml_{pen}")},
-                         "fark": fark_t(a, b)}
+                         "fark": fark_t(a, b, gun)}
         sonuc[pz] = blok
     kosullar = {}
     for pen in SIGMA_PENCERE:
@@ -271,11 +271,16 @@ def _gun(piyasa: str) -> int:
     return P.PIYASALAR.get(piyasa, {}).get("gun", 252)
 
 
-def fark_t(a: pd.Series, b: pd.Series) -> dict:
-    """Eşleştirilmiş günlük fark (a − b): ortalamanın NW t'si + yıllık fark (yüzde puan)."""
+def fark_t(a: pd.Series, b: pd.Series, gun: int = 252) -> dict:
+    """Eşleştirilmiş günlük fark (a − b): ortalamanın NW t'si + yıllık fark (yüzde puan).
+
+    Tur-134 (BULGU-134-O1, Gemini 6. denetim): yıllıklandırma 252'ye sabitti; kripto (365), forex (260), Japonya/Çin
+    (245) panellerinde yıllık fark %31'e dek eksik yazılıyordu (`quant_ml._fark` piyasanın gün sayısını kullanır).
+    Çağıran piyasanın yıllık gün sayısını verir; varsayılan 252 eski çağıranlar için bit-denk."""
     ortak = a.index.intersection(b.index)
     d = (a.loc[ortak] - b.loc[ortak]).to_numpy(float)
-    return {"t": C.nw_ortalama_t(d), "yillik_pp": round(float(np.nanmean(d)) * 252 * 100, 3) if d.size else None,
+    d = d[np.isfinite(d)]
+    return {"t": C.nw_ortalama_t(d), "yillik_pp": round(float(np.mean(d)) * gun * 100, 3) if d.size else None,
             "n": int(d.size)}
 
 
@@ -325,7 +330,7 @@ def rapor(kull: list[tuple[str, str]], dis: list) -> dict:
             if ad in ew:
                 blok["test"][ad] = _satir(ew[ad], bh_t, gun, islem.get(ad))
         if "quant_trend" in ew and "event_breakout" in ew:
-            blok["test"]["fark_quant_eb"] = fark_t(ew["quant_trend"], ew["event_breakout"])
+            blok["test"]["fark_quant_eb"] = fark_t(ew["quant_trend"], ew["event_breakout"], gun=gun)
             ta = [m for m in TA_MODLARI if m in ew]
             blok["test"]["quant_yendigi_ta"] = sum(
                 1 for m in ta if (blok["test"]["quant_trend"].get("sharpe") or -9) > (blok["test"][m].get("sharpe") or -9))
@@ -333,8 +338,10 @@ def rapor(kull: list[tuple[str, str]], dis: list) -> dict:
         if bh_o is not None and "quant_trend_oos" in ew:
             blok["oos"]["al_tut"] = C.seri_metrik(bh_o.to_numpy(), gun)
             for ad in ("quant_trend_oos", "event_breakout_oos"):
-                blok["oos"][ad.replace("_oos", "")] = _satir(ew[ad], bh_o, gun, islem.get(ad))
-            blok["oos"]["fark_quant_eb"] = fark_t(ew["quant_trend_oos"], ew["event_breakout_oos"])
+                if ad in ew:
+                    blok["oos"][ad.replace("_oos", "")] = _satir(ew[ad], bh_o, gun, islem.get(ad))
+            if "event_breakout_oos" in ew:
+                blok["oos"]["fark_quant_eb"] = fark_t(ew["quant_trend_oos"], ew["event_breakout_oos"], gun=gun)
         karne["piyasalar"][pz] = blok
     return karne
 

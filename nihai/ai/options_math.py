@@ -83,16 +83,20 @@ def _clean_1d(x: ArrayLike, min_len: int = 1) -> np.ndarray | None:
 
 
 def _as_float(v: object) -> float | None:
+    if isinstance(v, bool):
+        return None
     try:
         f = float(v)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
 
 def _is_call(kind: str) -> bool | None:
     """'c'/'call' → True, 'p'/'put' → False, aksi → None (bilinmeyen tip)."""
-    k = (kind or "").strip().lower()
+    if not isinstance(kind, str):
+        return None
+    k = kind.strip().lower()
     if k in ("c", "call"):
         return True
     if k in ("p", "put"):
@@ -115,7 +119,12 @@ def bs_no_arb_bounds(s: float, k: float, t: float, r: float, kind: str = "c") ->
     is_call = _is_call(kind)
     if is_call is None or sf <= 0 or kf <= 0 or tf <= 0:
         return None
-    disc_k = kf * math.exp(-rf_ * tf)
+    try:
+        disc_k = kf * math.exp(-rf_ * tf)
+    except OverflowError:
+        return None
+    if not math.isfinite(disc_k):
+        return None
     if is_call:
         return max(0.0, sf - disc_k), sf
     return max(0.0, disc_k - sf), disc_k
@@ -137,6 +146,8 @@ def implied_vol(price: float, s: float, k: float, t: float, r: float = 0.0,
         fiyat da dahil (σ→0 veya σ→∞ limitidir, sonlu kök yoktur),
       · [1e-6, 10.0] bandında kök yok (uç kotasyon).
     """
+    if not isinstance(kind, str):
+        return None
     p = _as_float(price)
     sf, kf, tf, rf_ = _as_float(s), _as_float(k), _as_float(t), _as_float(r)
     if p is None or sf is None or kf is None or tf is None or rf_ is None:
@@ -167,9 +178,12 @@ def implied_vol_chain(prices: ArrayLike, strikes: ArrayLike, s: float, t: float,
     """Bir vade dilimindeki TÜM kotasyonlar için IV (eleman-başına `implied_vol`).
     Çözülemeyen kontrat NaN olur (satır DÜŞÜRÜLMEZ — çağıran hangi strike'ın çözülmediğini
     görmelidir). Uzunluklar uyumsuz/kısa → None."""
-    px = _clean_1d(prices, min_len=1)
-    ks = _clean_1d(strikes, min_len=1)
-    if px is None or ks is None or px.size != ks.size:
+    try:                                   # Tur-204: tek NaN prim bütün zinciri None yapıyordu; o satır NaN kalır
+        px = np.asarray(prices, dtype=float).reshape(-1)
+        ks = np.asarray(strikes, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if px.size < 1 or px.size != ks.size:
         return None
     out = np.full(px.size, np.nan, dtype=float)
     for i in range(px.size):
@@ -213,32 +227,52 @@ def bs_greeks_extended(s: float, k: float, t: float, r: float, sigma: float,
     if is_call is None:
         return None
     sqt = math.sqrt(tf)
+    sig2 = sig * sig
+    sig_sqt = sig * sqt
+    den_sf = sf * sig_sqt
+    den_kf = kf * sig_sqt
+    den_tf = 2.0 * tf * sig_sqt
+    if not (sig2 > 0.0 and sig_sqt > 0.0 and den_sf > 0.0 and den_kf > 0.0 and den_tf > 0.0
+            and all(math.isfinite(v) for v in (sqt, sig2, sig_sqt, den_sf, den_kf, den_tf))):
+        return None
     d1, d2 = _bs_d1_d2(sf, kf, tf, rf_, sig)
     pdf1 = _norm_pdf(d1)
     pdf2 = _norm_pdf(d2)
-    disc = math.exp(-rf_ * tf)
-    vega = sf * pdf1 * sqt
-    gamma = pdf1 / (sf * sig * sqt)
-    charm = -pdf1 * (2.0 * rf_ * tf - d2 * sig * sqt) / (2.0 * tf * sig * sqt)
-    return {
-        "vanna": -pdf1 * d2 / sig,
-        "volga": vega * d1 * d2 / sig,
-        # Ultima (Tur-76, Madde 045): −vega/σ² · (d1·d2·(1 − d1·d2) + d1² + d2²).
-        # Sonlu farkla doğrulanır (test_tur76): ∂volga/∂σ ile örtüşmeli.
-        "ultima": -vega / (sig * sig) * (d1 * d2 * (1.0 - d1 * d2) + d1 * d1 + d2 * d2),
-        "charm": charm,
-        # veta/color: literatürdeki kapalı formlar ∂/∂τ (VADEYE KALAN süre) yönündedir;
-        # burada theta/charm ile aynı eksende olsunlar diye ∂/∂t'ye çevrilir (işaret ters).
-        # Sözleşme sonlu-fark testiyle kilitlidir (test_ai_options_math.py).
-        "veta": sf * pdf1 * sqt * (rf_ * d1 / (sig * sqt) - (1.0 + d1 * d2) / (2.0 * tf)),
-        "speed": -gamma / sf * (d1 / (sig * sqt) + 1.0),
-        "zomma": gamma * (d1 * d2 - 1.0) / sig,
-        "color": pdf1 / (2.0 * sf * tf * sig * sqt)
-                 * (1.0 + (2.0 * rf_ * tf - d2 * sig * sqt) * d1 / (sig * sqt)),
-        "dual_delta": (-disc * _norm_cdf(d2) if is_call
-                       else disc * _norm_cdf(-d2)),
-        "dual_gamma": disc * pdf2 / (kf * sig * sqt),
-    }
+    try:
+        disc = math.exp(-rf_ * tf)
+    except OverflowError:
+        return None
+    if not math.isfinite(disc):
+        return None
+    try:
+        vega = sf * pdf1 * sqt
+        gamma = pdf1 / den_sf
+        charm = -pdf1 * (2.0 * rf_ * tf - d2 * sig_sqt) / den_tf
+        out = {
+            "vanna": -pdf1 * d2 / sig,
+            "volga": vega * d1 * d2 / sig,
+            # Ultima (Tur-76, Madde 045): −vega/σ² · (d1·d2·(1 − d1·d2) + d1² + d2²).
+            # Sonlu farkla doğrulanır (test_tur76): ∂volga/∂σ ile örtüşmeli.
+            "ultima": -vega / sig2 * (d1 * d2 * (1.0 - d1 * d2) + d1 * d1 + d2 * d2),
+            "charm": charm,
+            # veta/color: literatürdeki kapalı formlar ∂/∂τ (VADEYE KALAN süre) yönündedir;
+            # burada theta/charm ile aynı eksende olsunlar diye ∂/∂t'ye çevrilir (işaret ters).
+            # Sözleşme sonlu-fark testiyle kilitlidir (test_ai_options_math.py).
+            "veta": sf * pdf1 * sqt * (rf_ * d1 / sig_sqt - (1.0 + d1 * d2) / (2.0 * tf)),
+            "speed": -gamma / sf * (d1 / sig_sqt + 1.0),
+            "zomma": gamma * (d1 * d2 - 1.0) / sig,
+            "color": pdf1 / (2.0 * sf * tf * sig_sqt)
+                     * (1.0 + (2.0 * rf_ * tf - d2 * sig_sqt) * d1 / sig_sqt),
+            "dual_delta": (-disc * _norm_cdf(d2) if is_call
+                           else disc * _norm_cdf(-d2)),
+            "dual_gamma": disc * pdf2 / den_kf,
+        }
+    except (ZeroDivisionError, OverflowError):
+        return None
+    # Tur-161 (11K-2): alt-taşan σ² ve taşan Greek çıktısı None döner (istisna/NaN yok).
+    if not all(isinstance(v, float) and math.isfinite(v) for v in out.values()):
+        return None
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -264,13 +298,28 @@ def put_call_parity(call: float, put: float, s: float, k: float, t: float,
     assert kf is not None and tf is not None and rf_ is not None
     if sf <= 0 or kf <= 0 or tf <= 0:
         return None
-    disc = math.exp(-rf_ * tf)
+    try:
+        disc = math.exp(-rf_ * tf)
+    except OverflowError:
+        return None
+    if not math.isfinite(disc) or disc <= 0.0:
+        return None
     fwd = (cf - pf) / disc + kf
+    if not math.isfinite(fwd):
+        return None
+    gap = (cf - pf) - (sf - kf * disc)
+    if not math.isfinite(gap):
+        return None
     div_q = None
     if fwd > 0:
-        div_q = rf_ - math.log(fwd / sf) / tf
+        try:
+            q_val = rf_ - math.log(fwd / sf) / tf
+        except (ValueError, ZeroDivisionError, OverflowError):
+            q_val = float("nan")
+        if math.isfinite(q_val):
+            div_q = q_val
     return {
-        "gap": (cf - pf) - (sf - kf * disc),
+        "gap": gap,
         "implied_forward": float(fwd),
         "implied_div_yield": None if div_q is None else float(div_q),
     }
@@ -281,19 +330,15 @@ def put_call_parity(call: float, put: float, s: float, k: float, t: float,
 # ---------------------------------------------------------------------------
 def _parse_svi(params: object) -> tuple[float, float, float, float, float] | None:
     """{'a','b','rho','m','sigma'} → beşli; eksik anahtar / dönüştürülemez / geçersiz alan
-    (b<0, σ≤0, |ρ|≥1, sonlu-değil) → None. Üç SVI fonksiyonunun ORTAK kapısıdır — parametre
-    geçerliliği tek yerde tanımlıdır (üç ayrı kopya ıraksayabilirdi)."""
+    (b<0, σ≤0, |ρ|≥1, bool, sonlu-değil) → None. Üç SVI fonksiyonunun ORTAK kapısıdır."""
     if not isinstance(params, dict):
         return None
-    try:
-        a = float(params["a"])
-        b = float(params["b"])
-        rho = float(params["rho"])
-        m = float(params["m"])
-        sig = float(params["sigma"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if not all(math.isfinite(v) for v in (a, b, rho, m, sig)):
+    a = _as_float(params.get("a"))
+    b = _as_float(params.get("b"))
+    rho = _as_float(params.get("rho"))
+    m = _as_float(params.get("m"))
+    sig = _as_float(params.get("sigma"))
+    if a is None or b is None or rho is None or m is None or sig is None:
         return None
     if b < 0 or sig <= 0 or abs(rho) >= 1:
         return None
@@ -312,7 +357,9 @@ def svi_total_variance(k: ArrayLike, params: dict) -> np.ndarray | None:
         return None
     a, b, rho, m, sig = parsed
     d = ks - m
-    return np.asarray(a + b * (rho * d + np.sqrt(d * d + sig * sig)), dtype=float)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        out = np.asarray(a + b * (rho * d + np.hypot(d, sig)), dtype=float)
+    return out if bool(np.all(np.isfinite(out))) else None
 
 
 def _svi_derivatives(k: np.ndarray, a: float, b: float, rho: float, m: float,
@@ -320,10 +367,12 @@ def _svi_derivatives(k: np.ndarray, a: float, b: float, rho: float, m: float,
     """(w, w', w'') — Durrleman koşulu için analitik türevler (sonlu fark DEĞİL: g(k)
     ikinci türeve doğrudan bakar, sayısal gürültü sahte arbitraj bulur)."""
     d = k - m
-    root = np.sqrt(d * d + sig * sig)
-    w = a + b * (rho * d + root)
-    w1 = b * (rho + d / root)
-    w2 = b * sig * sig / (root ** 3)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        root = np.hypot(d, sig)
+        w = a + b * (rho * d + root)
+        w1 = np.where(root > 0.0, b * (rho + d / np.where(root > 0.0, root, 1.0)), np.nan)
+        ratio = np.where(root > 0.0, sig / np.where(root > 0.0, root, 1.0), np.nan)
+        w2 = np.where(root > 0.0, b * (ratio * ratio) / np.where(root > 0.0, root, 1.0), np.nan)
     return w, w1, w2
 
 
@@ -340,10 +389,14 @@ def svi_durrleman_g(k: ArrayLike, params: dict) -> np.ndarray | None:
         return None
     a, b, rho, m, sig = parsed
     w, w1, w2 = _svi_derivatives(ks, a, b, rho, m, sig)
+    if not (bool(np.all(np.isfinite(w))) and bool(np.all(np.isfinite(w1))) and bool(np.all(np.isfinite(w2)))):
+        return None
     if np.any(w <= 0):
         return None
-    return np.asarray((1.0 - ks * w1 / (2.0 * w)) ** 2
-                      - (w1 * w1 / 4.0) * (1.0 / w + 0.25) + w2 / 2.0, dtype=float)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        out = np.asarray((1.0 - ks * w1 / (2.0 * w)) ** 2
+                         - (w1 * w1 / 4.0) * (1.0 / w + 0.25) + w2 / 2.0, dtype=float)
+    return out if bool(np.all(np.isfinite(out))) else None
 
 
 def svi_no_arbitrage(params: dict, k_range: tuple[float, float] | None = None) -> dict | None:
@@ -382,12 +435,15 @@ def svi_no_arbitrage(params: dict, k_range: tuple[float, float] | None = None) -
         "wing_ok": wing_ok,
         "positive": positive,
         "durrleman_min": g_min,
-        "butterfly_free": bool(g_min is not None and g_min >= -1e-10 and positive),
+        # Tur-128 (BULGU-128-39, Gemini 3. tur): kanat koşulu b(1+|ρ|) ≤ 2 bozuksa g(k) kanatlarda KESİNLİKLE negatife
+        # iner (lim g = ¼(1 − b²(1±ρ)²/4)); sonlu ızgarada g_min ≥ 0 görünse bile kelebek arbitrajı vardır. Eskiden
+        # `wing_ok=False, butterfly_free=True` çelişkisi dönüyordu.
+        "butterfly_free": bool(g_min is not None and g_min >= -1e-10 and positive and wing_ok),
     }
 
 
 def svi_fit(log_moneyness: ArrayLike, total_variance: ArrayLike,
-            weights: ArrayLike | None = None) -> dict | None:
+            weights: ArrayLike | None = None, *, robust: bool = False) -> dict | None:
     """Raw SVI'yi bir vade dilimine kalibre eder (ağırlıklı en küçük kareler, SLSQP).
 
     Parametre alanı KISITLIDIR (kalibrasyon-öncesi arbitraj savunması): b ≥ 0, |ρ| ≤ 1−ε,
@@ -396,6 +452,9 @@ def svi_fit(log_moneyness: ArrayLike, total_variance: ArrayLike,
 
     İlklendirme veriye dayanır (a₀=min(w), b₀ kanat eğimlerinin ortalaması, m₀=argmin k) —
     SVI kayıp yüzeyi çok-modludur, sabit ilklendirme kötü yerel minimuma oturur.
+
+    `robust=True` iken (Tur-200): ölçekli kalıntıda yumuşak pseudo-Huber kayıp (δ=0.01)
+    kullanılır — hiçbir nokta atılmaz, tek bozuk kotasyon yüzeyi komşulara bükmez.
 
     Dönüş: {'a','b','rho','m','sigma','rmse','n','success'} · <5 nokta veya çözüm yok → None.
     (5 = parametre sayısı; daha azı için problem belirlenmemiştir ve uyduran bir fit
@@ -413,39 +472,83 @@ def svi_fit(log_moneyness: ArrayLike, total_variance: ArrayLike,
         wt = wt_arr
     order = np.argsort(ks)
     ks, ws, wt = ks[order], ws[order], wt[order]
-
-    span = float(ks[-1] - ks[0])
-    if span <= 0:
+    # Tur-200 (17Y-1): sıfır ağırlıklı noktalar serbestlik derecesini sağlamaz; en az 5 pozitif
+    # ağırlıklı ve benzersiz k gerekir. Kısa vadede w~1e-4 olduğu için amaç w_scale ve wt_sum
+    # ile normalize edilir (aksi hâlde SLSQP mutlak ftol=1e-12 ile rho≈0'da erken duruyordu).
+    aktif = wt > 0.0
+    if int(np.count_nonzero(aktif)) < 5 or int(np.unique(ks[aktif]).size) < 5:
         return None
-    i_min = int(np.argmin(ws))
-    a0 = float(np.min(ws)) * 0.5
-    slope_r = float((ws[-1] - ws[i_min]) / max(ks[-1] - ks[i_min], 1e-6)) if i_min < ks.size - 1 else 0.1
-    slope_l = float((ws[0] - ws[i_min]) / max(ks[i_min] - ks[0], 1e-6)) if i_min > 0 else 0.1
-    b0 = max(1e-3, 0.5 * (abs(slope_r) + abs(slope_l)))
-    x0 = np.array([a0, b0, 0.0, float(ks[i_min]), max(0.1 * span, 1e-2)], dtype=float)
+    span = float(ks[aktif][-1] - ks[aktif][0])
+    if not (math.isfinite(span) and span > 0):
+        return None
+    w_scale = float(np.max(ws[aktif]))
+    wt_sum = float(np.sum(wt))
+    if not (math.isfinite(w_scale) and w_scale > 0.0 and math.isfinite(wt_sum) and wt_sum > 0.0):
+        return None
+    ws_s = ws / w_scale
+    wt_s = wt / wt_sum
+    if not (bool(np.all(np.isfinite(ws_s))) and bool(np.all(np.isfinite(wt_s)))):
+        return None
+    full_span = float(ks[-1] - ks[0])
+    # Aktif uçlar (sıfır ağırlıklı uç noktalar başlangıç eğimini çarpıtmasın).
+    k_a = ks[aktif]
+    w_a = ws_s[aktif]
+    i_min_a = int(np.argmin(w_a))
+    a0 = float(w_a[i_min_a]) * 0.5
+    slope_r = float((w_a[-1] - w_a[i_min_a]) / max(k_a[-1] - k_a[i_min_a], 1e-6)) if i_min_a < k_a.size - 1 else 0.1
+    slope_l = float((w_a[0] - w_a[i_min_a]) / max(k_a[i_min_a] - k_a[0], 1e-6)) if i_min_a > 0 else 0.1
+    b_max_s = _SVI_MAX_B / w_scale
+    if not (math.isfinite(b_max_s) and b_max_s > 0.0):
+        return None
+    b0 = min(b_max_s * 0.99, max(1e-3, 0.5 * (abs(slope_r) + abs(slope_l))))
+    x0 = np.array([a0, b0, 0.0, float(k_a[i_min_a]), max(0.1 * span, 1e-2)], dtype=float)
 
-    def _sse(p: np.ndarray) -> float:
-        a, b, rho, m, sig = p
-        d = ks - m
-        w_hat = a + b * (rho * d + np.sqrt(d * d + sig * sig))
-        res = (w_hat - ws) * np.sqrt(wt)
-        return float(np.dot(res, res))
+    def _mse_s(p: np.ndarray) -> float:
+        a_s, b_s, rho_s, m_s, sig_s = p
+        d = ks - m_s
+        with np.errstate(over="ignore", invalid="ignore"):
+            w_hat_s = a_s + b_s * (rho_s * d + np.hypot(d, sig_s))
+            diff = w_hat_s - ws_s
+            if robust:
+                delta = 0.01
+                loss = (delta * delta) * (np.hypot(1.0, diff / delta) - 1.0)
+                val = float(np.sum(wt_s * loss))
+            else:
+                val = float(np.sum(wt_s * diff * diff))
+        return val if math.isfinite(val) else 1e12
 
-    bounds = [(-np.max(ws), np.max(ws) * 5.0), (0.0, _SVI_MAX_B),
+    w_max_s = float(np.max(ws_s))
+    bounds = [(-w_max_s, w_max_s * 5.0), (0.0, b_max_s),
               (-1.0 + _SVI_EPS, 1.0 - _SVI_EPS),
-              (float(ks[0]) - span, float(ks[-1]) + span), (_SVI_EPS, 5.0 * span + 1.0)]
+              (float(ks[0]) - full_span, float(ks[-1]) + full_span), (_SVI_EPS, 5.0 * full_span + 1.0)]
     try:
-        res = minimize(_sse, x0, method="SLSQP", bounds=bounds,
+        res = minimize(_mse_s, x0, method="SLSQP", bounds=bounds,
                        options={"maxiter": 500, "ftol": 1e-12})
     except (ValueError, RuntimeError, TypeError):
         return None
     if not np.all(np.isfinite(res.x)):
         return None
-    a, b, rho, m, sig = (float(v) for v in res.x)
-    sse = _sse(res.x)
-    return {"a": a, "b": b, "rho": rho, "m": m, "sigma": sig,
-            "rmse": float(math.sqrt(sse / max(1.0, float(np.sum(wt))))),
-            "n": int(ks.size), "success": bool(res.success)}
+    a = float(res.x[0]) * w_scale
+    b = max(0.0, float(res.x[1]) * w_scale)
+    rho = max(-1.0 + _SVI_EPS, min(1.0 - _SVI_EPS, float(res.x[2])))
+    m = float(res.x[3])
+    sig = max(_SVI_EPS, float(res.x[4]))
+    if not all(math.isfinite(v) for v in (a, b, rho, m, sig)):
+        return None
+    out_p = {"a": a, "b": b, "rho": rho, "m": m, "sigma": sig}
+    if _parse_svi(out_p) is None:
+        return None
+    w_hat = svi_total_variance(ks, out_p)
+    if w_hat is None:
+        return None
+    with np.errstate(over="ignore", invalid="ignore"):
+        mse_orig = float(np.sum(wt_s * (w_hat - ws) ** 2))
+    if not (math.isfinite(mse_orig) and mse_orig >= 0.0):
+        return None
+    rmse = math.sqrt(mse_orig)
+    if not math.isfinite(rmse):
+        return None
+    return {**out_p, "rmse": float(rmse), "n": int(ks.size), "success": bool(res.success)}
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +566,8 @@ _SSVI_ETA_MAX = 10.0
 def _ssvi_phi(theta: np.ndarray | float, eta: float, gamma: float) -> np.ndarray:
     """Güç-yasası φ. θ>0 varsayılır (ATM toplam varyans)."""
     th = np.asarray(theta, dtype=float)
-    return eta * th ** (-gamma) * (1.0 + th) ** (gamma - 1.0)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        return np.asarray(eta * th ** (-gamma) * (1.0 + th) ** (gamma - 1.0), dtype=float)
 
 
 def ssvi_total_variance(k: ArrayLike, theta: float, params: dict) -> np.ndarray | None:
@@ -484,8 +588,12 @@ def ssvi_total_variance(k: ArrayLike, theta: float, params: dict) -> np.ndarray 
     if abs(rho) >= 1.0 or eta <= 0.0 or gam <= 0.0:
         return None
     phi = float(_ssvi_phi(th, eta, gam))
-    x = phi * ka
-    return 0.5 * th * (1.0 + rho * x + np.sqrt((x + rho) ** 2 + (1.0 - rho * rho)))
+    if not math.isfinite(phi):
+        return None
+    with np.errstate(over="ignore", invalid="ignore"):
+        x = phi * ka
+        out = 0.5 * th * (1.0 + rho * x + np.hypot(x + rho, math.sqrt(max(1.0 - rho * rho, 0.0))))
+    return np.asarray(out, dtype=float) if bool(np.all(np.isfinite(out))) else None
 
 
 def ssvi_no_arbitrage(params: dict, thetas: ArrayLike) -> dict | None:
@@ -593,7 +701,22 @@ def ssvi_fit(slices: list[dict], enforce_arb_free: bool = True) -> dict | None:
         return None
     if not np.all(np.isfinite(res.x)):
         return None
-    rho, eta, gam, th = _split(np.asarray(res.x, dtype=float))
+    x_en_iyi = np.asarray(res.x, dtype=float)
+    # Tur-204 (BULGU-204-21): kısa vadede toplam varyans ~1e-3, SSE ~1e-8'dir → mutlak `ftol` ilk adımda "yakınsadı" der ve
+    # eğim uydurulmadan kalır. Bulunan noktadan, hedef θ² ile ölçeklenmiş ikinci geçiş; yalnız AYNI kısıtlar içinde ve ham
+    # SSE düşüyorsa kabul edilir (hiçbir yüzeyde kötüleşemez).
+    olcek = max(float(np.mean(theta0)) ** 2 * n_pts, 1e-300)
+    try:
+        r2 = minimize(lambda p: _sse(p) / olcek, x_en_iyi, method="SLSQP", bounds=bounds,
+                      constraints=constraints if constraints else (), options={"maxiter": 800, "ftol": 1e-12})
+        x2 = np.asarray(r2.x, dtype=float)
+        if (np.all(np.isfinite(x2)) and _sse(x2) < _sse(x_en_iyi)
+                and all(c["fun"](x2) >= -1e-9 for c in constraints)
+                and all(lo - 1e-12 <= v <= hi + 1e-12 for v, (lo, hi) in zip(x2, bounds, strict=True))):
+            x_en_iyi = x2
+    except (ValueError, RuntimeError, TypeError):
+        pass
+    rho, eta, gam, th = _split(x_en_iyi)
     params = {"rho": rho, "eta": eta, "gamma": gam}
     per_slice: list[float] = []
     for (ks, ws, _), t_th in zip(parsed, th, strict=True):
@@ -603,7 +726,7 @@ def ssvi_fit(slices: list[dict], enforce_arb_free: bool = True) -> dict | None:
         per_slice.append(float(math.sqrt(float(np.mean((w_hat - ws) ** 2)))))
     return {**params, "thetas": [float(v) for v in th],
             "expiries": [float(p[2]) for p in parsed],
-            "rmse": float(math.sqrt(_sse(res.x) / n_pts)),
+            "rmse": float(math.sqrt(_sse(x_en_iyi) / n_pts)),
             "rmse_per_slice": per_slice, "n_slices": n_sl, "n_points": n_pts,
             "no_arb": ssvi_no_arbitrage(params, th),
             "success": bool(res.success), "enforced": bool(enforce_arb_free)}
@@ -695,25 +818,54 @@ def sabr_lognormal_vol(f: float, k: float, t: float, alpha: float, beta: float,
     assert be is not None and rh is not None and nuf is not None
     if ff <= 0 or kf <= 0 or tf <= 0 or al <= 0 or nuf < 0 or abs(rh) >= 1 or not 0.0 <= be <= 1.0:
         return None
-    one_b = 1.0 - be
-    fk_pow = (ff * kf) ** (one_b / 2.0)
-    log_fk = math.log(ff / kf)
-    # Zamana bağlı düzeltme terimi (her iki dalda ORTAK)
-    corr = (one_b ** 2 / 24.0 * al * al / ((ff * kf) ** one_b)
-            + 0.25 * rh * be * nuf * al / fk_pow
-            + (2.0 - 3.0 * rh * rh) / 24.0 * nuf * nuf)
-    if abs(log_fk) < 1e-9:                      # ATM dalı (z/x(z) → 1)
-        return float(al / (ff ** one_b) * (1.0 + corr * tf))
-    denom = fk_pow * (1.0 + one_b ** 2 / 24.0 * log_fk ** 2
-                      + one_b ** 4 / 1920.0 * log_fk ** 4)
-    z = nuf / al * fk_pow * log_fk
-    inner = math.sqrt(1.0 - 2.0 * rh * z + z * z) + z - rh
-    if inner <= 0 or (1.0 - rh) <= 0:
+    try:
+        one_b = 1.0 - be
+        fk_pow = (ff * kf) ** (one_b / 2.0)
+        fk_one_b = (ff * kf) ** one_b
+        if fk_pow == 0.0 or fk_one_b == 0.0:
+            return None
+        log_fk = math.log(ff / kf)
+        # Zamana bağlı düzeltme terimi (her iki dalda ORTAK)
+        corr = (one_b ** 2 / 24.0 * al * al / fk_one_b
+                + 0.25 * rh * be * nuf * al / fk_pow
+                + (2.0 - 3.0 * rh * rh) / 24.0 * nuf * nuf)
+        if abs(log_fk) < 1e-9:                      # ATM dalı (z/x(z) → 1)
+            if (ff ** one_b) == 0.0:
+                return None
+            return _sabr_pozitif(al / (ff ** one_b) * (1.0 + corr * tf))
+        denom = fk_pow * (1.0 + one_b ** 2 / 24.0 * log_fk ** 2
+                          + one_b ** 4 / 1920.0 * log_fk ** 4)
+        if denom == 0.0:
+            return None
+        z = nuf / al * fk_pow * log_fk
+        if abs(z) < 1e-6:
+            # Tur-127 (BULGU-127-10): ν→0 (CEV limiti) ya da çok yakın-ATM'de z → 0 ve z/x(z) yine 0/0'dır;
+            # eskiden x_z≈0 → None dönüyordu (ν=0 geçerli girdi kabul edildiği halde ATM dışında HER strike None).
+            # Taylor: z/x(z) = 1 − ρz/2 + (2 − 3ρ²)z²/12 + O(z³) — |z|<1e-6'da hata ~1e-18 (sayısal olarak tam).
+            z_over_x = 1.0 - 0.5 * rh * z + (2.0 - 3.0 * rh * rh) / 12.0 * z * z
+            return _sabr_pozitif(al / denom * z_over_x * (1.0 + corr * tf))
+        inner = math.sqrt(1.0 - 2.0 * rh * z + z * z) + z - rh
+        if inner <= 0 or (1.0 - rh) <= 0:
+            return None
+        x_z = math.log(inner / (1.0 - rh))
+        if abs(x_z) < 1e-12:
+            return None
+        return _sabr_pozitif(al / denom * (z / x_z) * (1.0 + corr * tf))
+    except (ZeroDivisionError, OverflowError, ValueError):
         return None
-    x_z = math.log(inner / (1.0 - rh))
-    if abs(x_z) < 1e-12:
-        return None
-    return float(al / denom * (z / x_z) * (1.0 + corr * tf))
+
+
+def _sabr_pozitif(v: float) -> float | None:
+    """Tur-131 (BULGU-131-M8, Gemini 4. denetim): Hagan asimptotiği uzun vade / yüksek ν / negatif ρ'da
+    `1 + corr·t ≤ 0` ile NEGATİF vol üretebiliyordu (f=k=100, t=2, α=2, β=1, ρ=−0,9, ν=2 → −1,89) ve bu değer
+    kalibrasyon kaybına/gülümseme paneline giriyordu. Pozitif-sonlu olmayan vol geçersiz bölgedir → None."""
+    v = float(v)
+    return v if math.isfinite(v) and v > 0 else None
+
+
+# (α, ρ, ν) kutu sınırları — çağıran taraf kalibrasyonun sınıra YAPIŞIP yapışmadığını bununla sorar (Tur-123).
+# α sınırı F = 1 ÖLÇEĞİNDEDİR (≈ ATM vol; çıktıdaki `alpha_olcekli`), Tur-204.
+SABR_SINIRLAR = ((1e-6, 10.0), (-1.0 + _SVI_EPS, 1.0 - _SVI_EPS), (1e-6, 5.0))
 
 
 def sabr_calibrate(f: float, strikes: ArrayLike, vols: ArrayLike, t: float,
@@ -724,7 +876,10 @@ def sabr_calibrate(f: float, strikes: ArrayLike, vols: ArrayLike, t: float,
     fit edilir) — β'yı da optimize etmek kalibrasyonu keyfileştirir. Piyasa konvansiyonu
     β'yı varlık sınıfına göre sabitler (hisse ≈0.5–1.0, faiz ≈0–0.5) ve kalan üçlüyü çözer.
 
-    Dönüş: {'alpha','beta','rho','nu','rmse','n','success'} · <3 nokta / geçersiz → None."""
+    Uyum F = 1 ölçeğinde yapılır (Tur-204, BULGU-204-2): α ≈ σ_ATM·F^(1−β) fiyatla büyür, mutlak α ≤ 10 sınırı
+    F = 680'de σ > %38'i, F = 6000'de σ > %13'ü kesiyor ve ρ/ν'yü bozuyordu.
+
+    Dönüş: {'alpha','alpha_olcekli','beta','rho','nu','rmse','n','success'} · <3 nokta / geçersiz → None."""
     ff, tf, bef = _as_float(f), _as_float(t), _as_float(beta)
     ks = _clean_1d(strikes, min_len=3)
     vs = _clean_1d(vols, min_len=3)
@@ -734,19 +889,25 @@ def sabr_calibrate(f: float, strikes: ArrayLike, vols: ArrayLike, t: float,
     if ff <= 0 or tf <= 0 or not 0.0 <= bef <= 1.0 or np.any(ks <= 0) or np.any(vs <= 0):
         return None
 
+    ks_b = ks / ff
+    if not np.all(np.isfinite(ks_b) & (ks_b > 0)):
+        return None
+
     def _sse(p: np.ndarray) -> float:
         al, rh, nuf = float(p[0]), float(p[1]), float(p[2])
         total = 0.0
-        for kk, vv in zip(ks, vs, strict=True):
-            model = sabr_lognormal_vol(ff, float(kk), tf, al, bef, rh, nuf)
+        for kk, vv in zip(ks_b, vs, strict=True):
+            model = sabr_lognormal_vol(1.0, float(kk), tf, al, bef, rh, nuf)
             if model is None:
                 return 1e12
             total += (model - float(vv)) ** 2
         return total
 
-    atm_v = float(np.interp(ff, ks, vs))
-    x0 = np.array([max(1e-4, atm_v * ff ** (1.0 - bef)), 0.0, 0.3], dtype=float)
-    bounds = [(1e-6, 10.0), (-1.0 + _SVI_EPS, 1.0 - _SVI_EPS), (1e-6, 5.0)]
+    # np.interp artan xp ister; sırasız strike'ta sessizce yanlış ATM başlangıcı verirdi (Tur-127).
+    sira = np.argsort(ks, kind="stable")
+    atm_v = float(np.interp(ff, ks[sira], vs[sira]))
+    x0 = np.array([max(1e-4, atm_v), 0.0, 0.3], dtype=float)
+    bounds = list(SABR_SINIRLAR)
     try:
         res = minimize(_sse, x0, method="L-BFGS-B", bounds=bounds,
                        options={"maxiter": 400, "ftol": 1e-14})
@@ -754,7 +915,7 @@ def sabr_calibrate(f: float, strikes: ArrayLike, vols: ArrayLike, t: float,
         return None
     if not np.all(np.isfinite(res.x)):
         return None
-    return {"alpha": float(res.x[0]), "beta": float(bef), "rho": float(res.x[1]),
+    return {"alpha": float(res.x[0]) * ff ** (1.0 - bef), "alpha_olcekli": float(res.x[0]), "beta": float(bef), "rho": float(res.x[1]),
             "nu": float(res.x[2]), "rmse": float(math.sqrt(_sse(res.x) / ks.size)),
             "n": int(ks.size), "success": bool(res.success)}
 
@@ -775,7 +936,13 @@ def _strike_for_delta(f: float, t: float, target_d1: float, smile_k: np.ndarray,
             return None
         new_k = vol * vol * t / 2.0 - target_d1 * vol * sqt
         if abs(new_k - k_log) < 1e-10:
-            return float(f * math.exp(new_k))
+            if not math.isfinite(new_k) or new_k > 709.0 or new_k < -745.0:
+                return None
+            try:
+                out = float(f * math.exp(new_k))
+            except OverflowError:
+                return None
+            return out if (math.isfinite(out) and out > 0.0) else None
         k_log = new_k
     return None
 
@@ -786,8 +953,8 @@ def smile_metrics(log_moneyness: ArrayLike, vols: ArrayLike, f: float, t: float)
       atm_vol   — k=0'daki vol (forward-ATM; spot-ATM DEĞİL)
       rr25      — 25Δ risk reversal = σ(25Δ call) − σ(25Δ put)  → SKEW'in işareti/şiddeti
       bf25      — 25Δ butterfly = ½(σ(25Δc)+σ(25Δp)) − σ_ATM    → KUYRUK kalınlığı
-      skew      — dσ/dk (ATM'de merkezî fark)
-      curvature — d²σ/dk² (ATM'de merkezî fark)
+      skew      — dσ/dk (ATM civarı yerel kuadratik uyum; 0 iki yandan çevrili değilse None)
+      curvature — d²σ/dk² (aynı uyum, 2a)
 
     rr25/bf25 yalnız 25Δ strike'ları veri aralığına DÜŞÜYORSA hesaplanır; aksi halde None
     (ekstrapolasyon sessizce yapılmaz — `np.interp` uçları sabitler ve bu sahte bir düz
@@ -804,11 +971,19 @@ def smile_metrics(log_moneyness: ArrayLike, vols: ArrayLike, f: float, t: float)
     if not (ks[0] <= 0.0 <= ks[-1]):
         return None
     atm = float(np.interp(0.0, ks, vs))
-    h = min(0.05, max(1e-3, float(ks[-1] - ks[0]) / 20.0))
-    v_up = float(np.interp(h, ks, vs))
-    v_dn = float(np.interp(-h, ks, vs))
-    skew = (v_up - v_dn) / (2.0 * h)
-    curv = (v_up - 2.0 * atm + v_dn) / (h * h)
+    # Tur-128 (BULGU-128-41, Gemini 3. tur): türevler PARÇALI-DOĞRUSAL enterpolantın merkezî farkından alınıyordu —
+    # k = 0 iki strike arasındaysa enterpolant [−h, h]'de doğrusaldır → eğrilik özdeş 0; k = 0 düğümse kırığın ikinci
+    # farkı Δk/h kat şişer (gerçek 1,0 ↔ 5,0); 0 kenardaysa düz ekstrapolasyon (52,5). Doğrusu k = 0 civarındaki en
+    # yakın (≤5) düğüme yerel KUADRATİK uyum: skew = b, eğrilik = 2a. Türev ancak 0 iki yandan da çevriliyse ölçülür.
+    skew = curv = None
+    yakin = np.argsort(np.abs(ks))[: min(5, ks.size)]
+    if ks[0] < 0.0 < ks[-1] and np.unique(ks[yakin]).size >= 3:
+        try:
+            a2, b1, _ = np.polyfit(ks[yakin], vs[yakin], 2)
+            if math.isfinite(float(a2)) and math.isfinite(float(b1)):
+                skew, curv = float(b1), float(2.0 * a2)
+        except (np.linalg.LinAlgError, ValueError):
+            skew = curv = None
 
     rr25 = bf25 = None
     k_call = _strike_for_delta(ff, tf, -_INV_NORM_75, ks, vs)   # 25Δ call: N(d1)=0.25
@@ -821,7 +996,7 @@ def smile_metrics(log_moneyness: ArrayLike, vols: ArrayLike, f: float, t: float)
             rr25 = v_c - v_p
             bf25 = 0.5 * (v_c + v_p) - atm
     return {"atm_vol": atm, "rr25": rr25, "bf25": bf25,
-            "skew": float(skew), "curvature": float(curv), "n": int(ks.size)}
+            "skew": skew, "curvature": curv, "n": int(ks.size)}
 
 
 # ---------------------------------------------------------------------------
@@ -851,11 +1026,21 @@ def risk_neutral_density(strikes: ArrayLike, call_prices: ArrayLike, t: float,
     h1 = ks[1:-1] - ks[:-2]
     h2 = ks[2:] - ks[1:-1]
     d2c = 2.0 / (h1 + h2) * ((cs[2:] - cs[1:-1]) / h2 - (cs[1:-1] - cs[:-2]) / h1)
-    dens = math.exp(rf_ * tf) * d2c
+    try:
+        ert = math.exp(rf_ * tf)
+    except OverflowError:
+        return None
+    if not math.isfinite(ert):
+        return None
+    dens = ert * d2c
+    if not np.all(np.isfinite(dens)):
+        return None
     grid = ks[1:-1]
     n_neg = int(np.sum(dens < 0))
     mass = float(np.trapezoid(dens, grid))
-    if not math.isfinite(mass) or abs(mass) < 1e-12:
+    # Tur-128 (BULGU-128-42): negatif kütle bir YOĞUNLUK değildir; negatife bölmek negatif yoğunlukları pozitif sahte
+    # olasılığa çevirip anlamlı görünen ortalama/std uyduruyordu.
+    if not math.isfinite(mass) or mass <= 1e-12:
         return {"strikes": grid, "density": dens, "mass": mass, "n_negative": n_neg,
                 "mean": None, "std": None, "skew": None, "kurtosis": None}
     p = dens / mass
@@ -894,7 +1079,7 @@ def vol_term_structure(expiries: ArrayLike, atm_vols: ArrayLike) -> dict | None:
     w = vs * vs * ts
     dw, dt = np.diff(w), np.diff(ts)
     fwd_var = dw / dt
-    fwd_vols = np.where(fwd_var > 0, np.sqrt(np.abs(fwd_var)), np.nan)
+    fwd_vols = np.where(fwd_var >= 0.0, np.sqrt(np.maximum(fwd_var, 0.0)), np.nan)
     return {
         "expiries": ts, "total_variance": w, "forward_vols": fwd_vols,
         "calendar_free": bool(np.all(dw >= -1e-12)),
@@ -1088,7 +1273,12 @@ def variance_swap_strike(call_strikes: ArrayLike, call_mid: ArrayLike,
     dk[1:-1] = (ks[2:] - ks[:-2]) / 2.0
     dk[0] = ks[1] - ks[0]
     dk[-1] = ks[-1] - ks[-2]
-    disc = math.exp(rr * tt)
+    try:
+        disc = math.exp(rr * tt)
+    except OverflowError:
+        return None
+    if not math.isfinite(disc):
+        return None
     contrib = (2.0 / tt) * (dk / (ks * ks)) * disc * qs
     variance_term = float(np.sum(contrib))
     forward_term = float((1.0 / tt) * (fwd / k0 - 1.0) ** 2)
@@ -1102,7 +1292,9 @@ def variance_swap_strike(call_strikes: ArrayLike, call_mid: ArrayLike,
         "n_strikes": int(ks.size), "strikes": np.asarray(ks),
         "contrib": np.asarray(contrib), "otm_tip": [r_[2] for r_ in rows],
         "kanat_alt": float(ks[0] / fwd), "kanat_ust": float(ks[-1] / fwd),
-        "kanat_kirpimi": float(min(ks[0] / fwd, fwd / ks[-1])),
+        # Tur-128 (BULGU-128-43): DAHA KIRPIK kanat (1'e yakın olan) yanlılığı belirler → max. Eskiden min en iyi
+        # örneklenen kanadı seçip diğerindeki kesintiyi gizliyordu (üst kanat 1,01 iken 0,50 raporu, K_var −%36,5).
+        "kanat_kirpimi": float(max(ks[0] / fwd, fwd / ks[-1])),
     }
 
 
@@ -1153,15 +1345,27 @@ def implied_correlation(index_vol: float, weights: ArrayLike, component_vols: Ar
         return None
     wn = w / ham_toplam
     ws = wn * sig
-    payda = float(np.sum(ws) ** 2 - np.sum(ws**2))
-    if payda <= 0.0:
+    scale = max(float(idx_vol), float(np.max(ws)))
+    if not (math.isfinite(scale) and scale > 0.0):
         return None
-    bagimsiz = float(np.sum(ws**2))
-    pay = float(idx_vol**2 - bagimsiz)
-    rho = pay / payda
+    # Tur-161 (11K-2): oran ölçek-değişmezdir → ws/scale ile Σ(wσ)² taşmaz; sonuç alanlarında sonluluk denetimi.
+    ws_s = ws / scale
+    idx_s = idx_vol / scale
+    bagimsiz_s = float(np.sum(ws_s ** 2))
+    payda_s = float(np.sum(ws_s) ** 2 - bagimsiz_s)
+    if not math.isfinite(payda_s) or payda_s <= 0.0:
+        return None
+    pay_s = float(idx_s ** 2 - bagimsiz_s)
+    rho = pay_s / payda_s
+    scale2 = scale * scale
+    pay = pay_s * scale2
+    payda = payda_s * scale2
+    sig_indep = scale * math.sqrt(bagimsiz_s)
+    if not all(math.isfinite(v) for v in (rho, pay, payda, sig_indep)):
+        return None
     out: dict = {
         "rho_imp": rho, "pay": pay, "payda": payda, "sigma_index": float(idx_vol),
-        "sigma_basket_indep": math.sqrt(bagimsiz), "n": int(w.size),
+        "sigma_basket_indep": sig_indep, "n": int(w.size),
         "agirlik_toplami": ham_toplam, "gecerli": bool(-1.0 - _RHO_TOL <= rho <= 1.0 + _RHO_TOL),
         "rho_realized": None, "fark": None,
     }
@@ -1173,9 +1377,11 @@ def implied_correlation(index_vol: float, weights: ArrayLike, component_vols: Ar
         return out
     if corr.shape != (w.size, w.size) or not np.all(np.isfinite(corr)):
         return out
-    outer = np.outer(ws, ws)
-    np.fill_diagonal(outer, 0.0)
-    rho_r = float(np.sum(outer * corr) / payda)
+    outer_s = np.outer(ws_s, ws_s)
+    np.fill_diagonal(outer_s, 0.0)
+    rho_r = float(np.sum(outer_s * corr) / payda_s)
+    if not math.isfinite(rho_r):
+        return out
     out["rho_realized"] = rho_r
     out["fark"] = rho - rho_r
     return out
@@ -1208,21 +1414,31 @@ def implied_correlation_series(index_vols: ArrayLike, component_vols: ArrayLike,
         return None
     if idx.size == 0 or not np.all(np.isfinite(w)) or np.any(w < 0.0) or not math.isfinite(kap_min):
         return None
-    ham = float(np.sum(w))
-    if ham <= 0.0:
+    w_max = float(np.max(np.abs(w)))
+    if not math.isfinite(w_max) or w_max <= 0.0:
+        return None
+    ws_norm = w / w_max
+    ham = float(np.sum(ws_norm))
+    if not math.isfinite(ham) or ham <= 0.0:
         return None
     olcum = np.isfinite(comp) & (comp >= 0.0)
-    w_m = np.where(olcum, w[None, :], 0.0)
+    w_m = np.where(olcum, ws_norm[None, :], 0.0)
     w_top = w_m.sum(axis=1)
     kapsama = w_top / ham
     idx_ok = np.isfinite(idx) & (idx > 0.0)
-    with np.errstate(divide="ignore", invalid="ignore"):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         wn = w_m / w_top[:, None]
         ws = np.where(olcum, wn * np.where(olcum, comp, 0.0), 0.0)
-        bagimsiz = np.sum(ws * ws, axis=1)
-        payda = np.sum(ws, axis=1) ** 2 - bagimsiz
-        rho = (idx * idx - bagimsiz) / payda
-    olculdu = idx_ok & (kapsama >= kap_min) & (w_top > 0.0) & (payda > 0.0) & np.isfinite(rho)
+        # Tur-200 (17Y-1): 1e200 ölçeğinde karelerin taşmasını önlemek için satır ölçeklemesi.
+        row_scale = np.maximum(np.where(idx_ok, idx, 0.0), np.max(np.abs(ws), axis=1))
+        rs_ok = np.isfinite(row_scale) & (row_scale > 0.0)
+        rs_safe = np.where(rs_ok, row_scale, 1.0)
+        ws_s = ws / rs_safe[:, None]
+        idx_s = np.where(idx_ok, idx, 0.0) / rs_safe
+        bagimsiz = np.sum(ws_s * ws_s, axis=1)
+        payda = np.sum(ws_s, axis=1) ** 2 - bagimsiz
+        rho = (idx_s * idx_s - bagimsiz) / payda
+    olculdu = idx_ok & rs_ok & (kapsama >= kap_min) & (w_top > 0.0) & (payda > 0.0) & np.isfinite(rho)
     rho = np.where(olculdu, rho, np.nan)
     gecerli = olculdu & (rho >= -1.0 - _RHO_TOL) & (rho <= 1.0 + _RHO_TOL)
     return {"rho_imp": rho, "kapsama": kapsama, "n": olcum.sum(axis=1).astype(int),
@@ -1259,12 +1475,18 @@ def forward_variance_curve(tenors_years: ArrayLike, vols: ArrayLike) -> dict | N
         v = v[None, :]
     if v.ndim != 2 or v.shape[1] != tn.size or v.shape[0] == 0:
         return None
-    with np.errstate(invalid="ignore"):
-        v = np.where(v >= 0.0, v, np.nan)
+    with np.errstate(invalid="ignore", over="ignore"):
+        v = np.where(np.isfinite(v) & (v >= 0.0), v, np.nan)
         w = v * v * tn[None, :]
+        w = np.where(np.isfinite(w), w, np.nan)
         fwd_var = np.diff(w, axis=1) / np.diff(tn)[None, :]
-        negatif = fwd_var < 0.0
-        fwd_vol = np.where(fwd_var >= 0.0, np.sqrt(np.where(fwd_var >= 0.0, fwd_var, 0.0)), np.nan)
+        fwd_var = np.where(np.isfinite(fwd_var), fwd_var, np.nan)
+        negatif = np.isfinite(fwd_var) & (fwd_var < 0.0)
+        fwd_vol = np.where(
+            np.isfinite(fwd_var) & (fwd_var >= 0.0),
+            np.sqrt(np.where(fwd_var >= 0.0, fwd_var, 0.0)),
+            np.nan,
+        )
     fwd_vol = np.where(np.isfinite(fwd_var), fwd_vol, np.nan)
     return {"toplam_varyans": w, "fwd_var": fwd_var, "fwd_vol": fwd_vol, "negatif": negatif,
             "segmentler": [(float(a), float(b)) for a, b in zip(tn[:-1], tn[1:], strict=True)]}

@@ -80,7 +80,9 @@ def test_mfi_araligi():
 
 
 def test_pivot_points_klasik_formul():
-    df = _df(30)
+    # Tur-179: tarih indeksli seride pivot artık en son TAMAMLANMIŞ seanstan (tests/test_tur179_*); formül sözleşmesi
+    # tarih indeksi olmayan seride son satırla kilitli kalır.
+    df = _df(30).reset_index(drop=True)
     p = ind.pivot_points(df)
     h, low, c = df["high"].iloc[-1], df["low"].iloc[-1], df["close"].iloc[-1]
     assert p["pivot"] == pytest.approx((h + low + c) / 3, abs=0.01)   # kaynak 2 hane yuvarlar

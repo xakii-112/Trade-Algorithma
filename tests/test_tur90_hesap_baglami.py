@@ -121,7 +121,10 @@ def _akis_saglayici() -> asp.AlpacaStreamProvider:
     return p
 
 
-def test_akis_1d_gunler_tekil_ve_rest_etiketinde():
+def test_akis_1d_gunler_tekil_ve_rest_etiketinde(monkeypatch):
+    # Tur-203: birleşme yalnız tohumun son günü hâlâ BUGÜNse olur → saat o güne sabitlenir
+    monkeypatch.setattr(asp, "datetime", SimpleNamespace(
+        now=lambda tz=None: pd.Timestamp("2026-09-22 20:00", tz="UTC").to_pydatetime()))
     out = _akis_saglayici().get_bars("AAPL", "1d", lookback_bars=10)
     assert not out.index.duplicated().any()
     assert list(out.index) == list(pd.to_datetime(["2026-09-18 04:00", "2026-09-21 04:00",

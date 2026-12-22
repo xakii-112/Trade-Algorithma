@@ -50,7 +50,7 @@ def seriler(close) -> tuple[np.ndarray, np.ndarray]:
     if n == 0:
         return np.full(0, np.nan), np.full(0, np.nan)
     with np.errstate(divide="ignore", invalid="ignore"):
-        lc = np.where(c > 0, np.log(c), np.nan)
+        lc = np.where(np.isfinite(c) & (c > 0), np.log(c), np.nan)
     lr = np.full(n, np.nan)
     lr[1:] = np.diff(lc)
     v = pd.Series(lr * lr).ewm(alpha=1.0 - EWMA_LAMBDA, adjust=False, ignore_na=True).mean().to_numpy()
@@ -63,53 +63,65 @@ def seriler(close) -> tuple[np.ndarray, np.ndarray]:
 
 
 def gunluk_mu(index) -> bool:
-    """Bar aralığı günlük mü? Son 10 aralığın medyanı ≥ 20 saat. Tarih indeksi yoksa (sentetik
-    test verisi) True — ölçek çağıranın sorumluluğundadır."""
+    """Bar aralığı günlük mü? Son 10 aralığın medyanı 20 saat ile 4 gün arasında. Tarih indeksi yoksa (sentetik
+    test verisi) True — ölçek çağıranın sorumluluğundadır.
+
+    Tur-151 (BULGU-151-1): yalnız alt sınır vardı → haftalık (7 gün) ve aylık (~30 gün) bar "günlük" geçiyordu; ufuklar
+    GÜN cinsinden olduğu için 252 "gün" 252 HAFTA (~5 yıl) olur ve sessizce başka bir strateji koşardı (modül
+    docstring'inin saatlik bar için yazdığı uyarının öbür yüzü). Üst sınır 4 gün: günlük seride hafta sonu/bayram
+    boşlukları (≤ 4 gün) medyanı 1 günden kaydırmaz; seyrek işlem gören hissede gün atlaması da sığar."""
     if not isinstance(index, pd.DatetimeIndex) or len(index) < 3:
         return True
     # Birimden bağımsız fark: pandas 3 indeksi ns dışı çözünürlükte (us/s) tutabilir → `asi8`
     # tamsayısı birime göre değişir ve sabit ns eşiği günlük barı "saatlik" sanardı (ölçüldü).
     son = index[-11:]
-    return (son[1:] - son[:-1]).median() >= pd.Timedelta(hours=20)
+    med = (son[1:] - son[:-1]).median()
+    return bool(pd.Timedelta(hours=20) <= med <= pd.Timedelta(days=4))
 
 
 def stop_hedef(price: float, yon: str, sigma: float) -> tuple[float, float]:
-    """3σ stop, 3R nominal hedef. yon: "LONG" | "SHORT"."""
-    d = STOP_SIGMA * float(sigma) * float(price)
+    """3σ stop, 3R nominal hedef. yon: "LONG" | "SHORT".
+
+    Tur-128 (BULGU-128-12, Gemini 3. tur): doğrusal mesafe fiyattan büyük olunca stop/hedef NEGATİFE düşüyordu
+    (LONG σ=0,35 → stop −5; SHORT σ=0,12 → hedef −8). `stop <= 0` pozisyonda stop-loss ve izleyen stop tamamen
+    kapanır (`check_exit`/`_apply_trailing` `stop > 0` arar). Fiyat sıfırın altına inemez: alt sınır fiyatın %1'i.
+    Olağan σ'da (3σ < %99) sınır bağlamaz → eskisiyle BİT-DENK."""
+    if isinstance(price, bool) or isinstance(sigma, bool):
+        return 0.0, 0.0
+    try:
+        px = float(price)
+        sig = float(sigma)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, 0.0
+    if not (math.isfinite(px) and px > 0.0):
+        return 0.0, 0.0
+    taban = 0.01 * px
+    d = STOP_SIGMA * sig * px if (math.isfinite(sig) and sig > 0.0) else taban
+    if not math.isfinite(d):
+        d = taban
     if yon == "LONG":
-        return price - d, price + HEDEF_R * d
-    return price + d, price - HEDEF_R * d
+        stop = max(px - d, taban)
+        hedef = px + HEDEF_R * d
+        if not math.isfinite(hedef):
+            hedef = px * 10.0 if math.isfinite(px * 10.0) else px
+        return stop, hedef
+    stop = px + d
+    if not math.isfinite(stop):
+        stop = px * 10.0 if math.isfinite(px * 10.0) else px
+    return stop, max(px - HEDEF_R * d, taban)
 
 
 def kalite(skor: float) -> tuple[float, dict]:
     """Quant kalite = |skor| × 6,5 (TA skoruyla AYNI ölçek; pano karşılaştırabilsin). KAPI DEĞİL:
     quant girişini ufuk uzlaşması belirler, TA kalite eşiği uygulanmaz."""
-    s = abs(float(skor))
-    return round(KALITE_OLCEK * s, 2), {"quant_skor": round(float(skor), 4),
+    if isinstance(skor, bool):
+        return 0.0, {"quant_skor": 0.0, "ufuk_uzlasmasi": 0.0}
+    try:
+        sk = float(skor)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, {"quant_skor": 0.0, "ufuk_uzlasmasi": 0.0}
+    if not math.isfinite(sk):
+        return 0.0, {"quant_skor": 0.0, "ufuk_uzlasmasi": 0.0}
+    s = abs(sk)
+    return round(KALITE_OLCEK * s, 2), {"quant_skor": round(sk, 4),
                                          "ufuk_uzlasmasi": round(s, 4)}
-
-
-def hedef_agirlik(skor: float, sigma: float, hedef_sigma: float, tavan: float = 2.0) -> float:
-    """Vektörel/pano kullanımı için oynaklık hedefli ağırlık: skor × min(hedef_σ/σ, tavan).
-    σ ≤ 0 ya da sonlu değilse 0."""
-    if not (math.isfinite(sigma) and sigma > 0 and math.isfinite(skor)):
-        return 0.0
-    return float(skor) * min(float(hedef_sigma) / float(sigma), float(tavan))
-
-
-def durum(df: pd.DataFrame) -> dict:
-    """Son barın quant özeti (pano / açıklama). Veri yetersizse `hazir=False`."""
-    if df is None or len(df) < MIN_BAR or "close" not in df:
-        return {"hazir": False, "neden": "YETERSIZ_GECMIS", "gerekli_bar": MIN_BAR}
-    if not gunluk_mu(df.index):
-        return {"hazir": False, "neden": "GUNLUK_BAR_GEREKLI"}
-    c = df["close"].to_numpy(dtype=float)
-    skor, sigma = seriler(c)
-    s, sg = float(skor[-1]), float(sigma[-1])
-    if not (math.isfinite(s) and math.isfinite(sg) and sg > 0):
-        return {"hazir": False, "neden": "TANIMSIZ"}
-    lc = np.log(c)
-    return {"hazir": True, "skor": round(s, 4), "sigma_gunluk": round(sg, 6),
-            "sigma_yillik": round(sg * math.sqrt(252), 4),
-            "ufuk_getiri": {str(h): round(float(lc[-1] - lc[-1 - h]), 4) for h in UFUKLAR},
-            "yon": "LONG" if s > 0 else ("SHORT" if s < 0 else "YOK")}

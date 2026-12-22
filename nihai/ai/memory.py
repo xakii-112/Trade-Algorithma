@@ -20,6 +20,7 @@ Dayanıklılık:
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from datetime import UTC, datetime, timedelta
@@ -67,7 +68,12 @@ def _maybe_trim() -> None:
         return
     if len(lines) <= KEEP_LINES:
         return
-    atomic_write_text(MEM_FILE, "".join(lines[-KEEP_LINES:]))
+    # Tur-132 (BULGU-132-M11, Gemini 5. denetim): yazım `OSError` korumasının DIŞINDAYDI → OneDrive kilidinde `append()`
+    # sessiz-degrade yerine PermissionError ile çöküyordu (docstring: "Hata → sessiz-degrade").
+    try:
+        atomic_write_text(MEM_FILE, "".join(lines[-KEEP_LINES:]))
+    except OSError:
+        return
 
 
 def _iter_records() -> list[dict]:
@@ -113,7 +119,16 @@ def _parse_ts(ts: object) -> datetime | None:
 def recent(kind: str | None = None, days: int = 7, limit: int = 200) -> list[dict]:
     """Son `days` gün içindeki kayıtlar (kronolojik; en fazla son `limit`). kind verilirse
     yalnız o tür. ts'siz/ayrıştırılamayan kayıt zaman-filtresine takılmaz (dahil edilir)."""
-    cutoff = datetime.now(UTC) - timedelta(days=days)
+    if isinstance(days, bool) or isinstance(limit, bool):
+        return []
+    try:
+        df = float(days)
+        lim = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    if not math.isfinite(df) or df < 0 or lim <= 0:
+        return []
+    cutoff = datetime.now(UTC) - timedelta(days=min(df, 365_000.0))
     out: list[dict] = []
     for rec in _iter_records():
         if kind is not None and rec.get("kind") != kind:
@@ -122,7 +137,8 @@ def recent(kind: str | None = None, days: int = 7, limit: int = 200) -> list[dic
         if ts is not None and ts < cutoff:
             continue
         out.append(rec)
-    return out[-limit:]
+    # Tur-132 (BULGU-132-M11): `out[-0:]` = TÜM kayıtlar; limit ≤ 0 hiç kayıt istememektir.
+    return out[-lim:]
 
 
 def last(kind: str) -> dict | None:

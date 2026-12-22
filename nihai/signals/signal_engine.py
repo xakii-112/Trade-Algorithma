@@ -10,16 +10,18 @@ PDF Referansları:
 from __future__ import annotations
 
 import csv
+import gzip
+import math
 import os
+import zlib
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
-from loguru import logger
-
-from nihai.atomic_io import atomic_replace, tmp_path
+from nihai.atomic_io import atomic_replace, dosya_kilidi, tmp_path
 from nihai.config import DATA_DIR, LOG_DIR
 from nihai.execution.cost_attribution import COST_FIELDS
+from nihai.observability import yutulan_hata
 from nihai.risk.options_analyzer import GreekSet
 from nihai.risk.risk_manager import VirtualPosition
 from nihai.signals.strategy import Signal
@@ -62,7 +64,10 @@ TRADE_LOG_MAX_BYTES = 5 * 1024 * 1024  # 5 MB → rotasyon
 # N dosya tutulur, eskileri silinir. 0 = sınırsız (eski davranış). Tek-seferlik temizlik
 # ile aynı politika; canlı çalışmada her rotasyon/başlangıçta otomatik uygulanır.
 KEEP_TRADE_ARCHIVES = int(os.getenv("LOG_KEEP_TRADE_ARCHIVES", "5"))
-KEEP_DECISION_LOGS = int(os.getenv("LOG_KEEP_DECISION_LOGS", "30"))
+# Tur-188 (BULGU-188-2 kardeşi): karar günlükleri canlı kararların TEK kaydıdır; her başlatmada "en yeni 30 dışını
+# sil" kuralı (makine uyuyup gece sıkıştırması koşmayınca ya da uzun kesintide) onları sessizce yok ediyordu. Varsayılan
+# 0 = sınırsız; birikimi `nihai.log_retention` sıkıştırması (×21) yönetir, silme orada açık `LOG_RETENTION_KARAR_DAYS` ister.
+KEEP_DECISION_LOGS = int(os.getenv("LOG_KEEP_DECISION_LOGS", "0"))
 KEEP_SCREEN_CSV = int(os.getenv("LOG_KEEP_SCREEN_CSV", "30"))
 
 # Launcher (PowerShell) yeniden-yönlendirme dosyaları Python tarafından yazılmıyor:
@@ -83,8 +88,8 @@ def _truncate_big(name: str, max_bytes: int) -> int:
         if path.exists() and path.stat().st_size > max_bytes:
             path.open("w").close()
             return 1
-    except Exception:
-        pass
+    except Exception as e:
+        yutulan_hata("log_budama.kirp", e, ayrinti=name)
     return 0
 
 
@@ -102,8 +107,8 @@ def _prune_old(pattern: str, keep: int) -> int:
         try:
             old.unlink()
             removed += 1
-        except Exception:
-            pass
+        except Exception as e:
+            yutulan_hata("log_budama.sil", e, ayrinti=old.name)
     return removed
 
 
@@ -128,8 +133,8 @@ def _trade_log() -> Path:
             archive = LOG_DIR / f"trade_log_{datetime.now():%Y%m%d_%H%M%S}.txt"
             path.rename(archive)
             _prune_old("trade_log_*.txt", KEEP_TRADE_ARCHIVES)
-    except Exception:
-        pass
+    except Exception as e:                       # rotasyon olmazsa aynı dosyaya yazılmaya devam edilir
+        yutulan_hata("defter.trade_log_rotasyon", e)
     return path
 
 
@@ -166,11 +171,16 @@ def _zincire_yaz(tur: str, kayit: dict) -> None:
         from nihai import audit_chain
         audit_chain.append({"tur": tur, **kayit})
     except Exception as e:                       # noqa: BLE001 — karar yolu düşmemeli
-        logger.debug(f"[zincir] {tur} eklenemedi: {type(e).__name__}: {e}")
+        yutulan_hata("defter.audit_chain", e, ayrinti=tur, uyar=True)
 
 
-def log_signal(signal: Signal, accepted: bool, extra: str = "") -> None:
-    """Madde 19 — alınan VE pas geçilen kararlar."""
+def log_signal(signal: Signal, accepted: bool, extra: str = "", *, zincir: bool = True) -> None:
+    """Madde 19 — alınan VE pas geçilen kararlar.
+
+    Tur-132 (BULGU-132-Y1, Gemini 5. denetim; CANLI defterde görüldü): risk-bağımsız SIGNAL_ALERT çağrısı da
+    `accepted=True` geçiyor ve kilitli kabul kapılarından ÖNCE zincire "sinyal" halkası yazıyordu → kabul edilen her
+    sinyal İKİ kez (seq 2949/2950 AMD, 99 ms), RISK_REJECT alanlar (IBM/PLTR/INTC 2951–2953) "kabul" diye mühürlü.
+    Uyarı çağrısı `zincir=False` verir: karar günlüğüne yazılır, değiştirilemez kayda yalnız GERÇEK kabul girer."""
     action = "SIGNAL" if accepted else "SKIP"
     detail = f"{signal.symbol}: {signal.action.value} @ {signal.price:.2f} | " \
              f"RR={signal.rr_ratio:.2f} Q={signal.quality_score:.2f} | " \
@@ -179,13 +189,20 @@ def log_signal(signal: Signal, accepted: bool, extra: str = "") -> None:
         detail += f" || {extra}"
     log_decision(action, detail)
     if accepted:
-        _zincire_yaz("sinyal", {
+        kayit = {
             "symbol": signal.symbol, "action": signal.action.value,
             "price": round(float(signal.price), 4),
             "rr": round(float(signal.rr_ratio), 4),
             "quality": round(float(signal.quality_score), 4),
             "reasons": list(signal.reasons)[:8],
-        })
+        }
+        # Tur-122: quant sinyal ailelerinin girişteki gölge skorları (varsa) — kabul edilen sinyal başına bir kez,
+        # değiştirilemez kayıtta: "giriş anında hangi aileler hemfikirdi?" sonradan sorulabilsin. Yoksa anahtar YOK.
+        aileler = ((signal.metadata or {}).get("quant") or {}).get("aileler")
+        if aileler:
+            kayit["quant_aileler"] = aileler
+        if zincir:
+            _zincire_yaz("sinyal", kayit)
 
 
 def log_block(reason_code: str, detail: str) -> None:
@@ -211,8 +228,29 @@ HUNI_ASAMALARI: tuple[str, ...] = (
 # Aynı denemede hem `SKIP ... || extra` hem ayrı blok satırı yazan veto/çapa dalları: SKIP satırı
 # SAYILMAZ (blok satırı sayılır) — yoksa her veto iki kez elenmiş görünürdü.
 _CIFT_YAZILAN = ("STALE_SIGNAL", "FILL_SLIPPAGE", "SHADOW_VETO", "AI_VETO")
+# Tur-134: FILL_RESIZE (etkili dolumda adet artmazdı, ilk boyut korundu) denemeyi bitirmez → bilgi satırı.
 _BILGI_SATIRI = {"CHAIN_HEALTH", "IV_RANK", "SHADOW", "SSR_NOTICE", "BORROW_NOTICE", "WASH_SALE",
-                 "AI_ADVICE", "GOOD_FAITH", "POSITION_OPEN", "POSITION_CLOSE", "SESSION_CLOSED"}
+                 "AI_ADVICE", "GOOD_FAITH", "POSITION_OPEN", "POSITION_CLOSE", "SESSION_CLOSED", "FILL_RESIZE",
+                 "EVENT_ACIK_POZISYON", "BOLUNME_DUZELTME"}   # Tur-173: Madde 26 acik pozisyon isareti (tarama denemesi degil)
+
+
+# Tur-198 (N24): DIŞ AJANIN canlı karar günlüğüne bıraktığı, gerçek olmadığı belgelenmiş satırlar (Tur-135 Gemini denetimi:
+# state.json'a sentetik pozisyon yazmıştı — defterler temizlendi, karar günlüğü satırı kaldı). Karar günlükleri yeniden
+# üretilemez ve DÜZENLENMEZ; okuyucu bu satırları birebir eşleşmeyle SAYMAZ ve kaçını dışladığını raporlar.
+SENTETIK_SATIRLAR: frozenset[str] = frozenset({
+    "2026-12-04 17:50:39 | POSITION_OPEN | SPY LONG 1x @ 2.5750 (signal 2.5000, slip +0.0750) | stop 1.0000 "
+    "target 5.0000 | RR 0.00",
+})
+
+
+def _karar_logu_ac(p: Path):
+    """Karar günlüğü — düz ya da (Tur-188'den beri gece görevi eski günleri sıkıştırır) `.txt.gz`. Tur-198 (N28): huni ucu
+    geçmiş bir gün için yalnız `.txt` arıyordu; 03.12–11.12 sıkıştırılınca hepsi `LOG_YOK` dönüyordu."""
+    if not p.exists():
+        gz = p.with_name(p.name + ".gz")
+        if gz.exists():
+            return gzip.open(gz, "rt", encoding="utf-8", errors="replace")
+    return p.open(encoding="utf-8", errors="replace")
 
 
 def karar_hunisi(path: Path | str | None = None) -> dict | None:
@@ -225,9 +263,10 @@ def karar_hunisi(path: Path | str | None = None) -> dict | None:
     sessizce yutulmaz. Dosya yoksa/okunamazsa None."""
     p = Path(path) if path is not None else _today_log()
     try:
-        fh = p.open(encoding="utf-8", errors="replace")
+        fh = _karar_logu_ac(p)
     except OSError:
         return None
+    sentetik = 0
     elenen: dict[str, int] = {a: 0 for a in HUNI_ASAMALARI}
     alt: dict[str, dict[str, int]] = {a: {} for a in HUNI_ASAMALARI}
     taninmayan: dict[str, int] = {}
@@ -242,44 +281,50 @@ def karar_hunisi(path: Path | str | None = None) -> dict | None:
         if sym:
             en_ileri[sym] = max(en_ileri.get(sym, -1), sira[asama])
 
-    with fh:
-        for ln in fh:
-            parcalar = ln.rstrip("\n").split(" | ", 2)
-            if len(parcalar) != 3 or not parcalar[0][:4].isdigit():
-                continue
-            eylem, detay = parcalar[1].strip(), parcalar[2]
-            sym, ayrac, govde = detay.partition(": ")
-            sym = sym.strip() if ayrac else ""
-            if eylem == "CIRCUIT_BREAKER":            # sembolsüz yazılır: log_block(kod, why)
-                sym, govde = "", detay
-            if eylem in _BILGI_SATIRI:
-                acilis += eylem == "POSITION_OPEN"
-                continue
-            if eylem in ("SIGNAL", "SKIP"):
-                ekstra = detay.rpartition(" || ")[2] if " || " in detay else ""
-                if eylem == "SIGNAL":
-                    if ekstra.startswith("SIGNAL_ALERT"):
-                        uyari += 1
+    try:
+        with fh:
+            for ln in fh:
+                if ln.rstrip("\r\n") in SENTETIK_SATIRLAR:
+                    sentetik += 1
+                    continue
+                parcalar = ln.rstrip("\n").split(" | ", 2)
+                if len(parcalar) != 3 or not parcalar[0][:4].isdigit():
+                    continue
+                eylem, detay = parcalar[1].strip(), parcalar[2]
+                sym, ayrac, govde = detay.partition(": ")
+                sym = sym.strip() if ayrac else ""
+                if eylem == "CIRCUIT_BREAKER":            # sembolsüz yazılır: log_block(kod, why)
+                    sym, govde = "", detay
+                if eylem in _BILGI_SATIRI:
+                    acilis += eylem == "POSITION_OPEN"
+                    continue
+                if eylem in ("SIGNAL", "SKIP"):
+                    ekstra = detay.rpartition(" || ")[2] if " || " in detay else ""
+                    if eylem == "SIGNAL":
+                        if ekstra.startswith("SIGNAL_ALERT"):
+                            uyari += 1
+                        else:
+                            kabul += 1
+                            if sym:
+                                en_ileri[sym] = max(en_ileri.get(sym, -1), kabul_sira)
+                        continue
+                    if ekstra in _CIFT_YAZILAN:
+                        continue
+                    if ekstra.startswith("RISK_REJECT"):
+                        _isle(sym, "RISK_REJECT", ekstra.partition(": ")[2][:40] or "RISK_REJECT")
+                    elif ekstra in ("NOT_SHORTABLE", "HARD_TO_BORROW"):
+                        _isle(sym, "BORROW_BLOCK", ekstra)
                     else:
-                        kabul += 1
-                        if sym:
-                            en_ileri[sym] = max(en_ileri.get(sym, -1), kabul_sira)
+                        yon = govde.split(" @ ", 1)[0].strip() or "?"
+                        _isle(sym, "STRATEJI", yon)
                     continue
-                if ekstra in _CIFT_YAZILAN:
-                    continue
-                if ekstra.startswith("RISK_REJECT"):
-                    _isle(sym, "RISK_REJECT", ekstra.partition(": ")[2][:40] or "RISK_REJECT")
-                elif ekstra in ("NOT_SHORTABLE", "HARD_TO_BORROW"):
-                    _isle(sym, "BORROW_BLOCK", ekstra)
+                if eylem in sira:
+                    neden = govde.split("_IN_")[0].split(":")[0].strip()[:40] or eylem
+                    _isle(sym, eylem, neden)
                 else:
-                    yon = govde.split(" @ ", 1)[0].strip() or "?"
-                    _isle(sym, "STRATEJI", yon)
-                continue
-            if eylem in sira:
-                neden = govde.split("_IN_")[0].split(":")[0].strip()[:40] or eylem
-                _isle(sym, eylem, neden)
-            else:
-                taninmayan[eylem] = taninmayan.get(eylem, 0) + 1
+                    taninmayan[eylem] = taninmayan.get(eylem, 0) + 1
+    except (OSError, EOFError, zlib.error):
+        return None
 
     toplam = sum(elenen.values()) + kabul
     kalan = toplam
@@ -294,21 +339,41 @@ def karar_hunisi(path: Path | str | None = None) -> dict | None:
         ileri_sayim[ad] = ileri_sayim.get(ad, 0) + 1
     return {"dosya": p.name, "toplam_deneme": toplam, "asamalar": asamalar, "kabul": kabul,
             "uyari": uyari, "pozisyon_acilis": acilis, "n_sembol": len(en_ileri),
-            "sembol_en_ileri": ileri_sayim, "taninmayan": taninmayan}
+            "sembol_en_ileri": ileri_sayim, "taninmayan": taninmayan, "sentetik_dislanan": sentetik}
 
 
 # ---------------------------------------------------------------------------
 # Madde 38 — Tamamlanan işlem otopsi bloğu
 # ---------------------------------------------------------------------------
+def _otopsi_zamani(t):
+    """Tur-132 (BULGU-132-Y9): `state` yedeğinden gelen `date` tipli giriş zamanı `exit_time - entry_time`
+    (datetime − date) TypeError atıyordu → gün başına çevir; datetime ise UTC/naive uyumlu yap."""
+    if t is not None and not isinstance(t, datetime) and isinstance(t, date):
+        return datetime.combine(t, datetime.min.time())
+    if isinstance(t, datetime) and t.tzinfo is not None:
+        return t.astimezone(UTC).replace(tzinfo=None)
+    return t
+
+
 def log_trade_postmortem(tr: TradeRecord) -> None:
+    # Tur-132 (BULGU-132-Y9, Gemini 5. denetim): `exit_price is None` (aşağıdaki zincir kaydı bunu destekliyor)
+    # `f"{None:.2f}"` ile, `date` tipli `entry_time` süre hesabında TypeError ile kapanış akışını düşürüyordu.
+    # Tur-187 (15Y-8): karma tz-aware / tz-naive tarih çıkarımında TypeError engellenir.
+    giris_raw, cikis_raw = _otopsi_zamani(tr.entry_time), _otopsi_zamani(tr.exit_time)
+    if (isinstance(tr.entry_time, datetime) and isinstance(tr.exit_time, datetime)
+            and (tr.entry_time.tzinfo is None) != (tr.exit_time.tzinfo is None)):
+        giris_t = tr.entry_time.astimezone(UTC).replace(tzinfo=None) if tr.entry_time.tzinfo else tr.entry_time
+        cikis_t = tr.exit_time.astimezone(UTC).replace(tzinfo=None) if tr.exit_time.tzinfo else tr.exit_time
+    else:
+        giris_t, cikis_t = giris_raw, cikis_raw
     lines = []
     lines.append("=" * 70)
     lines.append(" " * 18 + "ISLEM TAMAMLANDI RAPORU")
     lines.append("=" * 70)
     lines.append(f"Varlik / Kontrat   : {tr.asset_label}")
     lines.append(f"Uygulanan Strateji : {tr.strategy}")
-    if tr.exit_time:
-        dur = tr.exit_time - tr.entry_time
+    if cikis_t and giris_t:
+        dur = cikis_t - giris_t
         days = dur.days
         hrs, rem = divmod(dur.seconds, 3600)
         mins = rem // 60
@@ -328,7 +393,7 @@ def log_trade_postmortem(tr: TradeRecord) -> None:
     lines.append("-" * 70)
     if tr.exit_time:
         lines.append(f"Cikis Zamani       : {tr.exit_time:%Y-%m-%d %H:%M:%S}")
-        lines.append(f"Cikis Fiyat / Prim : {tr.exit_price:.2f} USD")
+        lines.append("Cikis Fiyat / Prim : " + (f"{tr.exit_price:.2f} USD" if tr.exit_price is not None else "N/A"))
         lines.append(f"Cikis Tetikleyici  : {tr.exit_trigger}")
         lines.append("-" * 70)
         lines.append("Performans Metrikleri:")
@@ -391,14 +456,17 @@ def _ensure_trades_header() -> None:
     Yükseltme atomiktir: eksik yeni sütunlar '' olur, bilinmeyen eski sütunlar düşer."""
     if not TRADES_CSV.exists() or TRADES_CSV.stat().st_size == 0:
         return
-    with TRADES_CSV.open(encoding="utf-8", newline="") as f:
+    with TRADES_CSV.open(encoding="utf-8-sig", newline="") as f:
         try:
             header = next(csv.reader(f))
         except StopIteration:
             return
     if header == TRADES_CSV_HEADER:
         return
-    with TRADES_CSV.open(encoding="utf-8", newline="") as f:
+    # Tur-132 (BULGU-132-Y9): BOM'lu (Excel'de kaydedilmiş) geçerli defterde ilk başlık "\ufeffexit_time" görünüp
+    # sahte göç tetikleniyor, `extrasaction="ignore"` TÜM tarihsel satırların exit_time'ını boşaltıp atomik olarak
+    # diske yazıyordu. Okumalar `utf-8-sig` (BOM yutulur); yazım BOM'suz.
+    with TRADES_CSV.open(encoding="utf-8-sig", newline="") as f:
         old = list(csv.DictReader(f))
     tmp = tmp_path(TRADES_CSV)
     with tmp.open("w", encoding="utf-8", newline="") as f:
@@ -413,7 +481,9 @@ def log_trade_csv(tr: TradeRecord, pos: VirtualPosition | None = None) -> None:
     ile yan yana çağrılır)."""
     try:
         r_mult = ""
-        if tr.realized_pnl is not None and tr.risk_dollars:
+        if (tr.realized_pnl is not None and tr.risk_dollars is not None
+                and math.isfinite(tr.realized_pnl) and math.isfinite(tr.risk_dollars)
+                and tr.risk_dollars > 0):
             r_mult = f"{tr.realized_pnl / tr.risk_dollars:.3f}"
         symbol = pos.symbol if pos else (tr.asset_label.split() or [""])[0]
         row = {
@@ -423,8 +493,11 @@ def log_trade_csv(tr: TradeRecord, pos: VirtualPosition | None = None) -> None:
             "side": pos.side if pos else "",
             "strategy": tr.strategy,
             "entry_time": tr.entry_time.isoformat() if tr.entry_time else "",
-            "entry_price": f"{tr.entry_price:.4f}",
-            "exit_price": f"{tr.exit_price:.4f}" if tr.exit_price is not None else "",
+            # Tur-153 (BULGU-153-1): 4 ondalık, `realized_pnl`i (yuvarlanmamış dolumdan) fiyatlardan yeniden kurmayı
+            # bozuyordu — 72.734 hissede 0,00002 $ yuvarlama 1,46 $; vergi raporu (Form 8949) fiyatlardan hesapladığı için
+            # defterden 583 satırda saptı. 8 ondalık: sapma hisse × 5e-9 $ (1 milyon hissede yarım sent).
+            "entry_price": f"{tr.entry_price:.8f}",
+            "exit_price": f"{tr.exit_price:.8f}" if tr.exit_price is not None else "",
             "quantity": tr.contracts_or_shares,
             "risk_dollars": f"{tr.risk_dollars:.2f}",
             "planned_rr": f"{tr.planned_rr:.2f}",
@@ -439,12 +512,13 @@ def log_trade_csv(tr: TradeRecord, pos: VirtualPosition | None = None) -> None:
         }
         costs = tr.cost_attribution or {}
         row.update({key: f"{costs[key]:.6f}" if costs.get(key) is not None else "" for key in COST_FIELDS})
-        _ensure_trades_header()
-        new = not TRADES_CSV.exists() or TRADES_CSV.stat().st_size == 0
-        with TRADES_CSV.open("a", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=TRADES_CSV_HEADER)
-            if new:
-                w.writeheader()
-            w.writerow(row)
-    except Exception as e:  # best-effort — kapanışı asla bozma
-        logger.debug(f"[trades_csv] yazılamadı: {e}")
+        with dosya_kilidi(TRADES_CSV):
+            _ensure_trades_header()
+            new = not TRADES_CSV.exists() or TRADES_CSV.stat().st_size == 0
+            with TRADES_CSV.open("a", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=TRADES_CSV_HEADER)
+                if new:
+                    w.writeheader()
+                w.writerow(row)
+    except Exception as e:  # best-effort — kapanışı asla bozma; ama kayıp defter satırı GÖRÜNÜR olmalı
+        yutulan_hata("defter.trades_csv", e, uyar=True)

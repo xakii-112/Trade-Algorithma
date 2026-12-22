@@ -13,6 +13,7 @@ Polygon/Alpaca WebSocket implementasyonu eklenir (aynı interface).
 """
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
@@ -75,6 +76,9 @@ class DataProvider(ABC):
             return False, "CROSSED_MARKET"
         if q.spread_pct > 0.5:
             return False, "ABSURD_SPREAD"
+        # Tur-128 (BULGU-128-76): NaN alanlar her `<=` kıyasında False döner → `last=NaN` "OK" geçiyordu.
+        if not all(math.isfinite(v) for v in (q.bid, q.ask, q.last)):
+            return False, "NONFINITE_QUOTE"
         if q.last <= 0:
             return False, "STALE_LAST"
         return True, "OK"
@@ -117,6 +121,34 @@ def bars_health(df: pd.DataFrame | None, symbol: str | None = None) -> dict | No
 _NYSE_CAL = None
 
 
+def _nyse_takvimi():
+    import exchange_calendars as xcals
+    return xcals.get_calendar("XNYS", start="1990-01-02",
+                              end=f"{datetime.now().year + 4}-12-31")
+
+
+def bar_bitis_utc(bar_bas, bar_minutes: int) -> pd.Timestamp:
+    """Barın KAPANIŞ anı (naive UTC). Seans içinde başlayan bar en geç o seansın kapanışında biter.
+
+    Tur-128 (BULGU-128-77, Gemini 3. tur): 09:30 ızgarasındaki son 1h RTH barı 15:30-16:00 ET (yarım günde 12:30-13:00)
+    yalnız 30 dakikadır. Üç sağlayıcı "oluşan barı at" kuralını `şimdi − başlangıç < 60 dk` ile uyguluyordu → seans
+    16:00'da kapandıktan sonra 16:00-16:30 arası TAMAMLANMIŞ son saat barı "oluşuyor" sanılıp siliniyordu."""
+    global _NYSE_CAL
+    t = pd.Timestamp(bar_bas)
+    t = t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    son = t + pd.Timedelta(minutes=bar_minutes)
+    try:
+        if _NYSE_CAL is None:
+            _NYSE_CAL = _nyse_takvimi()
+        if _NYSE_CAL.is_open_on_minute(t):
+            kap = pd.Timestamp(_NYSE_CAL.session_close(_NYSE_CAL.minute_to_session(t)))
+            kap = kap.tz_localize("UTC") if kap.tzinfo is None else kap.tz_convert("UTC")
+            son = min(son, kap)
+    except Exception:  # noqa: BLE001 — takvim yoksa/aralık dışıysa ham bar süresi (eski davranış)
+        pass
+    return son.tz_localize(None)
+
+
 def rth_mask(index: pd.DatetimeIndex, bar_minutes: int) -> np.ndarray:
     """Bar [başlangıç, başlangıç+bar_minutes) NYSE normal seansıyla ÖRTÜŞÜYOR mu?
 
@@ -126,8 +158,7 @@ def rth_mask(index: pd.DatetimeIndex, bar_minutes: int) -> np.ndarray:
     if len(index) == 0:
         return np.zeros(0, dtype=bool)
     if _NYSE_CAL is None:
-        import exchange_calendars as xcals
-        _NYSE_CAL = xcals.get_calendar("XNYS")
+        _NYSE_CAL = _nyse_takvimi()
     s = index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
     gun = s.tz_convert("America/New_York").tz_localize(None).normalize()
     sch = _NYSE_CAL.schedule
@@ -240,10 +271,16 @@ class YFinanceProvider(DataProvider):
         # yfinance intraday verisinde sonuncusu yarı-açık olabilir; güvenli yol son barı atmak.
         if interval != "1d" and len(df) > 1:
             from nihai.config import INTERVAL_MINUTES
-            now_local = datetime.now(tz=df.index.tz) if df.index.tz else datetime.now()
-            bar_delta = pd.Timedelta(minutes=INTERVAL_MINUTES.get(interval, 60))
-            if now_local - df.index[-1].to_pydatetime() < bar_delta:
-                df = df.iloc[:-1]
+            if df.index.tz is not None:
+                # Tur-128 (BULGU-128-77): bar seans kapanışında biter (son kısmi saat barı silinmesin).
+                simdi = pd.Timestamp.now(tz="UTC").tz_localize(None)
+                if simdi < bar_bitis_utc(df.index[-1], INTERVAL_MINUTES.get(interval, 60)):
+                    df = df.iloc[:-1]
+            else:
+                now_local = datetime.now()
+                bar_delta = pd.Timedelta(minutes=INTERVAL_MINUTES.get(interval, 60))
+                if now_local - df.index[-1].to_pydatetime() < bar_delta:
+                    df = df.iloc[:-1]
 
         # Tur-90 (BULGU-90-5): sistem sözleşmesi "naive = UTC"dir (Alpaca yolu, `_et_gunu`,
         # `_canon_ts`). yfinance gün-içini ET-tz'li, günlüğü naive TARİH döndürüyordu → yedeğe
@@ -269,15 +306,23 @@ class YFinanceProvider(DataProvider):
             except Exception:
                 tkr._fast_info = None  # son çare: instance cache'ini sıfırla, taze çek
                 info = tkr.fast_info
-            bid = float(getattr(info, "bid", 0) or 0)
-            ask = float(getattr(info, "ask", 0) or 0)
-            last = float(getattr(info, "last_price", 0) or 0)
-            measured = 0 < bid <= ask < float("inf")
-            # yfinance bid/ask sık 0 döner — last'tan sentetik üret.
-            if bid == 0 or ask == 0:
-                if last > 0:
-                    bid = last * 0.999
-                    ask = last * 1.001
+            def _pos_finite(v) -> float:
+                try:
+                    x = float(v)
+                except (TypeError, ValueError):
+                    return 0.0
+                return x if (math.isfinite(x) and x > 0.0) else 0.0
+
+            bid = _pos_finite(getattr(info, "bid", 0))
+            ask = _pos_finite(getattr(info, "ask", 0))
+            last = _pos_finite(getattr(info, "last_price", 0))
+            if last <= 0.0:
+                return None
+            measured = 0 < bid <= ask
+            # yfinance bid/ask sık 0/NaN döner — last'tan sentetik üret.
+            if bid == 0.0 or ask == 0.0:
+                bid = last * 0.999
+                ask = last * 1.001
             return Quote(symbol=symbol, bid=bid, ask=ask, last=last, timestamp=datetime.now(),
                          spread_measured=measured)
         except Exception as e:
@@ -366,6 +411,10 @@ class FailoverProvider(DataProvider):
                     self.secondary_by_symbol[sym] = self.secondary_by_symbol.get(sym, 0) + 1
                     logger.info(f"[failover] secondary ({prov.name}) kullanildi: {sym}.{method_name}")
                 self.last_source = prov.name
+                # Tur-198 (N4): hangi kaynağın servis ettiği ÇERÇEVEYE iliştirilir — `last_source` sağlayıcı geneli ve
+                # iş parçacıkları arası paylaşılır (çözüm havuzu 6 iş parçacığıyla çeker), satır bazında güvenilmez.
+                if isinstance(result, pd.DataFrame):
+                    result.attrs["kaynak"] = prov.name
                 return result
             except Exception as e:
                 logger.warning(f"[failover] {label} {prov.name}.{method_name} fail: {e}")
@@ -410,11 +459,29 @@ class CachingProvider(DataProvider):
         """Boş/başarısız sonuçları cache'leme — yoksa geçici hata TTL boyunca kilitlenir."""
         if val is None:
             return False
+        if isinstance(val, Quote) and (not math.isfinite(val.last) or val.last <= 0.0):
+            return False
         if hasattr(val, "empty"):       # DataFrame
             return not val.empty
         if isinstance(val, dict):       # option chain
             return bool(val)
         return True
+
+    _BUDAMA_ESIGI = 4096
+
+    def _buda(self, now: float) -> None:
+        """Süresi dolmuş girdileri at (kilit ALTINDA çağrılır). Tur-130 (BULGU-130-57): önbellek hiç
+        temizlenmiyordu → 7/24 süreçte her yeni (sembol, aralık, vade) anahtarı sonsuza dek bellekte kalıyordu."""
+        if len(self._cache) < self._BUDAMA_ESIGI:
+            return
+        omur = max(self.ttl, self.quote_ttl)
+        for k in [k for k, v in self._cache.items() if (now - v[0]) >= omur]:
+            del self._cache[k]
+        # Tur-159 (10O-4): tümü tazeyken de _BUDAMA_ESIGI altında tut → en eskileri FIFO/zamana göre at.
+        if len(self._cache) >= self._BUDAMA_ESIGI:
+            n_at = len(self._cache) - self._BUDAMA_ESIGI + 1
+            for k, _ in sorted(self._cache.items(), key=lambda kv: kv[1][0])[:n_at]:
+                del self._cache[k]
 
     def _get(self, key, fn, ttl=None):
         import time as _t
@@ -428,6 +495,7 @@ class CachingProvider(DataProvider):
         val = fn()  # ağ çağrısı kilit dışında
         if eff_ttl > 0 and self._is_cacheable(val):
             with self._lock:
+                self._buda(now)
                 self._cache[key] = (now, val)
         return val
 
@@ -456,13 +524,16 @@ class CachingProvider(DataProvider):
             hit = self._cache.get(key)
             if hit and (now - hit[0]) < self.ttl and hit[2] >= lookback_bars:
                 val = hit[1]
-                return val.tail(lookback_bars) if len(val) > lookback_bars else val
+                return (val.tail(lookback_bars) if len(val) > lookback_bars else val).copy()
         val = self.inner.get_bars(symbol, interval, lookback_bars)
         if self._is_cacheable(val):
+            stored = val.copy()
             with self._lock:
+                self._buda(now)
                 prev = self._cache.get(key)
                 if not (prev and (now - prev[0]) < self.ttl and prev[2] > lookback_bars):
-                    self._cache[key] = (now, val, lookback_bars)
+                    self._cache[key] = (now, stored, lookback_bars)
+            return val
         return val
 
     def get_quote(self, symbol):
@@ -568,7 +639,9 @@ class HubProvider(DataProvider):
                 return df
             df.index = pd.to_datetime(df.index)
             if getattr(df.index, "tz", None) is not None:
-                df.index = df.index.tz_localize(None)
+                # Tur-131 (BULGU-131-Y10): önce UTC'ye çevir — `tz_localize(None)` −04:00 damgayı 4 saat kaydırıyordu
+                # (sözleşme: bar indeksi naive-UTC). UTC damgada bit-denk.
+                df.index = df.index.tz_convert("UTC").tz_localize(None)
             return df
         except Exception as e:
             logger.warning(f"[hub] bars ayrıştırma hatası ({symbol}): {e}")
@@ -605,9 +678,12 @@ class HubProvider(DataProvider):
                 return {}
             calls = pd.read_json(StringIO(d["calls"]), orient="split") if d.get("calls") else pd.DataFrame()
             puts = pd.read_json(StringIO(d["puts"]), orient="split") if d.get("puts") else pd.DataFrame()
-            return {"calls": calls, "puts": puts, "expiry": d.get("expiry"),
-                    "underlying_price": d.get("underlying_price"),
-                    "all_expiries": d.get("all_expiries")}
+            ret = {"calls": calls, "puts": puts, "expiry": d.get("expiry"),
+                   "underlying_price": d.get("underlying_price"),
+                   "all_expiries": d.get("all_expiries")}
+            if d.get("option_source"):
+                ret["option_source"] = d["option_source"]
+            return ret
         except Exception as e:
             logger.warning(f"[hub] options ayrıştırma hatası ({symbol}): {e}")
             return {}

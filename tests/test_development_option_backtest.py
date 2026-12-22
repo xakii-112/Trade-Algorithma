@@ -117,8 +117,12 @@ def test_final_liquidation_zero_bid_and_expiry_guard(engine):
     assert result.option_data["fills"][-1]["reason"] == "BT_END"
     chain.loc[chain.date == bars.index[-1], "bid"] = 0.
     result = run(bars, chain)
-    assert result.trades_count == 0 and result.option_data["open_position"] is not None
+    # Tur-130 (BULGU-130-49): sıfır bid hâlâ dolum kanıtı DEĞİL (pozisyon açık, complete False) ama kayıp artık
+    # son işaretten (0) DEFTERE yazılır — eskiden trades 0 iken özkaynak −%100'ü yansıtıyordu (Σ işlem ≠ özkaynak).
+    assert result.trades_count == 1 and result.option_data["open_position"] is not None
+    assert result.option_data["bt_end_isaret"] == 1
     assert result.final_equity == pytest.approx(10000 - 500 - 2 * sum(OPTION_FEES.values()))
+    assert sum(result.trade_pnls) == pytest.approx(result.final_equity - 10000)
     assert not result.option_data["complete"]  # sıfır bid ölçüm; dolum kanıtı değil
     chain["expiration"] = "2024-02-13"
     chain["bid"] = 2.2

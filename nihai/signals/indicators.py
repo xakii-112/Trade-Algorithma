@@ -15,10 +15,12 @@ gereken yerlerde strategy._rma yeniden kullanılır.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
-from nihai.signals.strategy import _true_range, atr, bollinger_bands, ema, last_valid, macd, note3, rsi, vote
+from nihai.signals.strategy import _true_range, atr, bollinger_bands, ema, macd, note3, rsi, son_bar, vote
 
 
 # ---------------------------------------------------------------------------
@@ -28,9 +30,11 @@ def vwap(df: pd.DataFrame, period: int = 20) -> pd.Series:
     """Rolling VWAP (hacim-ağırlıklı ortalama fiyat). Tipik fiyat (H+L+C)/3 kullanır.
     Anchored session VWAP yerine pencere-tabanlı → her interval'de tutarlı."""
     tp = (df["high"] + df["low"] + df["close"]) / 3.0
-    v = df["volume"].replace(0, np.nan)
+    # Tur-128 (BULGU-128-18): sıfır hacim pencere TOPLAMINDA sıfırdır; eskiden önce NaN'a çevriliyordu → tek
+    # hacimsiz bar `rolling(20)`'yi sonraki 20 bar boyunca NaN yapıyordu. Yalnız toplam sıfırsa tanımsız (cmf deseni).
+    v = df["volume"].fillna(0.0)
     pv = (tp * v).rolling(period).sum()
-    vol = v.rolling(period).sum()
+    vol = v.rolling(period).sum().replace(0, np.nan)
     return pv / vol
 
 
@@ -63,8 +67,9 @@ def cmf(df: pd.DataFrame, period: int = 20) -> pd.Series:
     """Chaikin Money Flow — bar-içi kapanış konumu × hacim. +: birikim, -: dağıtım."""
     rng = (df["high"] - df["low"]).replace(0, np.nan)
     mfm = ((df["close"] - df["low"]) - (df["high"] - df["close"])) / rng
-    mfv = mfm.fillna(0.0) * df["volume"].fillna(0.0)
-    return mfv.rolling(period).sum() / df["volume"].rolling(period).sum().replace(0, np.nan)
+    vol = df["volume"].fillna(0.0)
+    mfv = mfm.fillna(0.0) * vol
+    return mfv.rolling(period).sum() / vol.rolling(period).sum().replace(0, np.nan)
 
 
 # ---------------------------------------------------------------------------
@@ -89,11 +94,22 @@ def stoch_rsi(series: pd.Series, period: int = 14, k: int = 3, d: int = 3) -> tu
 
 
 def cci(df: pd.DataFrame, period: int = 20) -> pd.Series:
-    """Commodity Channel Index. >+100 güçlü yukarı, <-100 güçlü aşağı momentum."""
+    """Commodity Channel Index. >+100 güçlü yukarı, <-100 güçlü aşağı momentum.
+
+    Lambert tanımı: CCI_t = (TP_t − MA_t) / (0,015 · MD_t),  MD_t = (1/N) Σ_k |TP_{t−k} − MA_t| — sapma
+    pencerenin KENDİ ortalamasına göre. Tur-127 (BULGU-127-11): eski `(tp − ma).abs().rolling(N).mean()`
+    her geçmiş noktayı O GÜNÜN ortalamasına göre ölçüyordu → doğrusal trendde 66,67 (doğrusu 126,67;
+    1,90× eksik, ±100 eşiklerini kaçırıyor) ve ısınma 2N−1 bar. Şimdi ısınma N bar."""
     tp = (df["high"] + df["low"] + df["close"]) / 3.0
     ma = tp.rolling(period).mean()
-    md = (tp - ma).abs().rolling(period).mean()
-    return (tp - ma) / (0.015 * md.replace(0, np.nan))
+    arr = tp.to_numpy(dtype=float)
+    md = np.full(arr.size, np.nan)
+    if period >= 1 and arr.size >= period:
+        win = np.lib.stride_tricks.sliding_window_view(arr, period)
+        with np.errstate(invalid="ignore"):
+            md[period - 1:] = np.abs(win - win.mean(axis=1)[:, None]).mean(axis=1)
+    md_s = pd.Series(md, index=tp.index)
+    return (tp - ma) / (0.015 * md_s.replace(0, np.nan))
 
 
 def williams_r(df: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -105,7 +121,7 @@ def williams_r(df: pd.DataFrame, period: int = 14) -> pd.Series:
 
 def roc(series: pd.Series, period: int = 12) -> pd.Series:
     """Rate of Change (%) — period bar önceye göre fiyat değişimi."""
-    return (series / series.shift(period) - 1.0) * 100.0
+    return (series / series.shift(period).replace(0, np.nan) - 1.0) * 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -141,8 +157,9 @@ def supertrend(df: pd.DataFrame, period: int = 10, mult: float = 3.0) -> tuple[p
     # yapar; IEEE'de `x != x` AYNI testtir ve saf Python karşılaştırmasıdır. Ayrıca dizi
     # elemanları yerel değişkene alınır (tekrar indeksleme yok). Aritmetik DEĞİŞMEZ.
     for i in range(1, n):
-        ub_i, lb_i = ub[i], lb[i]
-        if ub_i != ub_i or lb_i != lb_i:
+        ub_i, lb_i, close_i = ub[i], lb[i], close[i]
+        # Tur-200 (17Y-10a): tek NaN kapanış `nan >= cur_lb` False üretip yükselen trendi kalıcı -1'e çeviriyordu.
+        if not (math.isfinite(ub_i) and math.isfinite(lb_i) and math.isfinite(close_i)):
             continue
         prev_ub, prev_lb, prev_close = f_ub[i - 1], f_lb[i - 1], close[i - 1]
         # İlk geçerli bantta önceki "final band" NaN'dir → temel bantla seedle
@@ -156,7 +173,6 @@ def supertrend(df: pd.DataFrame, period: int = 10, mult: float = 3.0) -> tuple[p
         else:
             f_lb[i] = cur_lb = lb_i if (lb_i > prev_lb or prev_close < prev_lb) else prev_lb
         prev = st[i - 1]
-        close_i = close[i]
         if prev != prev:
             dir_i = 1.0 if close_i > cur_ub else -1.0
         elif prev == prev_ub:
@@ -171,46 +187,61 @@ def supertrend(df: pd.DataFrame, period: int = 10, mult: float = 3.0) -> tuple[p
             # sıfır bilgiden trend YÖNÜ. NaN = "yön yok"; `vote()` bunu 0'a çevirir.
             # ATR>0 olan her veride bu dal HİÇ çalışmaz → mevcut ölçümlerde bit-denk.
             dir_[i] = dir_i = np.nan
+            st[i] = np.nan
+            continue
         st[i] = cur_lb if dir_i > 0 else cur_ub
     return pd.Series(st, index=df.index), pd.Series(dir_, index=df.index)
 
 
 def parabolic_sar(df: pd.DataFrame, af_step: float = 0.02, af_max: float = 0.2) -> pd.Series:
     """Parabolic SAR — trend takip / dur-ve-tersine-dön noktaları."""
-    high = df["high"].to_numpy()
-    low = df["low"].to_numpy()
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
     n = len(df)
     sar = np.full(n, np.nan)
     if n < 2:
         return pd.Series(sar, index=df.index)
+    valid = np.isfinite(high) & np.isfinite(low)
+    idx_valid = np.flatnonzero(valid)
+    if idx_valid.size < 2:
+        return pd.Series(sar, index=df.index)
+    start = int(idx_valid[0])
     up = True
     af = af_step
-    ep = high[0]
-    sar[0] = low[0]
-    for i in range(1, n):
-        prev = sar[i - 1]
+    ep = float(high[start])
+    sar[start] = float(low[start])
+    prev_ok = start
+    prev2_ok = start
+    for i in range(start + 1, n):
+        if not (math.isfinite(high[i]) and math.isfinite(low[i])):
+            continue
+        prev = sar[prev_ok]
         cur = prev + af * (ep - prev)
         if up:
-            cur = min(cur, low[i - 1], low[max(i - 2, 0)])
+            cur = min(cur, low[prev_ok], low[prev2_ok])
             if low[i] < cur:                       # trend döndü → aşağı
                 up = False
-                cur = ep
+                # Wilder/TA-Lib: dönüş barında SAR = önceki EP, ama bu barın ve bir öncekinin
+                # tepesinin ALTINDA kalamaz (dış barda SAR barın içinden geçiyordu — Tur-127).
+                cur = max(ep, high[prev_ok], high[i])
                 ep = low[i]
                 af = af_step
             elif high[i] > ep:
                 ep = high[i]
                 af = min(af + af_step, af_max)
         else:
-            cur = max(cur, high[i - 1], high[max(i - 2, 0)])
+            cur = max(cur, high[prev_ok], high[prev2_ok])
             if high[i] > cur:                      # trend döndü → yukarı
                 up = True
-                cur = ep
+                cur = min(ep, low[prev_ok], low[i])  # simetrik kıskaç (Tur-127)
                 ep = high[i]
                 af = af_step
             elif low[i] < ep:
                 ep = low[i]
                 af = min(af + af_step, af_max)
         sar[i] = cur
+        prev2_ok = prev_ok
+        prev_ok = i
     return pd.Series(sar, index=df.index)
 
 
@@ -233,7 +264,13 @@ def heikin_ashi(df: pd.DataFrame) -> pd.DataFrame:
     if n:
         ha_open[0] = (o[0] + c[0]) / 2.0
         for i in range(1, n):
-            ha_open[i] = (ha_open[i - 1] + ha_close[i - 1]) / 2.0
+            # Tur-166 (12Y-16): özyineleme tek bir NaN barda (ör. ilk bar ya da veri boşluğu) KİLİTLENİYORDU —
+            # NaN sonraki her ha_open'a taşınıp serinin tamamı NaN kalıyordu. Önceki değer sonlu değilse o barın
+            # kendi (O+C)/2'siyle yeniden tohumlanır (ilk barın tohum kuralıyla aynı).
+            if np.isfinite(ha_open[i - 1]) and np.isfinite(ha_close[i - 1]):
+                ha_open[i] = (ha_open[i - 1] + ha_close[i - 1]) / 2.0
+            else:
+                ha_open[i] = (o[i] + c[i]) / 2.0
     ha_high = np.maximum.reduce([h, ha_open, ha_close])
     ha_low = np.minimum.reduce([l, ha_open, ha_close])
     return pd.DataFrame(
@@ -242,19 +279,59 @@ def heikin_ashi(df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _son_tamam_seans_hlc(df: pd.DataFrame) -> tuple[float, float, float] | None:
+    """Tarih indeksli seride en son TAMAMLANMIŞ seansın (yüksek, düşük, kapanış)'ı; yoksa None.
+
+    Gün içi seri NYSE gününe (`market_calendar._bar_gunu`) göre günlük H/L/C'ye toplanır; günlük seri olduğu gibi alınır.
+    İkisinde de oluşmakta olan gün kanonik `kapanmis_gunluk` kuralıyla atılır (seans içi ve seans öncesi bugün →
+    tamamlanmamış; kapanıştan sonra bugün tamamlanmıştır)."""
+    from nihai.data.market_calendar import _bar_gunu, kapanmis_gunluk
+    from nihai.data.market_structure import _gun_ici_mi
+    if _gun_ici_mi(df):
+        gun = pd.Series([_bar_gunu(t) for t in df.index], index=df.index)
+        ok = gun.notna()
+        if not ok.any():
+            return None
+        g = df[ok].groupby(gun[ok].to_numpy()).agg(high=("high", "max"), low=("low", "min"), close=("close", "last"))
+        g.index = pd.DatetimeIndex(pd.to_datetime(list(g.index)))
+    else:
+        g = df
+    g = kapanmis_gunluk(g)
+    if g is None or len(g) == 0:
+        return None
+    son = g.iloc[-1]
+    return float(son["high"]), float(son["low"]), float(son["close"])
+
+
 def pivot_points(df: pd.DataFrame) -> dict:
-    """Klasik pivot noktaları (son KAPANMIŞ bara göre): destek/direnç seviyeleri.
-    'Olması gereken fiyat' referansı olarak hedef/stop seçimine yardımcı."""
-    if len(df) < 2:
+    """Klasik (floor-trader) pivot noktaları: en son TAMAMLANMIŞ seansın H/L/C'sinden destek/direnç seviyeleri.
+
+    Tur-179 (BULGU-179-1): eskiden `iloc[-1]` — son BAR — alınıyordu. Günlük aralıkta sağlayıcı seans içinde bugünün
+    YARIM barını ekler (Tur-106) → pivot bugünün oluşmakta olan barından türüyor, fiyatla birlikte kayıyor ve destek/direnç
+    anlamını yitiriyordu (hisse detayı "VWAP / Pivot" kartı); gün içi aralıkta ise son 1h/5m barının "pivotu" basılıyordu.
+    Klasik tanım önceki tam seansın H/L/C'sidir. Tarih indeksli seride bu kullanılır (tamamlanmış seans yoksa {} — ölçülemedi);
+    tarih indeksi olmayan seride son satır (eski sözleşme)."""
+    if df is None or len(df) < 2:
         return {}
-    h, l, c = float(df["high"].iloc[-1]), float(df["low"].iloc[-1]), float(df["close"].iloc[-1])
-    p = (h + l + c) / 3.0
-    return {
+    if isinstance(df.index, pd.DatetimeIndex):
+        hlc = _son_tamam_seans_hlc(df)
+        if hlc is None:
+            return {}
+        h, l, c = hlc
+    else:
+        h, l, c = float(df["high"].iloc[-1]), float(df["low"].iloc[-1]), float(df["close"].iloc[-1])
+    if not (math.isfinite(h) and math.isfinite(l) and math.isfinite(c)):
+        return {}
+    p = h / 3.0 + l / 3.0 + c / 3.0
+    out = {
         "pivot": round(p, 2),
-        "r1": round(2 * p - l, 2), "s1": round(2 * p - h, 2),
+        "r1": round(2.0 * p - l, 2), "s1": round(2.0 * p - h, 2),
         "r2": round(p + (h - l), 2), "s2": round(p - (h - l), 2),
-        "r3": round(h + 2 * (p - l), 2), "s3": round(l - 2 * (h - p), 2),
+        "r3": round(h + 2.0 * (p - l), 2), "s3": round(l - 2.0 * (h - p), 2),
     }
+    if not all(math.isfinite(v) for v in out.values()):
+        return {}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +344,7 @@ def dmi(df: pd.DataFrame, period: int = 14) -> tuple[pd.Series, pd.Series]:
     dn_move = (-l.diff()).fillna(0.0)
     plus_dm = pd.Series(np.where((up_move > dn_move) & (up_move > 0), up_move, 0.0), index=df.index)
     minus_dm = pd.Series(np.where((dn_move > up_move) & (dn_move > 0), dn_move, 0.0), index=df.index)
-    tr = _true_range(df).ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    tr = _true_range(df).ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean().replace(0, np.nan)
     plus_di = 100 * plus_dm.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean() / tr
     minus_di = 100 * minus_dm.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean() / tr
     return plus_di, minus_di
@@ -294,6 +371,10 @@ def aroon(df: pd.DataFrame, period: int = 25) -> tuple[pd.Series, pd.Series]:
 
 
 def _aroon_pair(high: pd.Series, low: pd.Series, period: int) -> tuple[pd.Series, pd.Series]:
+    if isinstance(period, bool) or not isinstance(period, int) or period < 1:
+        nan_s = np.full(len(high), np.nan)
+        return (pd.Series(nan_s.copy(), index=high.index, name=high.name),
+                pd.Series(nan_s, index=low.index, name=low.name))
     p1 = period + 1
     hv, lv = high.to_numpy(dtype=float), low.to_numpy(dtype=float)
     up = np.full(hv.size, np.nan)
@@ -304,8 +385,11 @@ def _aroon_pair(high: pd.Series, low: pd.Series, period: int) -> tuple[pd.Series
         gecerli_h = np.isfinite(wh).all(axis=1)
         gecerli_l = np.isfinite(wl).all(axis=1)
         up_t, dn_t = up[period:], dn[period:]
-        up_t[gecerli_h] = 100.0 * np.argmax(wh[gecerli_h], axis=1) / period
-        dn_t[gecerli_l] = 100.0 * np.argmin(wl[gecerli_l], axis=1) / period
+        # Tur-128 (BULGU-128-19): Aroon EN SON zirveden/dipten bu yana geçen bar sayısıdır; eşitlikte (ikili tepe)
+        # `argmax` EN ESKİ barı seçip yönü tersine çeviriyordu (bugün eşitlenen zirve Up=0). Ters pencerede argmax =
+        # en yeni eşitlik (TA-Lib / pandas-ta ile aynı). Eşitliksiz pencerede değer BİREBİR aynı.
+        up_t[gecerli_h] = 100.0 * (period - np.argmax(wh[gecerli_h][:, ::-1], axis=1)) / period
+        dn_t[gecerli_l] = 100.0 * (period - np.argmin(wl[gecerli_l][:, ::-1], axis=1)) / period
     return (pd.Series(up, index=high.index, name=high.name),
             pd.Series(dn, index=low.index, name=low.name))
 
@@ -346,10 +430,11 @@ def ultimate_oscillator(df: pd.DataFrame, s: int = 7, m: int = 14, lng: int = 28
     min_lc = np.fmin(l, prev_c)
     bp = pd.Series(c - min_lc, index=df.index)
     tr = pd.Series(np.fmax(h, prev_c) - min_lc, index=df.index)
-    tr = tr.replace(0, np.nan)
-    a1 = bp.rolling(s).sum() / tr.rolling(s).sum()
-    a2 = bp.rolling(m).sum() / tr.rolling(m).sum()
-    a3 = bp.rolling(lng).sum() / tr.rolling(lng).sum()
+    # Tur-128 (BULGU-128-18): sıfır TR (düz bar) yalnız pencere TOPLAMI sıfırsa tanımsız; eskiden bar düzeyinde
+    # NaN'a çevrilip 28 bar boyunca osilatörü siliyordu.
+    a1 = bp.rolling(s).sum() / tr.rolling(s).sum().replace(0, np.nan)
+    a2 = bp.rolling(m).sum() / tr.rolling(m).sum().replace(0, np.nan)
+    a3 = bp.rolling(lng).sum() / tr.rolling(lng).sum().replace(0, np.nan)
     return 100 * (4 * a1 + 2 * a2 + a3) / 7.0
 
 
@@ -371,13 +456,17 @@ def elder_ray(df: pd.DataFrame, period: int = 13) -> tuple[pd.Series, pd.Series]
 # Konsensüs paneli — tüm göstergeleri tek skora indirger
 # ---------------------------------------------------------------------------
 def _last(s: pd.Series) -> float:
-    # Tur-43: gövde `strategy.last_valid`e indi (tek kaynak) — değer birebir aynı.
-    return last_valid(s)
+    return son_bar(s)            # Tur-203: son barda tanımsız gösterge oy vermez (eskiden `last_valid`)
 
 
 def _entry(name: str, value: float, signal: int, note: str) -> dict:
     """signal: +1 bullish, -1 bearish, 0 neutral/na."""
-    safe = None if (value is None or (isinstance(value, float) and np.isnan(value))) else round(value, 4)
+    # Tur-166 (12Y-16): yalnız Python float NaN yakalanıyordu — ±inf ve np.float32 NaN JSON'a geçersiz değer olarak
+    # sızıyordu (pano yanıtı NaN/Infinity ile bozulur). Sonlu olmayan gösterge değeri ölçüm değildir → None.
+    if value is None or (isinstance(value, (int, float, np.floating)) and not math.isfinite(float(value))):
+        safe = None
+    else:
+        safe = round(float(value), 4) if isinstance(value, np.floating) else round(value, 4)
     return {"name": name, "value": safe, "signal": signal, "note": note}
 
 
@@ -402,8 +491,22 @@ def indicator_panel(df: pd.DataFrame, live_price: float | None = None) -> dict:
         return {"rows": rows, "consensus_score": 0.0, "consensus": "VERİ_YOK",
                 "bull": 0, "bear": 0, "neutral": 0, "pivots": {}}
 
+    gecerli = np.flatnonzero(df["close"].notna().to_numpy())
+    if gecerli.size and gecerli[-1] < len(df) - 1:       # kapanışı NaN olan son bar(lar) ölçüm değildir → son geçerli bar
+        df = df.iloc[:gecerli[-1] + 1]
     c = df["close"]
-    price = float(live_price) if (live_price and live_price > 0) else float(c.iloc[-1])
+    # Tur-166 (12Y-16): `live_price and live_price > 0` +inf'i ve True'yu (1.0 fiyat) geçiriyordu; inf fiyat bütün
+    # "fiyat vs seviye" oylarını tek yöne kilitler. Yalnız sonlu pozitif canlı fiyat kullanılır; yoksa son GEÇERLİ
+    # kapanış (son bar NaN olsa da).
+    lp: float | None = None
+    if live_price is not None and not isinstance(live_price, bool):
+        try:
+            lp = float(live_price)
+        except (TypeError, ValueError):
+            lp = None
+        if lp is not None and not (math.isfinite(lp) and lp > 0.0):
+            lp = None
+    price = lp if lp is not None else _last(c)
 
     # --- Trend
     st_line, st_dir = supertrend(df)
@@ -494,7 +597,7 @@ def indicator_panel(df: pd.DataFrame, live_price: float | None = None) -> dict:
                        _note3(cmf_sig, "Birikim (+)", "Dağıtım (-)", "Net akış yok")))
 
     obv_s = obv(df)
-    obv_slope = _last(obv_s) - (float(obv_s.iloc[-10]) if len(obv_s) >= 10 else _last(obv_s))
+    obv_slope = _last(obv_s) - (float(obv_s.iloc[-11]) if len(obv_s) >= 11 else _last(obv_s))
     obv_sig = vote(obv_slope)
     rows.append(_entry("OBV eğimi (10 bar)", obv_slope, obv_sig,
                        _note3(obv_sig, "Hacim akışı yukarı", "Hacim akışı aşağı", "Hacim akışı yatay")))

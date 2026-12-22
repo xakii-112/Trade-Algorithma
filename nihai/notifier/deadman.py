@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -55,6 +56,9 @@ _WATCHED: tuple[tuple[str, str, int], ...] = (
 # Ölçüldü: 2026-09-21/22 uykusu iki tetiği birden kaçırdı, hafıza ~28 sa sessizce bayat kaldı.
 _DAILY: tuple[tuple[str, str, int], ...] = (
     ("ai_learning_state", "ai_learning_state.json", 26 * 60),
+    # Tur-203 (BULGU-203-19): öğrenme durumu görevin ORTASINDA yazılır; özet SON adımlardandır → görev yarıda ölürse yalnız
+    # bu dosya bayatlar (20-22 Aralık koşusu böyle öldü ve alarm çıkmadı).
+    ("daily_summary", "daily_summary_last.txt", 26 * 60),
 )
 
 
@@ -83,6 +87,18 @@ def _proje_kapali(log_dir: Path | None = None) -> bool:
         return False
 
 
+def _seans_acilisindan_dk() -> float | None:
+    """Bugünkü seansın açılışından bu yana geçen dakika; seans yoksa/okunamazsa None."""
+    try:
+        from nihai.data.market_calendar import NYSE, now_et
+        an = now_et()
+        sched = NYSE.schedule.loc[an.date().isoformat()]
+        acilis = sched["open"].to_pydatetime()
+        return max(0.0, (an - acilis.astimezone(an.tzinfo)).total_seconds() / 60.0)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _market_open() -> bool | None:
     """Seans açık mı? Takvim okunamazsa None — 'bilinmiyor' alarm gerekçesi değildir."""
     try:
@@ -99,24 +115,33 @@ def check(*, grace_min: float = 0.0, data_dir: Path | None = None,
     Dönen sözlük:
       market_open : True/False/None (None = takvim okunamadı)
       files       : {ad: {"age_min": float|None, "limit_min": int, "stale": bool|None}}
-      stale       : bayat olan dosya adları (seans KAPALIYKEN yalnız `_DAILY` girebilir)
-      verdict     : "SAGLIKLI" | "BAYAT" | "SEANS_KAPALI" | "PROJE_KAPALI" | "BILINMIYOR"
+      stale       : bayat olan dosya adları (seans ya da proje KAPALIYKEN yalnız `_DAILY` girebilir — Tur-112)
+      verdict     : "SAGLIKLI" | "BAYAT" | "SEANS_KAPALI" | "PROJE_KAPALI" | "BILINMIYOR" | "KANIT_YOK"
+                    | "EKSIK_KANIT" (canlı ya da günlük kanıt dosyası yok — yerel alarm DEĞİL, dış ping de YOK; Tur-131)
 
     `stale` üç durumlu: True (bayat), False (taze), **None (dosya yok = ölçüm yok)**.
     Dosyanın yokluğu bayatlık DEĞİLDİR — henüz hiç koşmamış bir kurulumu "öldü" diye
     raporlamak yanlış alarmdır (Tur-31)."""
+    if not (isinstance(grace_min, (int, float)) and not isinstance(grace_min, bool)
+            and math.isfinite(grace_min) and grace_min >= 0):
+        grace_min = 0.0
     root = Path(data_dir) if data_dir else DATA_DIR
     kapali = _proje_kapali(log_dir)
     mo = _market_open()
     files: dict[str, dict] = {}
     stale: list[str] = []
+    # Tur-130 (BULGU-130-23): `grace_min` dosya yaşına ekleniyordu; 09:30 açılışında dünden kalan ~1.050 dk'lık
+    # dosyalar ilk tura dek her sabah yanlış BAYAT alarmı veriyordu. Seans içi bayatlık SEANS AÇILIŞINDAN beri
+    # geçen süreyle sınırlanır: açılıştan (eşik + tolerans) dk geçmeden canlı dosya bayat sayılmaz.
+    acilistan = _seans_acilisindan_dk() if mo is True else None
     for name, fn, limit in _WATCHED:
         age = _age_minutes(root / fn)
         is_stale: bool | None
         if age is None:
             is_stale = None
         else:
-            is_stale = age > (limit + grace_min)
+            etkin = min(age, acilistan) if acilistan is not None else age
+            is_stale = etkin > (limit + grace_min)
         files[name] = {"age_min": age, "limit_min": limit, "stale": is_stale}
         # BULGU-61-8: bilerek kapatılmış projede bayatlık BEKLENEN durumdur, alarm DEĞİL.
         # Tazelik ÖLÇÜMÜ yine de raporlanır (bilgi gizlenmez, yalnız alarma dönüşmez).
@@ -126,24 +151,47 @@ def check(*, grace_min: float = 0.0, data_dir: Path | None = None,
         age = _age_minutes(root / fn)
         is_stale = None if age is None else age > limit
         files[name] = {"age_min": age, "limit_min": limit, "stale": is_stale}
-        if is_stale and not kapali:
+        # Tur-112 (BULGU-112-1): günlük kanıtı GECE GÖREVİ yazar ve o görev `project.stopped`'a BAKMAZ (proje
+        # kapalıyken de 12:00/23:30'da koşar). Bayrak yalnız CANLI servisleri durdurur; gece görevinin ölümü
+        # beklenen durum DEĞİLDİR. Eskiden burada da bastırılıyordu: 2-5 Kas boyunca tek gece koşusu bitmedi
+        # (Modern Standby askıya alma + 4 sa süre sınırı), öğrenme durumu 4.448 dk bayattı, verdikt "PROJE_KAPALI".
+        if is_stale:
             stale.append(name)
-    if kapali:
-        verdict = "PROJE_KAPALI"
-    elif stale:
+    # Tur-130 (BULGU-130-23, Gemini 3. denetim): seans açıkken izlenen canlı dosyaların HİÇBİRİ yoksa (data/ boş,
+    # silinmiş, erişilemez) eskiden `stale=[]` kalıp SAGLIKLI dönüyor ve `--ping` SIFIR kanıtla dış servise "hayattayım"
+    # diyordu. Hiç kanıt yok → KANIT_YOK; bir kısmı yok → EKSIK_KANIT. İkisi de yerel ALARM DEĞİLDİR (Tur-31/59: dosya
+    # yokluğu bayatlık değildir — hiç koşmamış kurulum) ama SAGLIKLI da değildir → dış ping GİTMEZ; ölü-adam servisi
+    # ping'in yokluğundan kendisi uyarır (doğru semantik).
+    canli_eksik = [n for n, _fn, _l in _WATCHED if files[n]["age_min"] is None]
+    # Tur-131 (BULGU-131-B19, Gemini 4. denetim): günlük kanıt (_DAILY) dosyası YOKKEN check() SAGLIKLI dönüp CLI
+    # `--ping` dış servise "hayattayım" diyordu; pano ucu (`/api/system/deadman/ping`) aynı durumda ping'i reddediyordu.
+    # Tek hüküm: eksik günlük kanıt da EKSIK_KANIT'tır (yerel alarm DEĞİL — Tur-31/59).
+    gunluk_eksik = [n for n, _fn, _l in _DAILY if files[n]["age_min"] is None]
+    if stale:
         verdict = "BAYAT"
+    elif kapali:
+        verdict = "PROJE_KAPALI"
     elif mo is None:
         verdict = "BILINMIYOR"
     elif mo is False:
         verdict = "SEANS_KAPALI"
+    elif len(canli_eksik) == len(_WATCHED):
+        verdict = "KANIT_YOK"
+    elif canli_eksik or gunluk_eksik:
+        verdict = "EKSIK_KANIT"
     else:
-        verdict = "BAYAT" if stale else "SAGLIKLI"
+        verdict = "SAGLIKLI"
     return {"market_open": mo, "project_stopped": kapali, "files": files,
             "stale": stale, "verdict": verdict}
 
 
 def _snitch(url: str, timeout: float = 10.0) -> bool:
     """Dış 'hâlâ hayattayım' ping'i. Başarısızlık SESSİZ değildir ama AKIŞI BOZMAZ."""
+    from urllib.parse import urlparse
+    u = urlparse(url or "")
+    if u.scheme not in ("http", "https") or not u.netloc:
+        print("[deadman] snitch URL şeması geçersiz (http/https gerekli)", file=sys.stderr)
+        return False
     try:
         import requests
         requests.get(url, timeout=timeout).raise_for_status()
@@ -151,6 +199,17 @@ def _snitch(url: str, timeout: float = 10.0) -> bool:
     except Exception as e:                                        # noqa: BLE001
         print(f"[deadman] snitch ping başarısız: {type(e).__name__}", file=sys.stderr)
         return False
+
+
+def _env_grace(varsayilan: float = 5.0) -> float:
+    raw = os.getenv("DEADMAN_GRACE_MIN")
+    if raw is None or not raw.strip():
+        return varsayilan
+    try:
+        v = float(raw.strip())
+    except ValueError:
+        return varsayilan
+    return v if (math.isfinite(v) and v >= 0.0) else varsayilan
 
 
 def format_report(res: dict) -> str:
@@ -166,12 +225,29 @@ def format_report(res: dict) -> str:
     return "\n".join(lines)
 
 
+def alarm_metni(res: dict) -> str:
+    """BAYAT verdiktinin tek satırlık uyarısı. Yalnız günlük kanıt bayatsa sorun canlı akış değil GECE GÖREVİDİR
+    (Tur-112): metin onu adlandırır — "tahmin defteri birikmiyor" demek proje kapalıyken yanlış olurdu."""
+    def _yas_txt(ad: str) -> str:
+        age = res["files"].get(ad, {}).get("age_min")
+        if isinstance(age, (int, float)) and not isinstance(age, bool) and math.isfinite(float(age)):
+            return f"{ad}={float(age):.0f}dk"
+        return f"{ad}=?"
+
+    detay = ", ".join(_yas_txt(n) for n in res["stale"])
+    gunluk = {ad for ad, _, _ in _DAILY}
+    if res["stale"] and set(res["stale"]) <= gunluk:
+        return (f"Gece görevi tamamlanmıyor: {detay}. Öğrenme durumu, kalibrasyon ve günlük özet tazelenmiyor "
+                "(logs/forward-harness.log: 'BITTI' satırı var mı?).")
+    return f"Kanıt akışı DURDU: {detay}. Tahmin defteri ve Bayesyen öğrenme birikmiyor."
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Canlı kanıt akışı durdu mu? (ölü adam anahtarı)")
     ap.add_argument("--send", action="store_true", help="bayatsa Telegram uyarısı gönder")
     ap.add_argument("--ping", action="store_true",
                     help="SAĞLIKLIYSA DEADMAN_SNITCH_URL'e GET at (dış ölü-adam servisi)")
-    ap.add_argument("--grace", type=float, default=float(os.getenv("DEADMAN_GRACE_MIN", "5")),
+    ap.add_argument("--grace", type=float, default=_env_grace(5.0),
                     help="seans açılışından/eşikten sonra ek tolerans (dk)")
     args = ap.parse_args()
 
@@ -180,11 +256,9 @@ def main() -> None:
 
     if res["verdict"] == "BAYAT" and args.send:
         from nihai.notifier import telegram_bot
-        detay = ", ".join(
-            f"{n}={res['files'][n]['age_min']:.0f}dk" for n in res["stale"])
-        telegram_bot.notify_alert(
-            "KRITIK", f"Kanıt akışı DURDU: {detay}. "
-                      "Tahmin defteri ve Bayesyen öğrenme birikmiyor.")
+        # Tur-128 (BULGU-128-66): eşzamanlı — iki satır sonra `sys.exit` süreci öldürüyor, daemon thread'deki istek
+        # tamamlanmıyordu (kritik alarm hiç gitmiyordu).
+        telegram_bot.notify_alert("KRITIK", alarm_metni(res), bekle=True)
     if res["verdict"] == "SAGLIKLI" and args.ping:
         url = (os.getenv("DEADMAN_SNITCH_URL") or "").strip()
         if url:

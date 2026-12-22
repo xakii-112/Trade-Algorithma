@@ -84,21 +84,25 @@ def test_ters_kalibrasyon_terfi_etmez():
 def test_kayma_artefakti_terfi_etmez():
     """Uplift ortak referansta işaret değiştirirse etiket SLIP_ARTIFACT.
 
-    Kurgu: ileri fiyat HER satırda bar kapanışının aynı oranda üstünde (yani gerçek
+    Kurgu: ileri fiyat HER satırda bar kapanışının aynı günlük oranda üstünde (yani gerçek
     yön becerisi SABİT), ama 'uyuşmaz' satırlarda giriş baskısı kovalanmış → satırın
     KENDİ referansından ölçülen getiri düşük. Kural bilgi taşımıyor, yalnız böleni
     ayırıyor; kapı bunu yakalamalı."""
+    rnd = random.Random(11)
     rows = []
     for g in _gunler(24):
+        # Tur-161 (11Y-1): tam sabit 0.20/-0.2985 yerine gerçekçi günlük varyans; rastgele IEEE
+        # artığına değil gerçek küme-dayanıklı SE'ye dayanır (ortak bar referansında fark yine 0).
+        ret_bar = 0.20 + rnd.uniform(-0.08, 0.08)
         for k in range(6):
             # uyuşan: giriş = bar kapanışı → kayma yok
-            rows.append(_row(sym=f"S{k}", day=g, ret=+0.20, price=100.0, bar_close=100.0,
+            rows.append(_row(sym=f"S{k}", day=g, ret=ret_bar, price=100.0, bar_close=100.0,
                              dir_bar="+", conf_bar=0.5))
         # uyuşmaz: giriş bar kapanışının %0,5 üstünde (kovalanmış); AYNI ileri fiyat
         r = _row(sym="S9", day=g, ret=-0.30, price=100.5, bar_close=100.0,
                  dir_bar="-", conf_bar=0.5)
-        # ileri fiyat: bar kapanışından +%0,20 (uyuşanlarla AYNI yön becerisi)
-        r["fwd_price"] = f"{100.0 * 1.002:.6f}"
+        # ileri fiyat: bar kapanışından +ret_bar% (uyuşanlarla AYNI yön becerisi)
+        r["fwd_price"] = f"{100.0 * (1.0 + ret_bar / 100.0):.6f}"
         r["fwd_ret_pct"] = f"{(float(r['fwd_price']) / 100.5 - 1.0) * 100.0:.6f}"
         rows.append(r)
     res = _yuzey(sp.run(rows, min_side=20), "dir_bar_agree")

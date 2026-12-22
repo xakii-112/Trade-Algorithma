@@ -35,10 +35,15 @@ Uçlar:
 from __future__ import annotations
 
 import math
+import re
+import threading
+from datetime import date
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from loguru import logger
 from pydantic import BaseModel, Field, FiniteFloat
 
@@ -68,6 +73,17 @@ def _f(v: Any, nd: int = 6) -> float | None:
     except (TypeError, ValueError):
         return None
     return round(x, nd) if math.isfinite(x) else None
+
+
+_SEMBOL_GUVENLI = re.compile(r"[A-Z0-9.^=/\-]{1,15}")
+
+
+def _sembol_hatasi(symbol: Any) -> dict | None:
+    """Tur-203 (BULGU-203-42): tek sembollü uçlar sembolü doğrulamadan yanıta ve hata metnine taşıyordu; çoklu sembol ucu
+    (`_symbol_panel`) Tur-135'ten beri kapılıydı. Biçim bozuksa `_fail`, değilse None. `/` ve `=` kripto/vadeli içindir."""
+    if _SEMBOL_GUVENLI.fullmatch(str(symbol or "").upper().strip()):
+        return None
+    return _fail("Geçersiz sembol (A-Z, 0-9, . ^ - = / ; en çok 15 karakter).")
 
 
 def _arr(a: Any, nd: int = 6) -> list[float | None]:
@@ -101,22 +117,77 @@ def _ppy(interval: str) -> int:
     return int(_periods_per_year(interval))
 
 
-def _ohlc(symbol: str, interval: str, lookback: int) -> dict | None:
-    """Sağlayıcıdan bar çek → {'dates','open','high','low','close','volume'} (np dizileri).
-    Veri yoksa/alınamazsa None — çağıran uç bunu `reason` ile bildirir."""
-    lb = max(_MIN_LOOKBACK, min(int(lookback), _MAX_LOOKBACK))
+def _kapanmis(df, interval: str):
+    """Günlük aralıkta seans AÇIKKEN oluşmakta olan bugünkü barı at (Tur-124, BULGU-124-1).
+
+    Sağlayıcı 1d'de bugünün yarım barını bilerek ekler (Tur-106); gün içi aralıklarda oluşan bar zaten
+    sağlayıcıda dışlanır (Madde 3). Yarım gün getirisi/aralığı tam gün sayılırsa VaR, GARCH, oynaklık
+    tahmincileri ve rejim modeli kısmi bir gözlemle beslenir. Canlı tarama ve Tur-122 plan/aile uçlarıyla AYNI
+    kural (`market_calendar.kapanmis_gunluk`). Kapanış sonrası bugünün barı kapanmıştır, korunur."""
+    if interval != "1d" or df is None or getattr(df, "empty", True):
+        return df
+    from nihai.data.market_calendar import kapanmis_gunluk
     try:
-        df = _provider().get_bars(symbol.upper().strip(), interval, lb)
+        return kapanmis_gunluk(df)
+    except Exception:  # noqa: BLE001 — dizin tarih değilse (beklenmez) dokunma
+        return df
+
+
+GUNLUK_BOSLUK_GUN = 10   # en uzun gerçek NYSE kapanışı 6 takvim günü (11 Eylül 2001); bayram/hafta sonu ≤ 4
+GUNLUK_DELIK_GUN = 120   # Tur-130: bunun üstü işlem durdurması değil VERİ DELİĞİ (önündeki parça büyük olsa da kesilir)
+BOCPD_TANIMSIZ_BAS = 3     # Tur-141: BOCPD changepoint_prob'un ilk 3 barı tanım gereği 1,0 (≤ 4 hipotez) → çizilmez
+
+
+def _bitisik_kuyruk(df, interval: str):
+    """Günlük seride son > GUNLUK_BOSLUK_GUN takvim günlük boşluktan ÖNCEKİ barları at (Tur-129, BULGU-129-2).
+
+    Ölçüldü: hub (Alpaca IEX) SPY 1d'de 2.520 bar istenince 2018-11-01 tarihli TEK bir bar (kapanış 240,95 — o
+    gün SPY ≈ 273) ve ardından 634 günlük boşluk döndürüyor (IEX geçmişi 2020-07-27'de başlar). İlk getiri
+    +%20,9 sahte bir "gün" olur ve geri test penceresine, GARCH uydurmasına girer. 20 sembolde 1.500 barlık
+    tavanda boşluk YOK (mevcut paneller etkilenmiyordu); daha uzun geçmiş isteyen geri test ucu etkileniyordu.
+    Dönüş (df, atılan bar sayısı)."""
+    if interval != "1d" or df is None or getattr(df, "empty", True) or len(df) < 2:
+        return df, 0
+    import pandas as _pd
+    try:
+        ix = _pd.DatetimeIndex(df.index)
+    except (TypeError, ValueError):
+        return df, 0
+    # Tur-130 (BULGU-130-11): (a) timedelta64[D]'e çevirmek nanosaniyeyi aşağı yuvarlıyordu (DST'de 10 gün 9 ya da 10
+    # sayılıyordu) → gün = saniye/86400. (b) Kural "son > 10 günlük boşluktan öncesini AT" idi: 10 iş günlük SEC
+    # Rule 12(k) durdurması (= 14 takvim günü) ya da ince bir IEX hissesindeki 11 günlük sessizlik, önceki 980
+    # geçerli barı siliyordu (%98). Ölçülen artefakt ise boşluktan önce TEK başıboş bar + 634 gün. Artık bir boşluk
+    # yalnız (i) önündeki parça KÜÇÜKSE (≤ max(5, %5)) ya da (ii) boşluk VERİ DELİĞİ uzunluğundaysa (> 120 gün)
+    # kesilir; gerçek bir işlem durdurması geçmişi silmez.
+    gun = np.diff(ix.values).astype("timedelta64[s]").astype(np.int64) / 86400.0
+    n = len(ix)
+    kes = [int(j) + 1 for j in np.flatnonzero(gun > GUNLUK_BOSLUK_GUN)
+           if int(j) + 1 <= max(5, int(0.05 * n)) or gun[int(j)] > GUNLUK_DELIK_GUN]
+    if not kes:
+        return df, 0
+    k = max(kes)
+    return df.iloc[k:], k
+
+
+def _ohlc(symbol: str, interval: str, lookback: int, en_cok: int = _MAX_LOOKBACK) -> dict | None:
+    """Sağlayıcıdan bar çek → {'dates','open','high','low','close','volume'} (np dizileri).
+    Veri yoksa/alınamazsa None — çağıran uç bunu `reason` ile bildirir. 1d'de yalnız KAPANMIŞ günler.
+    `en_cok` (Tur-129): geri test ucu daha uzun geçmiş ister; diğer uçlar varsayılan tavanda kalır."""
+    lb = max(_MIN_LOOKBACK, min(int(lookback), int(en_cok)))
+    try:
+        df = _kapanmis(_provider().get_bars(symbol.upper().strip(), interval, lb), interval)
     except Exception as e:  # noqa: BLE001 — rapor katmanı; sağlayıcı hatası sekmeyi düşürmesin
         logger.warning(f"[api_quant] bar çekilemedi {symbol} {interval}: {e}")
         return None
     if df is None or getattr(df, "empty", True) or "close" not in df.columns:
         return None
+    df, kirpilan = _bitisik_kuyruk(df, interval)
     col = lambda c: df[c].to_numpy(dtype=float) if c in df.columns else None  # noqa: E731
     return {
         "dates": [str(ix)[:19] for ix in df.index],
         "open": col("open"), "high": col("high"), "low": col("low"),
         "close": df["close"].to_numpy(dtype=float), "volume": col("volume"),
+        "bosluk_kirpilan": int(kirpilan),
     }
 
 
@@ -126,13 +197,13 @@ def _bars_raw(symbol: str, interval: str, lookback: int):
     kolonlarına ihtiyaç duyar."""
     lb = max(_MIN_LOOKBACK, min(int(lookback), _MAX_LOOKBACK))
     try:
-        df = _provider().get_bars(symbol.upper().strip(), interval, lb)
+        df = _kapanmis(_provider().get_bars(symbol.upper().strip(), interval, lb), interval)
     except Exception as e:  # noqa: BLE001 — rapor katmanı
         logger.warning(f"[api_quant] bar çekilemedi {symbol} {interval}: {e}")
         return None
     if df is None or getattr(df, "empty", True) or "close" not in df.columns:
         return None
-    return df
+    return _bitisik_kuyruk(df, interval)[0]
 
 
 def _asset_flags(symbol: str) -> dict | None:
@@ -148,9 +219,11 @@ def _slots(index, interval: str):
     """Bar zaman damgalarını gün-içi DİLİM etiketine çevir (RVOL kıyas anahtarı).
 
     Gün-içi barda dakika-of-day, günlük barda hafta günü. Kıyas AYNI dilimle yapılır:
-    açılışın ilk 15 dakikası öğlene göre zaten kat kat hacimlidir."""
+    açılışın ilk 15 dakikası öğlene göre zaten kat kat hacimlidir.
+    Tur-185 (13Y-8): Alpaca naive-UTC barlarında yaz/kış DST geçişi saati 60 dk kaydırmasın
+    diye `_hawkes_blok` ile özdeş biçimde `America/New_York` seans saatine çevrilir."""
     import pandas as _pd
-    idx = _pd.DatetimeIndex(index)
+    idx = _pd.DatetimeIndex(_pd.to_datetime(index, utc=True)).tz_convert("America/New_York")
     if interval.endswith("d"):
         return idx.dayofweek.to_numpy()
     return (idx.hour * 60 + idx.minute).to_numpy()
@@ -172,6 +245,29 @@ def _histogram(x: Any, bins: int = 40) -> dict:
 
 def _fail(reason: str, **extra: Any) -> dict:
     return {"ok": False, "reason": reason, **extra}
+
+
+def _bugun_et() -> date:
+    """Bugünün NYSE (ET) tarihi. Tur-132 (BULGU-132-M21): `date.today()` makinenin YEREL (TR, UTC+3) tarihidir —
+    kışın ABD seans kapanışı TR 00:00'dır; 00:00–07:00 arası aynı gün vadeleri 'geçmiş' sayılıyordu."""
+    from nihai.data.market_calendar import now_et_naive
+    return now_et_naive().date()
+
+
+# Tur-132 (BULGU-132-1): kimliksiz GET'lerde hesap/bellek sınırları (web canlı döngüyle AYNI süreçte koşar).
+_TDA_PENCERE_TAVAN = 100
+_TDA_KMAX_TAVAN = 10
+_TDA_BUTCE_SN = 15.0
+_AGIR_HESAP_KILIDI = threading.Lock()
+
+
+def _tda_adim(n_obs: int, w: int, step: int) -> int:
+    """Kayan pencere adımı: istenen adım, ama toplam Rips maliyeti ~`_TDA_BUTCE_SN`'yi aşmayacak kadar büyük.
+    Pencere başı maliyet ölçümden (0,05 sn · (w/50)^3,5); makineye bağlı kaba bir tavandır, kesin süre değil."""
+    maliyet = 0.05 * (w / 50.0) ** 3.5
+    en_cok = max(10, int(_TDA_BUTCE_SN / maliyet))
+    pencere = max(1, n_obs - w + 1)
+    return max(1, int(step), math.ceil(pencere / en_cok))
 
 
 def _guard(fn, *args, **kwargs):
@@ -201,12 +297,23 @@ _CATALOG: list[dict[str, Any]] = [
                "öngördüğünden daha sık ve daha derin kayıp beklenir.",
         "formul": ["quant_math.var_historical", "quant_math.cvar_historical",
                    "quant_math.var_cornish_fisher", "quant_math.evt_gpd_var_es",
+                   "quant_math.evt_hill_tail_index", "advanced_math.merton_jump_fit",
+                   "econophysics.lppls_fit", "quant_math.evar", "quant_math.realized_semivariance",
                    "quant_math.max_drawdown", "quant_math.ulcer_index",
                    "quant_math.sharpe", "quant_math.sortino", "quant_math.calmar",
                    "quant_math.omega", "quant_math.hurst_exponent",
                    "quant_math.variance_ratio", "quant_math.ou_half_life",
                    "quant_math.adf_test", "quant_math.permutation_entropy",
-                   "quant_math.sample_entropy"],
+                   "quant_math.sample_entropy",
+                   "risk_geritest.kayan_tahmin", "risk_geritest.kupiec_pof", "risk_geritest.christoffersen",
+                   "risk_geritest.basel_trafik", "risk_geritest.acerbi_szekely_z2",
+                   "risk_geritest.model_guven_kumesi",
+                   "risk_geritest.dq_testi", "risk_geritest.fz0_kayip", "risk_geritest.tick_kayip",
+                   "risk_geritest.z2_simule", "risk_geritest.caviar_uydur",
+                   "risk_geritest.kuantil_yeniden_sirala",
+                   "risk_geritest.har_ozellik", "risk_geritest.rgarch_nll_grad", "risk_geritest.rgarch_uydur",
+                   "risk_geritest.olcek_cevir", "gun_ici_rv.gunluk_seri",
+                   "risk_geritest.gpd_uydur", "risk_geritest.evt_kuyruk"],
     },
     {
         "id": "vol", "title": "Volatilite Modelleri (GARCH + koni)",
@@ -284,28 +391,32 @@ _CATALOG: list[dict[str, Any]] = [
                "vade yaklaştıkça bu mesafe kapanır (theta).",
         "formul": ["quant_math.bs_price", "quant_math.bs_greeks", "quant_math.greek_neutral_hedge",
                    "options_math.bs_greeks_extended", "options_math.bs_no_arb_bounds",
-                   "options_math.implied_vol", "risk.options_analyzer.compute_greeks"],
+                   "options_math.implied_vol", "risk.options_analyzer.compute_greeks",
+                   "advanced_math.american_crank_nicolson", "advanced_math.longstaff_schwartz_lsmc",
+                   "advanced_math.carr_madan_fft_price", "advanced_math.heston_charfn"],
     },
     {
         "id": "smile", "title": "Volatilite Gülümsemesi (SVI) & Risk-Nötr Yoğunluk",
         "endpoint": "/api/quant/smile", "chart": "gülümseme + SVI uyumu + yoğunluk",
         "soru": "Piyasa hangi dağılımı fiyatlıyor?",
-        "anlatim": "Canlı zincirden implied vol'ler çekilir, log-moneyness'a karşı çizilir "
-                   "ve SVI parametrik eğrisi uydurulur. Durrleman g fonksiyonu NEGATİFE "
+        "anlatim": "Canlı zincirin OTM opsiyonlarından (K<F put, K≥F call) orta fiyattan implied vol "
+                   "çözülür, log-moneyness'a karşı çizilir ve SVI parametrik eğrisi uydurulur. "
+                   "Durrleman g fonksiyonu NEGATİFE "
                    "düşerse kelebek arbitrajı vardır — uyum kabul edilemez. "
                    "Breeden-Litzenberger ile call fiyatlarının strike'a göre ikinci "
                    "türevinden RİSK-NÖTR YOĞUNLUK çıkarılır: piyasanın fiilen fiyatladığı "
                    "dağılım budur. Vade yapısı takvim arbitrajını kontrol eder.",
         "oku": "Sol kanat sağdan dikse (negatif RR25) piyasa çöküş sigortasına prim "
                "ödüyor demektir. Negatif yoğunluk = zincirde arbitraj/kirli veri. "
-               "Varyans swap K_vol'ü ATM IV'nin üstündeyse fark doğrudan gülümsemenin "
-               "katkısıdır; kanat kırpımı 1'e yakınsa kuyruk örneklenmemiştir.",
+               "Varyans swap K_vol'ü ATM IV'nin üstündeyse fark gülümsemenin katkısı ile "
+               "strike ızgarasının payıdır; kanat kırpımı 1'e yakınsa kuyruk örneklenmemiştir.",
         "formul": ["options_math.implied_vol", "options_math.svi_fit",
                    "options_math.svi_total_variance", "options_math.svi_durrleman_g",
                    "options_math.svi_no_arbitrage", "options_math.smile_metrics",
                    "options_math.risk_neutral_density", "options_math.vol_term_structure",
                    "options_math.put_call_parity", "options_math.dupire_local_vol_svi",
-                   "options_math.variance_swap_strike"],
+                   "options_math.variance_swap_strike", "options_math.sabr_calibrate",
+                   "options_math.sabr_lognormal_vol", "advanced_math.heston_calibrate"],
     },
     {
         "id": "portfolio", "title": "Portföy Tahsis Yöntemleri",
@@ -376,8 +487,9 @@ _CATALOG: list[dict[str, Any]] = [
                    "microstructure.corwin_schultz_spread",
                    "microstructure.amihud_illiquidity", "microstructure.kyle_lambda",
                    "microstructure.bulk_volume_classification", "microstructure.vpin",
-                   "microstructure.har_rv_fit", "microstructure.har_rv_forecast",
-                   "microstructure.intraday_profile", "microstructure.intraday_anomaly"],
+                   "microstructure.har_rv_fit", "microstructure.har_rv_forecast", "microstructure.har_cj_fit",
+                   "microstructure.intraday_profile", "microstructure.intraday_anomaly",
+                   "advanced_math.hawkes_fit", "advanced_math.hawkes_intensity"],
     },
     {
         "id": "execution", "title": "Optimal Tasfiye (Almgren-Chriss)",
@@ -409,7 +521,7 @@ _CATALOG: list[dict[str, Any]] = [
         "formul": ["quant_math.kelly_binary", "quant_math.kelly_continuous",
                    "quant_math.fractional_kelly", "risk.prob_sizing.prob_to_size_mult",
                    "quant_math.cpt_value", "quant_math.prelec_weight",
-                   "quant_math.cpt_prospect"],
+                   "quant_math.cpt_prospect", "portfolio.bayesian_kelly"],
     },
     {
         "id": "flow", "title": "Opsiyon Akışı & Piyasa Yapıcı Konumu",
@@ -620,6 +732,48 @@ _CATALOG: list[dict[str, Any]] = [
                    "options_math.forward_variance_curve", "options_math.variance_swap_strike",
                    "cboe_data.forward_variance", "cboe_data.get_index"],
     },
+    {
+        "id": "trend_portfoy", "title": "Quant Trend Portföyü (hedef ağırlık)",
+        "endpoint": "/api/quant/trend_portfoy",
+        "chart": "bugünkü hedef ağırlıklar + grup brütü + ön-kayıtlı kanıt (pencere başı Sharpe)",
+        "soru": "Quant sinyalleri TEK portföyde oynaklık hedefiyle tutulsaydı bugün ne tutulurdu?",
+        "anlatim": "Canlı motor her quant sinyalini ayrı bir işlem olarak TAM boyutta açar ve paylaşılan "
+                   "tavan hangi sembole önce ulaşılırsa onunla dolar (Tur-101: sembol başı Sharpe tek "
+                   "portföyde yarıya iniyordu). Bu panel literatürün kanonik kurgusunu gösterir: her "
+                   "sinyal ağırlık_i ∝ skor_i / σ_i ile TUTULUR, portföyün ex-ante oynaklığı "
+                   "(EWMA korelasyon) hedefe ölçeklenir, sonra isim (0,25) · grup (0,75) · brüt (2,0) "
+                   "tavanları uygulanır. Skor iki aileden: TSMOM (canlı çekirdeğin 21/63/252 gün "
+                   "işaret ortalaması) ya da EWMAC (sürekli EWMA kesişimi). Varsayılanlar Tur-121'in "
+                   "ön-kayıtlı karnesinden okunur.",
+        "oku": "Bu bir PLANDIR, emir değildir; canlı emir yolu değişmedi. `kip` alanı karnenin H1 "
+               "hükmüdür: 'bilgi' = hedef-ağırlık kurgusu canlı motoru ön-kayıtlı kapıda YENEMEDİ "
+               "(dört pencerede Sharpe kazandı, Z'de ölçekli MDD koşulu kaldı). Kanıt tablosu "
+               "dört tarihsel pencerenin Sharpe'ıdır (maliyet dahil, %0,1/taraf); sonradan teşhis "
+               "üstünlüğün çoğunun ÇIKIŞ KURALINDAN geldiğini gösterdi (sinyal çıkışlı motor ≈ "
+               "aynı Sharpe). Tavan bağlıysa ex-ante σ hedefin altında kalır.",
+        "formul": ["quant_portfoy.hedef_agirlik", "quant_portfoy.ewmac_seri",
+                   "quant_portfoy.bant_uygula", "quant_portfoy.plan", "quant.seriler"],
+    },
+    {
+        "id": "aileler", "title": "Quant Sinyal Aileleri (7 model)",
+        "endpoint": "/api/quant/aileler",
+        "chart": "sembolün 7 aile skoru + odak listesi × aile tablosu + uzlaşı/korelasyon + ön-kayıtlı kanıt + ileri sınama",
+        "soru": "Yedi quant sinyal modeli bu sembol ve odak listesi için bugün ne diyor, geçmişte hangisi ne kadar iyiydi?",
+        "anlatim": "Fiyat-yalnız yedi quant ailesi, hepsi parametresi literatürden sabit ve NEDENSEL (t'deki skor yalnız "
+                   "≤ t kapanışından): TSMOM (canlı çekirdek, 21/63/252 gün işaret ortalaması) · EWMAC (4 EWMA kesişimi, "
+                   "Carver) · KIRILIM (Donchian 20–252 gün) · BİRLEŞİK (ilk üçünün ölçekli ortalaması) · KESİTSEL 12-1 "
+                   "momentum (Jegadeesh-Titman) · kısa vadeli DÖNÜŞ (21 gün, ters sıra) · 52 hafta ZİRVESİNE yakınlık "
+                   "(George-Hwang). Kesitsel üçü aynı günün odak listesi içindeki sırasıdır (−1 en zayıf, +1 en güçlü). "
+                   "Skorlar [−1, 1]; plan ve ileri sınama aynı fonksiyonları kullanır, canlı tarama da quant sinyaline "
+                   "gölge olarak yazar.",
+        "oku": "Bu panel KARAR VERMEZ. Kanıt tablosu Tur-122'nin ön-kayıtlı karnesidir (hedef-ağırlık kurucusunda, "
+               "maliyet dahil, dört pencere): hiçbir yeni aile EWMAC'ı Holm kapısında geçemedi; kesitsel momentum dört "
+               "pencerede önde ama birleşik z 0,91. Aileler arası getiri korelasyonu 0,74–0,99 — yedi model yedi "
+               "bağımsız görüş DEĞİLDİR. İleri sınama kartı kilit sonrası birikeni gösterir; karar 2032-11-18'den önce "
+               "yoktur ve güç sınırı (MDE) kartta yazar.",
+        "formul": ["quant_aileler.ewmac_seri", "quant_aileler.kirilim_seri", "quant_aileler.birlesik_seri",
+                   "quant_aileler.kesitsel_sira", "quant_aileler.panel_skorlari", "quant_aileler.canli_ozet"],
+    },
 ]
 
 
@@ -648,6 +802,12 @@ def _symbol_panel(symbols: str, interval: str, lookback: int,
     import pandas as pd
 
     syms = [x.upper().strip() for x in symbols.split(",") if x.strip()]
+    # Tur-135 (BULGU-135-8M1, Gemini 8. denetim): sembol doğrulanmadan yanıtın `names`/`symbols` alanına (pano bunları
+    # `qmRenderPortfolio`da HTML'e basar) taşınıyordu → `<img src=x onerror=…>` yansıtılmış XSS.
+    from nihai.execution.watchlist import _SEMBOL_RE
+    gecersiz = [x for x in syms if not _SEMBOL_RE.fullmatch(x)]
+    if gecersiz:
+        return None, _fail(f"Geçersiz sembol: {len(gecersiz)} adet (A-Z, 0-9, . ^ - ; en çok 15 karakter).")
     if not syms:
         try:
             import nihai.execution.watchlist as wl
@@ -666,7 +826,9 @@ def _symbol_panel(symbols: str, interval: str, lookback: int,
         closes[sm] = pd.Series(d["close"], index=pd.Index(d["dates"]))
     if len(closes) < 2:
         return None, _fail(f"Yeterli fiyat verisi yok (eksik: {', '.join(missing) or '—'}).")
-    panel = pd.DataFrame(closes).dropna()
+    # Tur-203 (BULGU-203-45): tek bir 0 fiyat log'u −sonsuz yapıp BÜTÜN paneli düşürüyordu; ölçülmemiş gün sayılır.
+    panel = pd.DataFrame(closes)
+    panel = panel.where((panel > 0) & np.isfinite(panel)).dropna()
     if len(panel) < min_rows:
         return None, _fail(f"Ortak tarih sayısı çok az ({len(panel)}); "
                            f"en az {min_rows} gerekir.")
@@ -715,6 +877,8 @@ def quant_risk(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
 
     from nihai.ai import quant_math as qm
 
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
     data = _ohlc(symbol, interval, lookback)
     if data is None:
         return _fail(f"{symbol} için bar verisi alınamadı.", symbol=symbol)
@@ -734,6 +898,9 @@ def quant_risk(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
         "cf_var": _f(_guard(qm.var_cornish_fisher, rets, a)),
         "hist_var_99": _f(_guard(qm.var_historical, rets, 0.01)),
         "hist_cvar_99": _f(_guard(qm.cvar_historical, rets, 0.01)),
+        # Tur-124: EVaR (Ahmadi-Javid) — CVaR'ın ÜST SINIRI (EVaR ≥ CVaR ≥ VaR yapısaldır). Aynı α konvansiyonu.
+        "evar_95": _f((_guard(qm.evar, rets, 0.05) or {}).get("evar")),
+        "evar_99": _f((_guard(qm.evar, rets, 0.01) or {}).get("evar")),
         "cf_var_99": _f(_guard(qm.var_cornish_fisher, rets, 0.01)),
         "evt": None if evt is None else {
             "var_99": _f(evt["var"]), "es_99": _f(evt["es"]),
@@ -753,7 +920,9 @@ def quant_risk(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
     ratios = {
         "sharpe": _f(_guard(qm.sharpe, rets, 0.0, ppy), 3),
         "sortino": _f(_guard(qm.sortino, rets, 0.0, ppy), 3),
-        "calmar": _f(_guard(qm.calmar, rets, ppy), 3),
+        # Tur-202 (BULGU-202-15): `calmar` BASİT getiri bileşikler, `rets` LOG getiridir → özkaynak her barda aşağı sapıyordu
+        # (yatay 100↔110 serisi: −0,961; doğrusu 0). Yıllık getiri de log ortalamasını basit formülle bileşikliyordu.
+        "calmar": _f(_guard(qm.calmar, np.expm1(rets), ppy), 3),
         "omega": _f(_guard(qm.omega, rets, 0.0), 3),
         "profit_factor": _f(_guard(qm.profit_factor, rets), 3),
         "ulcer_index": _f(_guard(qm.ulcer_index, equity), 4),
@@ -761,7 +930,7 @@ def quant_risk(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
         "max_drawdown": _f(mdd[0], 4) if mdd else None,
         "max_dd_bars": int(mdd[1]) if mdd else None,
         "ann_vol": _f(_guard(qm.annualize_vol, cc, ppy), 4) if cc is not None else None,
-        "ann_return": _f(_guard(qm.annualize_return, float(np.mean(rets)), ppy), 4),
+        "ann_return": _f(_guard(qm.annualize_return, float(np.mean(rets)), ppy, log=True), 4),
         # Tur-73 (Madde 249/250): mevcut oranların yanına ASİMETRİ ve SÜRE ölçüleri.
         # ulcer_index düşüşün DERİNLİĞİ+süresini birlikte cezalandırır ama "ne kadar
         # sürdü"yü SAYI olarak vermez; time_underwater tam onu verir.
@@ -798,6 +967,8 @@ def quant_risk(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
         "n_bars": int(close.size), "ppy": ppy, "dates": data["dates"],
         "hist": _histogram(rets, bins=45),
         "tail": tail, "ratios": ratios, "memory": memory,
+        "kuyruk_sicrama": _kuyruk_sicrama(close, rets, ppy),
+        "yari_varyans": _yari_varyans(rets, ppy),
         "underwater": _arr(underwater, 5), "equity": _arr(equity, 5),
         "returns_stats": {
             "mean": _f(float(np.mean(rets))), "std": _f(float(np.std(rets, ddof=1))),
@@ -817,6 +988,8 @@ def quant_vol(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
     """Beş vol tahmincisi + vol konisi + GARCH koşullu yol/öngörü + çok-ölçekli ayrışım."""
     from nihai.ai import quant_math as qm
 
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
     data = _ohlc(symbol, interval, lookback)
     if data is None:
         return _fail(f"{symbol} için bar verisi alınamadı.", symbol=symbol)
@@ -930,12 +1103,17 @@ def quant_vol(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
                          float(egf["gamma"]), float(egf["beta"]), resid_e,
                          math.log(var0e) if var0e > 0 else 0.0)
             lv_bar = float(egf["uncond_log_var"])
-            sig_bar = math.exp(0.5 * lv_bar)
+            # Tur-202 (BULGU-202-16): β→1'de koşulsuz log-varyans taşar → math.exp OverflowError tüm ucu HTTP 500'e düşürüyordu
+            # (`egarch_fit` aynı |·| < 500 sınırını `uncond_var_median` için uygular). Taşan haber etkisi eğrisi ölçülemez.
+            sig_bar = math.exp(0.5 * lv_bar) if abs(lv_bar) < 500.0 else 0.0
             asym["egarch"] = {
                 "omega": _f(egf["omega"], 6), "alpha": _f(egf["alpha"], 4),
                 "gamma": _f(egf["gamma"], 4), "beta": _f(egf["beta"], 4),
                 "persistence": _f(egf["persistence"], 4), "loglik": _f(egf["loglik"], 2),
                 "leverage": bool(egf["leverage"]),
+                # Tur-192: süzgeç tersinirliği (Wintenberger) — tersinemezse yol/öngörü güvenilmez
+                "lyapunov": _f(egf.get("lyapunov"), 4), "tersinir": egf.get("tersinir"),
+                "kararli_qml": egf.get("kararli_qml"),
                 "lr_vs_garch": (None if not fit else
                                 _f(2.0 * (egf["loglik"] - fit["loglik"]), 3)),
                 "uncond_vol_median": (None if egf["uncond_var_median"] is None else
@@ -981,19 +1159,17 @@ def _current_atm_iv(symbol: str) -> tuple[float | None, str | None]:
     ölçülüyse o). Tur-78 (R1-B7): eskiden IV'si olan EN YAKIN strike alınıyordu — ATM
     strike'ların IV'si boşken spot 100'de 70 strike'ın 0,9'u "ATM IV" oldu ve koninin yedi
     penceresinde de yüzdelik 100 basıldı. Çevreleyen strike'larda IV yoksa ölçüm yoktur."""
-    from datetime import date
-
     from nihai.ai.option_flow import chain_side
 
     try:
         provider = _provider()
         chain = provider.get_option_chain(symbol.upper(), None) or {}
-        expiries = sorted(str(e) for e in chain.get("all_expiries", []) if str(e) > date.today().isoformat())
+        expiries = sorted(str(e) for e in chain.get("all_expiries", []) if str(e) > _bugun_et().isoformat())
         if expiries:
             chain = provider.get_option_chain(symbol.upper(), expiries[0]) or {}
         expiry = str(chain.get("expiry") or "")
         spot = _f(chain.get("underlying_price"))
-        if not spot or spot <= 0 or expiry <= date.today().isoformat():
+        if not spot or spot <= 0 or expiry <= _bugun_et().isoformat():
             return None, None
         values = []
         for side in ("calls", "puts"):
@@ -1036,6 +1212,10 @@ def _cone_report(data: dict, symbol: str, ppy: int, estimator: str,
 def quant_vol_cone(symbol: str = "SPY", lookback: int = 1000,
                    estimator: str = "yang_zhang", iv_current: float | None = None) -> dict:
     """10/20/30/60/90/180/252 işlem günlük OHLC konisi ve güncel IV sırası."""
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
+    if iv_current is not None and not (math.isfinite(iv_current) and iv_current > 0):
+        return _fail("iv_current pozitif ve sonlu olmalı.", symbol=symbol.upper())
     data = _ohlc(symbol, "1d", lookback)
     if data is None:
         return _fail("OHLC_YOK", symbol=symbol.upper())
@@ -1059,6 +1239,10 @@ def _bocpd_series(rets: np.ndarray) -> dict | None:
     mrl = np.asarray(res.get("map_run_length", []), dtype=float)
     if cp.size == 0:
         return None
+    # Tur-141 (BULGU-141-5): t < 3'te en fazla 4 run-length hipotezi vardır ve `changepoint_prob` (r ≤ 3 kütlesi)
+    # TANIM GEREĞİ 1,0'dır — veriden bağımsız. Panoda her serinin başında %100 "kırılma" sivri ucu çiziliyordu.
+    cp = cp.copy()
+    cp[:BOCPD_TANIMSIZ_BAS] = np.nan
     # Kırılma İŞARETİ: MAP run-length'in DÜŞTÜĞÜ barlar (docstring'in "birincil sinyal"i:
     # run-length zirveye tırmanır, kırılmada 1'e düşer).
     drops = (np.where(np.diff(mrl) < -1.0)[0] + 1) if mrl.size > 1 else np.array([], dtype=int)
@@ -1107,12 +1291,12 @@ def _vade_yapisi(history: int = 250) -> dict | None:
         return _arr(tail[name].to_numpy(), 4) if name in tail.columns else None
 
     ts_slope = _f(son.get("ts_slope"), 4)
+    vvix_orani = _f(son.get("vvix_ratio"), 12)
     # Önbellek-yalnız okuma BAYAT olabilir; bayatlığı SAKLAMAK, ölçüm yokluğunu ölçüm gibi
     # sunmanın takvim tarafı olurdu (Tur-31). Yaş AÇIKÇA taşınır, pano onu basar.
     son_tarih = tail.index[-1]
     try:
-        import datetime as _dt
-        bayat = int((_dt.date.today() - son_tarih.date()).days)
+        bayat = int((_bugun_et() - son_tarih.date()).days)
     except Exception:  # noqa: BLE001
         bayat = None
 
@@ -1134,7 +1318,8 @@ def _vade_yapisi(history: int = 250) -> dict | None:
         "far_slope_tarih": (None if "far_slope" not in tail.columns
                             or tail["far_slope"].last_valid_index() is None
                             else _gun(tail["far_slope"].last_valid_index())),
-        "vvix": _f((son.get("vvix_ratio") or 0) * 100.0, 2) if "vvix_ratio" in tail.columns else None,
+        # Tur-203 (BULGU-203-43): eksik VVIX (`None or 0`) panoda 0,00 basılıyordu; ölçüm yokluğu null kalır.
+        "vvix": None if vvix_orani is None else _f(vvix_orani * 100.0, 2),
         "skew": _f(son.get("skew"), 2),
         "vix_pctile": _f(son.get("vix_pctile"), 1),
         "backwardation": (None if ts_slope is None else bool(ts_slope < 1.0)),
@@ -1152,6 +1337,8 @@ def quant_regime(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
     from nihai.ai import quant_math as qm
     from nihai.ai import regime_hmm as rh
 
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
     data = _ohlc(symbol, interval, lookback)
     if data is None:
         return _fail(f"{symbol} için bar verisi alınamadı.", symbol=symbol)
@@ -1172,6 +1359,8 @@ def quant_regime(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
         model = (sel["fits"] or {}).get(ns)
         selection = {"n_states": ns, "decisive": bool(sel.get("decisive")),
                      "delta_bic": _f(sel.get("delta_bic"), 2),
+                     "bic_tek_durum": _f(sel.get("bic_tek_durum"), 1),
+                     "tek_durum_yeterli": bool(sel.get("tek_durum_yeterli")),
                      "bic": {str(k): _f((v or {}).get("bic"), 1)
                              for k, v in (sel.get("fits") or {}).items()}}
     if model is None:
@@ -1249,6 +1438,8 @@ def quant_mc(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
     """GBM yol yelpazesi (yüzdelik dilimler) + terminal histogram + bootstrap karşılaştırma."""
     from nihai.ai import quant_math as qm
 
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
     data = _ohlc(symbol, interval, lookback)
     if data is None:
         return _fail(f"{symbol} için bar verisi alınamadı.", symbol=symbol)
@@ -1256,6 +1447,9 @@ def quant_mc(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
     if close.size < 60:
         return _fail(f"Yetersiz bar ({close.size}).", symbol=symbol)
 
+    if int(seed) < 0:
+        # Tur-132 (BULGU-132-14): numpy tohumu negatif olamaz → yakalanmayan ValueError (HTTP 500).
+        return _fail("seed ≥ 0 olmalı.", symbol=symbol)
     rets = qm.log_returns(close)
     ppy = _ppy(interval)
     hz = max(1, min(int(horizon), 252))
@@ -1268,14 +1462,20 @@ def quant_mc(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
     # kaydırırdı (σ=0,6'da 18 pp). E[ln S_T/S_0] = m·ppy·T olacak μ: m·ppy + ½σ².
     mu = float(np.mean(rets)) * ppy + 0.5 * sigma ** 2
 
-    p = qm.mc_gbm_paths(s0=s0, mu=mu, sigma=sigma, days=hz, n_paths=npaths, seed=int(seed))
+    # Tur-128 (BULGU-128-69, Gemini 3. tur): `mc_gbm_paths` adımı 1/252 yıldır; ufuk `hz` BARdır. Gün-içi aralıkta
+    # days=hz → 1h/21 bar'da GBM 21 GÜN, bootstrap 21 SAAT simüle ediyordu (6,5× ufuk). Parametreler bar adımına
+    # ölçeklenir (σ·√(252/ppy), μ·252/ppy) → her adım tam bir bar; günlükte (ppy=252) bit-denk.
+    olc = 252.0 / ppy if ppy > 0 else 1.0
+    p = qm.mc_gbm_paths(s0=s0, mu=mu * olc, sigma=sigma * math.sqrt(olc), days=hz, n_paths=npaths, seed=int(seed))
     if p.size == 0 or p.shape[1] < 2:
         return _fail("Monte Carlo yolu üretilemedi (geçersiz parametre).", symbol=symbol)
 
     fan = {f"p{q}": _arr(np.percentile(p, q, axis=0), 4) for q in (5, 25, 50, 75, 95)}
     terminal = p[:, -1]
     term_ret = terminal / s0 - 1.0
-    boot = _guard(qm.mc_bootstrap_terminal, rets, hz, min(npaths, 4000), int(seed), 5) or {}
+    # Tur-128 (BULGU-128-69): bootstrap BASİT getiri bileştirir (∏(1+r)); log getiri vermek her barda Jensen kaybı
+    # biriktiriyor, ln ≤ −1'lik barda terminal getiriyi −%100'ün ALTINA düşürüyordu.
+    boot = _guard(qm.mc_bootstrap_terminal, np.expm1(rets), hz, min(npaths, 4000), int(seed), 5) or {}
 
     return {
         "ok": True, "symbol": symbol.upper().strip(), "interval": interval,
@@ -1301,7 +1501,8 @@ def quant_mc(symbol: str = "SPY", interval: str = "1d", lookback: int = 500,
 @router.get("/api/quant/options")
 def quant_options(s: float = 100.0, k: float = 100.0, t: float = 0.25, r: float = 0.04,
                   sigma: float = 0.25, kind: str = "c", contracts: int = 1,
-                  premium: float | None = None) -> dict:
+                  premium: float | None = None, heston_kappa: float = 1.5,
+                  heston_volvol: float = 0.5, heston_rho: float = -0.7) -> dict:
     """Spot ızgarası boyunca fiyat + tüm Greek eğrileri + vade-sonu ödeme profili.
 
     `premium` verilirse implied vol de çözülür (piyasa fiyatından σ geri çıkarma)."""
@@ -1313,8 +1514,22 @@ def quant_options(s: float = 100.0, k: float = 100.0, t: float = 0.25, r: float 
         sf, kf, tf, rf, sg = float(s), float(k), float(t), float(r), float(sigma)
     except (TypeError, ValueError):
         return _fail("Geçersiz sayısal girdi.")
+    if not all(math.isfinite(x) for x in (sf, kf, tf, rf, sg)):
+        # Tur-132 (BULGU-132-22): `NaN <= 0` False → s=nan 121 noktalık döngüyü boşa koşup {"ok": true} (alanlar
+        # null) dönüyordu.
+        return _fail("S, K, T, r ve σ sonlu olmalı.")
     if sf <= 0 or kf <= 0 or tf <= 0 or sg <= 0:
         return _fail("S, K, T ve σ pozitif olmalı.")
+    # Tur-134 (BULGU-134-Y36, Gemini 6./7. denetim): Tur-132'nin |r| ≤ 1 sınırı yalnız `quant_smile`a konmuştu;
+    # bu kardeş uçta `r=-10000` (`exp` taşması), `sigma=1e300` ve `contracts=10**320` kimliksiz HTTP 500 veriyordu.
+    if abs(rf) > 1.0 or sg > 10.0 or tf > 50.0 or sf > 1e7 or kf > 1e7:
+        return _fail("Aralık dışı: |r| ≤ 1, σ ≤ 10, T ≤ 50 yıl, S/K ≤ 1e7.")
+    try:
+        contracts = int(contracts)
+    except (TypeError, ValueError, OverflowError):
+        return _fail("contracts tam sayı olmalı.")
+    if not 1 <= contracts <= 100_000:
+        return _fail("contracts 1–100.000 olmalı.")
 
     grid = np.linspace(max(0.35 * kf, 0.01), 1.65 * kf, 121)
     price_curve: list[float | None] = []
@@ -1369,6 +1584,7 @@ def quant_options(s: float = 100.0, k: float = 100.0, t: float = 0.25, r: float 
         "t_grid": _arr(t_grid, 6), "theta_decay": theta_decay,
         "vol_grid": _arr(v_grid, 4), "vol_curve": vol_curve,
         "tims": stress,
+        "modeller": _opsiyon_modelleri(sf, kf, tf, rf, sg, heston_kappa, heston_volvol, heston_rho),
         "greek_units": {"theta": "per_calendar_day", "vega": "per_1_percentage_point_iv"},
         "now": {
             "price": _f(qm.bs_price(sf, kf, tf, rf, sg, kd), 4),
@@ -1387,21 +1603,41 @@ def quant_options(s: float = 100.0, k: float = 100.0, t: float = 0.25, r: float 
 # ===========================================================================
 # 6) GÜLÜMSEME — canlı zincir → IV smile + SVI + Durrleman + RND + vade yapısı
 # ===========================================================================
+def _duz_k_vol(vs: dict, fwd: float, tt: float, r: float, sigma: float) -> float | None:
+    """Varyans swap replikasyonunun AYNI strike'larda, düz `sigma` ile verdiği K_vol (ayrık ızgara + kanat kırpımı payı)."""
+    from nihai.ai import options_math as om
+    from nihai.ai import quant_math as qm
+
+    s0 = fwd * math.exp(-r * tt)
+    yan: dict[str, tuple[list, list]] = {"call": ([], []), "put": ([], [])}
+    for k, tip in zip(np.asarray(vs["strikes"], dtype=float), vs["otm_tip"], strict=True):
+        for y in (("call", "put") if tip == "atm" else (tip,)):
+            fiyat = _guard(qm.bs_price, s0, float(k), tt, r, sigma, y)
+            if fiyat is None:
+                return None
+            # Uzak kanatta düz σ fiyatı 0'a iner (gerçek SPY, 1 gün); strike ızgaradan DÜŞMEMELİ (ΔK değişirdi), katkısı 0'dır.
+            yan[y][0].append(float(k))
+            yan[y][1].append(max(fiyat, 1e-300))
+    duz = _guard(om.variance_swap_strike, *yan["call"], *yan["put"], fwd, tt, r)
+    return None if not duz or duz["n_strikes"] != vs["n_strikes"] else duz["k_vol"]
+
+
 @router.get("/api/quant/smile")
 def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
-                term: bool = True) -> dict:
+                term: bool = True, vade_secimi: Literal["ilk", "yayik"] = "ilk") -> dict:
     """Piyasa IV gülümsemesi, SVI uyumu, kelebek-arbitraj kontrolü, risk-nötr yoğunluk."""
-    from datetime import date as _date
 
     from nihai.ai import options_math as om
 
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
     sym = symbol.upper().strip()
     try:
         prov = _provider()
         if not expiry:
             probe = prov.get_option_chain(sym, None) or {}
             exps = sorted(str(e) for e in (probe.get("all_expiries") or []))
-            today = _date.today().isoformat()
+            today = _bugun_et().isoformat()
             future = [e for e in exps if e > today]
             expiry = future[0] if future else (exps[-1] if exps else None)
         chain = prov.get_option_chain(sym, expiry)
@@ -1409,17 +1645,29 @@ def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
         return _fail(f"Zincir alınamadı: {type(e).__name__}: {e}"[:180], symbol=sym)
     if not chain or "calls" not in chain:
         return _fail("Sağlayıcı opsiyon zinciri vermedi.", symbol=sym)
+    try:
+        r_f = float(r)
+    except (TypeError, ValueError):
+        r_f = float("nan")
+    if not math.isfinite(r_f) or abs(r_f) > 1.0:
+        # Tur-132 (BULGU-132-14): `r=10000` → math.exp OverflowError (HTTP 500).
+        return _fail("r (yıllık faiz) −1…1 aralığında sonlu olmalı.", symbol=sym)
 
     from nihai.risk.options_analyzer import days_to_expiry
 
     calls, puts = chain.get("calls"), chain.get("puts")
-    under = float(chain.get("underlying_price") or 0.0)
+    under = _f(chain.get("underlying_price"), 10) or 0.0
     exp = str(chain.get("expiry"))
     dte = days_to_expiry(exp)
-    tt = max(dte, 1) / 365.0
+    # Tur-202 (BULGU-202-17): vade günü (0DTE) ve GEÇMİŞ vade sessizce "1 tam gün" sayılıyordu → kapanışa 2 saat kala IV
+    # √12 ≈ 3,5 kat düşük, geçmiş vadede ise uydurma SVI/yoğunluk. Vade günü kapanışa kalan gerçek süre kullanılır.
+    kalan = (_expiry_years(exp) or 0.0) if dte <= 0 else dte / 365.0
+    if kalan <= 0.0:
+        return _fail(f"Vade geçmiş ({exp}); gülümseme ölçülemez.", symbol=sym)
+    tt = kalan
     if under <= 0 or calls is None or len(calls) < 5:
         return _fail("Zincir çok sığ (5'ten az strike) veya dayanak fiyatı yok.", symbol=sym)
-    fwd = under * math.exp(float(r) * tt)
+    fwd = under * math.exp(r_f * tt)
 
     def _side(df) -> dict:
         d = df.copy()
@@ -1432,17 +1680,16 @@ def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
         last = (d["lastPrice"].to_numpy(dtype=float) if "lastPrice" in d.columns
                 else np.zeros(len(d)))
         mid = np.where((bid > 0) & (ask > 0), (bid + ask) / 2.0, last)
-        return {"strikes": strikes, "iv": ivs, "mid": mid}
+        return {"strikes": strikes, "iv": ivs, "mid": mid, "bid": bid}
 
     c = _side(calls)
     p = _side(puts) if puts is not None and len(puts) else None
 
-    # Gülümseme CALL tarafından kurulur. Ekstrapolasyon YOK: piyasa ne verdiyse o
-    # (np.interp uçları sabitler ve sahte bir düz kanat üretirdi).
-    k_log = np.log(c["strikes"] / fwd)
-    mask = (np.isfinite(k_log) & np.isfinite(c["iv"]) & (c["iv"] > 0.001)
-            & (np.abs(k_log) < 1.2))
-    k_m, iv_m, strikes_m, mid_m = k_log[mask], c["iv"][mask], c["strikes"][mask], c["mid"][mask]
+    # Gülümseme OTM tarafından kurulur (Tur-123, BULGU-123-5): K < F put, K ≥ F call; IV orta fiyattan parite
+    # forward'ıyla çözülür. Put yoksa eski call-yalnız hat (bit-denk). Ekstrapolasyon YOK: piyasa ne verdiyse o.
+    dilim = _otm_dilim(c, p, under, tt, float(r))
+    fwd, s_eff = dilim["F"], dilim["s_eff"]
+    k_m, iv_m, strikes_m, mid_m = dilim["k"], dilim["iv"], dilim["strikes"], dilim["cmid"]
     if k_m.size < 5:
         return _fail(f"Uyum için yeterli geçerli IV yok ({int(k_m.size)} nokta).",
                      symbol=sym, expiry=exp)
@@ -1458,12 +1705,19 @@ def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
             g = _guard(om.svi_durrleman_g, kk, svi)
             if g is not None:
                 ga = np.asarray(g, dtype=float)
+                # Izgara verinin ±0,05 ötesine uzanır (çizim payı); ihlal VERİ aralığında mı yoksa yalnız
+                # kanat UZATMASINDA mı — ayrı raporlanır (Tur-123: OTM gülümsemede 7 günlük vadelerde ihlal
+                # yalnız uzatmadaydı, veri içinde g > 0).
+                min_veri = _durrleman_veri_min(kk, ga, float(np.min(k_m)), float(np.max(k_m)))
                 durrleman = {"k": _arr(kk, 5), "g": _arr(ga, 6),
                              "min_g": _f(float(np.nanmin(ga)), 6),
-                             "butterfly_free": bool(np.nanmin(ga) >= -1e-9)}
+                             "butterfly_free": bool(np.nanmin(ga) >= -1e-9),
+                             "min_g_veri": _f(min_veri, 6),
+                             "veri_icinde_temiz": bool(min_veri is not None and min_veri >= -1e-9)}
     arb = _guard(om.svi_no_arbitrage, svi) if svi else None
     metrics = _guard(om.smile_metrics, k_m, iv_m, fwd, tt)
     rnd = _guard(om.risk_neutral_density, strikes_m, mid_m, tt, float(r))
+    rnd_svi = _rnd_svi(svi, k_m, fwd, s_eff, tt, float(r)) if svi else None
 
     # Vade yapısı: birkaç vadenin ATM vol'ü (vade başına 1 zincir isteği; en fazla 6).
     term_out = None
@@ -1471,30 +1725,33 @@ def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
     if term:
         try:
             exps = sorted(str(x) for x in (chain.get("all_expiries") or []))
-            today = _date.today().isoformat()
+            today = _bugun_et().isoformat()
             ts, atms, dslices = [], [], []
-            for exp_i in [x for x in exps if x > today][:6]:
+            for exp_i in _vade_dilimleri([x for x in exps if x > today], today, vade_secimi):
                 ch = _guard(prov.get_option_chain, sym, exp_i)
                 cc = ch.get("calls") if ch else None
                 if cc is None or len(cc) < 3 or "impliedVolatility" not in cc.columns:
                     continue
-                u = float(ch.get("underlying_price") or under)
-                cd = cc.copy()
-                cd["_d"] = (cd["strike"] - u).abs()
-                iv0 = float(cd.nsmallest(1, "_d").iloc[0].get("impliedVolatility") or 0.0)
+                u = _f(ch.get("underlying_price"), 10) or under
                 d_e = days_to_expiry(str(ch.get("expiry")))
-                if iv0 > 0.001 and d_e > 0:
-                    t_i = d_e / 365.0
+                if d_e <= 0:
+                    continue
+                t_i = d_e / 365.0
+                pp_i = ch.get("puts")
+                # Ana dilimle AYNI kural (OTM, orta fiyattan IV, parite forward'ı) — EK AĞ İSTEĞİ YOK.
+                dl_i = _otm_dilim(_side(cc), _side(pp_i) if pp_i is not None and len(pp_i) else None,
+                                  u, t_i, float(r))
+                kd, ivd = dl_i["k"], dl_i["iv"]
+                if kd.size < 3:
+                    continue
+                o_i = np.argsort(kd)
+                iv0 = float(np.interp(0.0, kd[o_i], ivd[o_i]))       # ATM = k = 0'da (forward-ATM)
+                if iv0 > 0.001:
                     ts.append(t_i)
                     atms.append(iv0)
-                    # AYNI zincirden SVI dilimi de uydurulur (EK AĞ İSTEĞİ YOK) —
-                    # Dupire yerel vol yüzeyi için ∂w/∂T buradan gelir.
-                    f_i = u * math.exp(float(r) * t_i)
-                    kd = np.log(cd["strike"].to_numpy(dtype=float) / f_i)
-                    ivd = cd["impliedVolatility"].to_numpy(dtype=float)
-                    md = np.isfinite(kd) & np.isfinite(ivd) & (ivd > 0.001) & (np.abs(kd) < 1.2)
-                    if int(md.sum()) >= 5:
-                        sv_i = _guard(om.svi_fit, kd[md], ivd[md] ** 2 * t_i)
+                    # Dupire yerel vol yüzeyi için ∂w/∂T bu dilimlerden gelir.
+                    if kd.size >= 5:
+                        sv_i = _guard(om.svi_fit, kd, ivd ** 2 * t_i)
                         if sv_i:
                             dslices.append({"t": t_i, "params": sv_i})
             if len(ts) >= 2:
@@ -1537,11 +1794,18 @@ def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
     # kullanır. K_vol > ATM IV farkı doğrudan skew/kurtoz katkısıdır.
     varswap = None
     if p is not None:
-        vs = _guard(om.variance_swap_strike, c["strikes"], c["mid"], p["strikes"],
-                    p["mid"], fwd, tt, float(r))
+        # Tur-203 (BULGU-203-46): alış teklifi olmayan strike ESKİ son işlem fiyatıyla toplama giriyordu (AAPL 24 gün: K_vol
+        # %40,1 ↔ canlı kotasyonla %23,7). CBOE kuralı ve `_otm_dilim` gibi bid = 0 dışlanır; hiç teklif yoksa eski hat.
+        cc, pp = _canli_kotasyon(c), _canli_kotasyon(p)
+        vs = _guard(om.variance_swap_strike, c["strikes"][cc], c["mid"][cc], p["strikes"][pp],
+                    p["mid"][pp], fwd, tt, float(r))
         if vs:
-            atm_i = int(np.argmin(np.abs(k_m)))
-            atm_iv = float(iv_m[atm_i]) if iv_m.size else None
+            # Tur-203 (BULGU-203-41): "ATM" en yakın strike'tı (vade yapısı k=0'a enterpole eder) ve K_vol − ATM farkının
+            # TAMAMI skew sayılıyordu. Kısa vadede seyrek strike ızgarası düz σ'da bile K_vol'ü şişirir; aynı ızgara düz
+            # ATM σ ile fiyatlanır, fark bu tabana göre ölçülür (`izgara_katkisi` ayrı verilir).
+            sirali = np.argsort(k_m)
+            atm_iv = float(np.interp(0.0, k_m[sirali], iv_m[sirali]))
+            k_vol_duz = _duz_k_vol(vs, fwd, tt, float(r), atm_iv)
             varswap = {
                 "k_var": _f(vs["k_var"], 6), "k_vol": _f(vs["k_vol"], 5),
                 "variance_term": _f(vs["variance_term"], 6),
@@ -1552,8 +1816,9 @@ def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
                 "kanat_alt": _f(vs["kanat_alt"], 4), "kanat_ust": _f(vs["kanat_ust"], 4),
                 "kanat_kirpimi": _f(vs["kanat_kirpimi"], 4),
                 "atm_iv": _f(atm_iv, 5),
-                "skew_katkisi": (_f(vs["k_vol"] - atm_iv, 5)
-                                 if (vs["k_vol"] is not None and atm_iv) else None),
+                "izgara_katkisi": _f(k_vol_duz - atm_iv, 5) if k_vol_duz is not None else None,
+                "skew_katkisi": (_f(vs["k_vol"] - k_vol_duz, 5)
+                                 if (vs["k_vol"] is not None and k_vol_duz is not None) else None),
             }
 
     # Put-call parite sapması (ATM civarı): arbitraj iddiası DEĞİL, veri-sağlığı teşhisi.
@@ -1573,9 +1838,11 @@ def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
     return {
         "ok": True, "symbol": sym, "expiry": exp, "dte": int(dte),
         "underlying": _f(under, 2), "forward": _f(fwd, 2), "t_years": _f(tt, 5),
+        "forward_kaynak": dilim["forward_kaynak"], "gulumseme_kaynak": dilim["kaynak"],
+        "n_bid_sifir": dilim["n_bid_sifir"], "saglayici_iv_farki": _f(dilim["saglayici_iv_farki"], 5),
         "all_expiries": [str(e) for e in (chain.get("all_expiries") or [])][:24],
         "market": {"k": _arr(k_m, 5), "iv": _arr(iv_m, 5),
-                   "strikes": _arr(strikes_m, 2), "mid": _arr(mid_m, 3)},
+                   "strikes": _arr(strikes_m, 2), "mid": _arr(mid_m, 3), "tip": dilim["tip"]},
         "svi": _nums(svi, 6),
         "svi_curve": svi_curve, "durrleman": durrleman,
         "svi_arb": _nums(arb, 6),
@@ -1585,8 +1852,10 @@ def quant_smile(symbol: str = "SPY", expiry: str | None = None, r: float = 0.04,
             "mass": _f(rnd["mass"], 4), "n_negative": int(rnd["n_negative"]),
             "mean": _f(rnd["mean"], 3), "std": _f(rnd["std"], 3),
             "skew": _f(rnd["skew"], 3), "kurtosis": _f(rnd["kurtosis"], 3)}),
+        "rnd_svi": rnd_svi,
         "term_structure": term_out, "dupire": dupire, "varswap": varswap,
         "parity": parity,
+        "modeller": _gulumseme_modelleri(fwd, s_eff, tt, float(r), k_m, iv_m, strikes_m, mid_m, svi),
     }
 
 
@@ -1698,6 +1967,14 @@ def quant_portfolio(symbols: str = "", interval: str = "1d", lookback: int = 250
     missing, rets, ppy = got["missing"], got["rets"], got["ppy"]
     if not 0 <= herc_clusters <= len(names):
         return _fail("HERC küme sayısı 0 (otomatik) ile varlık sayısı arasında olmalı.")
+    # Tur-132 (BULGU-132-14): `max_weight=nan` isfinite denetimsiz geçip stress.monte_carlo'yu NaN yapıyordu
+    # (ham dönüş → HTTP 500).
+    if not (math.isfinite(max_weight) and 0.0 < max_weight <= 1.0):
+        return _fail("max_weight (0, 1] aralığında olmalı.")
+    if not (math.isfinite(kelly_fraction) and 0.0 <= kelly_fraction <= 1.0):
+        return _fail("kelly_fraction [0, 1] aralığında olmalı.")
+    if not (math.isfinite(target_vol) and 0.0 < target_vol <= 2.0):
+        return _fail("target_vol (0, 2] aralığında olmalı.")
 
     candidates = [{"symbol": sm, "strategy": "panel"} for sm in names]
     # Tur-79 (§4.1): Black-Litterman'ın π = δΣw_mkt önseli GERÇEK kapitalizasyon ağırlığı
@@ -1714,12 +1991,16 @@ def quant_portfolio(symbols: str = "", interval: str = "1d", lookback: int = 250
     prop = _guard(propose, candidates, panel,
                   {"max_weight": float(max_weight), "kelly_fraction": float(kelly_fraction),
                    "covariance_model": covariance_model, "herc_clusters": herc_clusters or None,
-                   "market_weights": mkt_w})
+                   "market_weights": mkt_w},
+                  persist=False)
     if prop is None or not prop.get("methods") or prop.get("covariance") is None:
         return _fail("Yöntem karşılaştırması koşulamadı (çözücü/veri).")
 
     cov = np.asarray(prop["covariance"], dtype=float)
-    mu = rets.mean(axis=0)
+    mu_log = rets.mean(axis=0)
+    # Tur-203 (BULGU-203-38): çözücü ve Sharpe ARİTMETİK μ ister (log μ + ½σ²; `compare_methods` ile aynı). Sınır log μ
+    # ile kuruluyordu → "maks-Sharpe" ucu tablodaki max_sharpe satırı değildi (Sharpe 0,88 ↔ 1,02).
+    mu = mu_log + 0.5 * np.diag(cov)
 
     # Risk KATKISI: ağırlık ≠ risk. RC_i = w_i·(Σw)_i / (wᵀΣw), toplamı 1.
     methods_out: dict[str, Any] = {}
@@ -1733,8 +2014,9 @@ def quant_portfolio(symbols: str = "", interval: str = "1d", lookback: int = 250
             "weights": [_f(x, 4) for x in w],
             "risk_contrib": [_f(x, 4) for x in rc],
             "vol_annual": _f(qm.annualize_vol(m["vol_per_bar"], ppy), 4),
-            # `rets` log fark (`_symbol_panel`) → log yıllıklandırma (Tur-78, R2-B2).
-            "return_annual": _f(qm.annualize_return(m["expected_return_per_bar"], ppy, log=True), 4),
+            # Bileşik büyüme = w·μ − ½wᵀΣw. Tur-203 (BULGU-203-39): `expected_return_per_bar` (aritmetik) yıllıklandırılıyor,
+            # her yöntemin getirisi ½σ² kadar şişiyordu; tek varlık noktaları ise bileşikti (aynı grafikte iki ölçü).
+            "return_annual": _f(qm.annualize_return(m["expected_return_per_bar"] - 0.5 * max(pvar, 0.0), ppy, log=True), 4),
             "sharpe_bar": _f(m.get("sharpe_per_bar"), 4),
             "effective_n": _f(1.0 / ss, 2) if ss > 0 else None,
             "max_weight": _f(float(np.max(np.abs(w))) if w.size else None, 4),
@@ -1758,7 +2040,7 @@ def quant_portfolio(symbols: str = "", interval: str = "1d", lookback: int = 250
             v = math.sqrt(max(float(w @ cov @ w), 0.0))
             rr = float(w @ mu)
             frontier["vol"].append(_f(qm.annualize_vol(v, ppy), 4))
-            frontier["ret"].append(_f(qm.annualize_return(rr, ppy, log=True), 4))
+            frontier["ret"].append(_f(qm.annualize_return(rr - 0.5 * v * v, ppy, log=True), 4))
             frontier["sharpe"].append(_f(rr / v * math.sqrt(ppy), 3) if v > 0 else None)
 
     sd = np.sqrt(np.clip(np.diag(cov), 1e-18, None))
@@ -1833,7 +2115,7 @@ def quant_portfolio(symbols: str = "", interval: str = "1d", lookback: int = 250
         "n_obs": int(rets.shape[0]), "ppy": ppy, "methods": methods_out,
         "asset_stats": {
             "vol_annual": [_f(qm.annualize_vol(float(x), ppy), 4) for x in sd],
-            "return_annual": [_f(qm.annualize_return(float(x), ppy, log=True), 4) for x in mu],
+            "return_annual": [_f(qm.annualize_return(float(x), ppy, log=True), 4) for x in mu_log],
         },
         "correlation": [[_f(v, 3) for v in row] for row in corr.tolist()],
         "frontier": frontier,
@@ -1845,7 +2127,7 @@ def quant_portfolio(symbols: str = "", interval: str = "1d", lookback: int = 250
         "rmt": rmt_out, "mst": mst_out, "korelasyon": korelasyon_ozeti,
         "target_vol": _f(target_vol, 4),
         "faktor": _faktor_bloku(panel, names, interval),
-        "stress": prop.get("stress"), "notes": prop.get("notes"),
+        "stress": _nums_derin(prop.get("stress")), "notes": prop.get("notes"),
         # ÖLÇÜM TAŞINMALIDIR (Tur-63): hangi piyasa önselinin kullanıldığı sayının
         # ANLAMINI değiştirir — "Black-Litterman" satırı ters-vol proxy'yle kurulduysa
         # o satır piyasa dengesini DEĞİL bir düşük-oynaklık önselini anlatır.
@@ -1908,6 +2190,8 @@ def quant_statarb(symbols: str = "", interval: str = "1d", lookback: int = 300,
     got, err = _symbol_panel(symbols, interval, lookback, min_rows=70)
     if got is None:
         return err or _fail("Panel kurulamadı.")
+    if not (math.isfinite(esik) and esik > 0):
+        return _fail("esik pozitif ve sonlu olmalı.")
     names, rets, px = got["names"], got["rets"], got["px"]
     nf = max(1, min(int(n_factors), max(1, len(names) - 1)))
 
@@ -1967,16 +2251,18 @@ def quant_statarb(symbols: str = "", interval: str = "1d", lookback: int = 300,
             }
 
     step = max(1, xs.shape[0] // 400)      # pano için seyreltme (çizim maliyeti)
+    # Tur-203 (BULGU-203-44): baştan seyreltme SON (bugünkü) barı düşürebiliyordu; ızgara sondan geriye kurulur.
+    bas = (xs.shape[0] - 1) % step
     return {
         "ok": True, "symbols": names, "missing": got["missing"], "interval": interval,
         "n_obs": int(rets.shape[0]), "esik": _f(float(esik), 3), "n_factors": int(nf),
-        "dates": got["dates"][1:][::step],
+        "dates": got["dates"][1:][bas::step],
         "assets": assets,
         "factors": {"explained": _arr(fac["explained"], 5),
                     "eigenvalues": _arr(fac["eigenvalues"], 5),
                     "weights": [[_f(v, 5) for v in row]
                                 for row in np.asarray(fac["weights"]).tolist()]},
-        "residual_cumsum": [_arr(xs[::step, j], 6) for j in range(xs.shape[1])],
+        "residual_cumsum": [_arr(xs[bas::step, j], 6) for j in range(xs.shape[1])],
         "johansen": johansen, "vecm": vecm,
         "vecm_neden": (None if rk >= 1 else
                        "Johansen %95 trace testi kointegrasyon bulmadı (rank 0) — "
@@ -1987,9 +2273,10 @@ def quant_statarb(symbols: str = "", interval: str = "1d", lookback: int = 300,
 def _naive_index_tz(provider_name: str) -> str | None:
     """Naive bar indeksinin saat dilimi — TAHMİN EDİLMEZ, doğrulanmış sağlayıcıya göre eşlenir.
     Alpaca `_normalize_alpaca_bars` ve hub köprüsü naive-UTC üretir (Tur-77'de okundu);
-    yfinance tz-farkında ET döndürür (bu dala hiç girmez). Doğrulanmamış sağlayıcı → None."""
+    yfinance de Tur-90'dan beri naive-UTC döndürür (Tur-202, BULGU-202-18: burada unutulmuştu → yfinance'te U-eğrisi
+    hep SAAT_DILIMI_DOGRULANAMADI). Doğrulanmamış sağlayıcı → None."""
     ad = (provider_name or "").lower()
-    return "UTC" if ("alpaca" in ad or "hub" in ad) else None
+    return "UTC" if any(x in ad for x in ("alpaca", "hub", "yfinance")) else None
 
 
 def _ucurve_block(symbol: str, interval: str = "15m", lookback: int = _MAX_LOOKBACK) -> dict:
@@ -2035,6 +2322,8 @@ def quant_micro(symbol: str = "SPY", interval: str = "1h", lookback: int = 600) 
     from nihai.ai import microstructure as ms
     from nihai.ai import quant_math as qm
 
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
     data = _ohlc(symbol, interval, lookback)
     if data is None:
         return _fail(f"{symbol} için bar verisi alınamadı.", symbol=symbol)
@@ -2048,7 +2337,7 @@ def quant_micro(symbol: str = "SPY", interval: str = "1h", lookback: int = 600) 
     jump = _guard(ms.jump_split, rets)
     tsrv = _guard(ms.two_scale_rv, close, 5)
     roll = _guard(ms.roll_spread, close)
-    cs = (_guard(ms.corwin_schultz_spread, h, low)
+    cs = (_guard(ms.corwin_schultz_spread, h, low, close)
           if (h is not None and low is not None) else None)
 
     amihud = kyle = vpin_res = None
@@ -2062,11 +2351,14 @@ def quant_micro(symbol: str = "SPY", interval: str = "1h", lookback: int = 600) 
             kyle = _guard(ms.kyle_lambda, dp[-m:], signed[-m:])
         vpin_res = _guard(ms.vpin, close, vol, 50)
 
-    # HAR-RV: bar serisinden RV serisi kur (her nokta = w barlık pencere), fit + öngörü.
+    # HAR-RV: bar serisinden RV serisi kur (her nokta = w barlık ÖRTÜŞMEYEN blok), fit + öngörü.
+    # Tur-128 (BULGU-128-70, Gemini 3. tur): eskiden 1 bar adımlı ÖRTÜŞEN pencere (ardışık noktalar 20/21 kareyi
+    # paylaşır) veriliyordu → saf beyaz gürültüde R² 0,88 / kalıcılık 0,90 (mekanik otokorelasyon) ve "1 adım öngörü"
+    # zaten gerçekleşmiş pencerenin 20/21'iydi. Bloklar örtüşmez; ≥ 30 blok için pencere daraltılır.
     har = None
-    w = max(5, min(21, rets.size // 20))
+    w = max(1, min(21, rets.size // 40))
     rv_series = np.array([float(np.dot(rets[i - w:i], rets[i - w:i]))
-                          for i in range(w, rets.size + 1)])
+                          for i in range(rets.size % w + w, rets.size + 1, w)])
     if rv_series.size >= 30:
         model = _guard(ms.har_rv_fit, rv_series, True)
         if model:
@@ -2083,6 +2375,8 @@ def quant_micro(symbol: str = "SPY", interval: str = "1h", lookback: int = 600) 
                 "n": int(model["n"]), "window_bars": int(w),
                 "rv_vol": [_annv(v) for v in rv_series],
                 "forecast_1": _annv(f1), "forecast_5": _annv(f5),
+                "cj": (_har_cj(_gece_ayikla(rets, data["dates"], data["open"], close), data["dates"][1:])
+                       if interval != "1d" else None),
             }
 
     return {
@@ -2101,6 +2395,7 @@ def quant_micro(symbol: str = "SPY", interval: str = "1h", lookback: int = 600) 
             "n_buckets": int(vpin_res["n_buckets"]), "causal": bool(vpin_res.get("causal"))}),
         "har": har,
         "ucurve": _ucurve_block(symbol),
+        "hawkes": _guard(_hawkes_blok, rets, data["dates"][1:], interval),
     }
 
 
@@ -2153,7 +2448,7 @@ def quant_execution(q: float = 10000.0, sigma: float = 0.02, eta: float = 1e-6,
 # ===========================================================================
 @router.get("/api/quant/kelly")
 def quant_kelly(p_win: float = 0.55, win_loss: float = 1.5, fraction: float = 0.25,
-                cap: float = 0.02) -> dict:
+                cap: float = 0.02, n_islem: int = 100) -> dict:
     """Bahis oranı → beklenen log-büyüme eğrisi; tam/kesirli Kelly noktaları işaretlenir."""
     from nihai.ai import quant_math as qm
 
@@ -2161,6 +2456,8 @@ def quant_kelly(p_win: float = 0.55, win_loss: float = 1.5, fraction: float = 0.
         p, b = float(p_win), float(win_loss)
     except (TypeError, ValueError):
         return _fail("Geçersiz sayısal girdi.")
+    if not all(math.isfinite(float(x)) for x in (p, b, fraction, cap)):
+        return _fail("p_win, win_loss, fraction ve cap sonlu olmalı.")   # Tur-132 (BULGU-132-22)
     if not (0.0 < p < 1.0) or b <= 0:
         return _fail("p_win (0,1) aralığında, win_loss > 0 olmalı.")
 
@@ -2216,7 +2513,35 @@ def quant_kelly(p_win: float = 0.55, win_loss: float = 1.5, fraction: float = 0.
         "breakeven_p": _f(1.0 / (1.0 + b), 4),
         "p_grid": _arr(p_grid, 4), "kelly_by_p": k_by_p,
         "edge": _f(p * b - (1.0 - p), 4), "cpt": cpt_out,
+        "bayes": _bayes_kelly_ozet(p, b, n_islem, float(fraction)),
     }
+
+
+# Tur-189: vade yapısı/Dupire dilimleri hangi vadelerden kurulsun. 'ilk' = en yakın 6 vade (Tur-56'dan beri; 2B panel
+# bunu kullanır, bit-denk). Günlük vadesi olan dayanakta (SPY/QQQ) ilk 6 vade yalnız ~2 haftayı kapsar ve yüzey bir
+# şeride iner → 'yayik' her hedef güne (7…182) EN YAKIN vadeyi bir kez seçer (3B yüzey, `api_3b.iv_yuzeyi`). İkisi de en
+# çok 6 zincir isteğidir; seçim kuralı dışında dilim hesabı aynıdır.
+_YAYIK_HEDEF_GUN = (7, 14, 30, 60, 91, 182)
+
+
+def _vade_dilimleri(gelecek: list[str], bugun: str, kip: str) -> list[str]:
+    if kip != "yayik":
+        return gelecek[:6]
+    from datetime import date as _d
+
+    try:
+        b0 = _d.fromisoformat(bugun)
+        gun = [(_d.fromisoformat(x[:10]) - b0).days for x in gelecek]
+    except ValueError:
+        return gelecek[:6]
+    secilen: list[str] = []
+    for h in _YAYIK_HEDEF_GUN:
+        if not gun:
+            break
+        i = min(range(len(gun)), key=lambda k: abs(gun[k] - h))
+        if gelecek[i] not in secilen:
+            secilen.append(gelecek[i])
+    return sorted(secilen)
 
 
 def _expiry_years(expiry: str) -> float | None:
@@ -2241,11 +2566,15 @@ def quant_flow(symbol: str = "SPY", expiry: str | None = None, interval: str = "
     from nihai.ai import microstructure as ms
     from nihai.ai import option_flow as of
 
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
     sym = symbol.upper().strip()
     out: dict[str, Any] = {"ok": True, "symbol": sym, "options": None, "bar": None,
                            "short": None, "notlar": []}
 
     # --- 1) Opsiyon zinciri tarafı -------------------------------------------------
+    if not (math.isfinite(r) and abs(r) <= 1.0):
+        return _fail("r (yıllık faiz) −1…1 aralığında sonlu olmalı.", symbol=sym)
     chain: dict = {}
     try:
         prov = _provider()
@@ -2260,16 +2589,17 @@ def quant_flow(symbol: str = "SPY", expiry: str | None = None, interval: str = "
     if chain and "calls" in chain:
         from nihai.risk.options_analyzer import days_to_expiry
         calls, puts = chain.get("calls"), chain.get("puts")
-        under = float(chain.get("underlying_price") or 0.0)
+        under = _f(chain.get("underlying_price"), 10) or 0.0
         exp = str(chain.get("expiry"))
         dte = days_to_expiry(exp)
         tt = _expiry_years(exp)
         if under > 0 and tt is not None and tt > 0:
-            gex = _guard(of.dealer_gamma_exposure, calls, puts, under, tt, float(r))
+            calls_g, puts_g, gex_kapsam = _gex_zinciri(calls, puts)
+            gex = _guard(of.dealer_gamma_exposure, calls_g, puts_g, under, tt, float(r))
             pcr = _guard(of.put_call_ratio, calls, puts)
             mp = _guard(of.max_pain, calls, puts)
             uoa = _guard(of.unusual_activity, calls, puts)
-            vc = _guard(of.dealer_vanna_charm, calls, puts, under, tt, float(r))
+            vc = _guard(of.dealer_vanna_charm, calls_g, puts_g, under, tt, float(r))
             out["options"] = {
                 "expiry": exp, "dte": int(dte), "spot": _f(under, 4),
                 "t_years": tt, "expiry_convention": "NYSE_PM",
@@ -2307,8 +2637,9 @@ def quant_flow(symbol: str = "SPY", expiry: str | None = None, interval: str = "
                     "rows": [{k: (_f(v, 4) if isinstance(v, float) else v)
                               for k, v in row.items()} for row in uoa["rows"]],
                     "n_hit": uoa["n_hit"]},
+                "gex_kapsam": gex_kapsam,
                 "vanna_charm": _nums(vc),
-                "hedging_clock": _guard(of.dealer_hedging_clock, calls, puts, under, tt, float(r),
+                "hedging_clock": _guard(of.dealer_hedging_clock, calls_g, puts_g, under, tt, float(r),
                                          hours=clock_hours, iv_change_per_hour=iv_change_per_hour),
             }
         else:
@@ -2485,8 +2816,12 @@ def quant_macro(since: str = "2015-01-01", history: int = 500,
 # 15) ŞİRKET TEMELLERİ — SEC EDGAR XBRL (Tur-76 — Bölüm 9)
 # ===========================================================================
 def _market_cap(symbol: str, hisse_adedi: float | None,
-                as_of: str | None = None) -> tuple[float | None, str]:
-    """Piyasa değeri = son kapanış × hisse adedi. Adet yoksa **None** (uydurma yok)."""
+                as_of: str | None = None, adet_tarihi=None) -> tuple[float | None, str]:
+    """Piyasa değeri = son kapanış × hisse adedi. Adet yoksa **None** (uydurma yok).
+
+    Tur-202 (BULGU-202-20): barlar BUGÜNE göre bölünme düzeltmelidir, 10-K adedi beyan gününün ham adedidir → aradaki
+    bölünme kadar yanlış (NVDA, 2024-05-01: 10 kat küçük; Altman Z ve verimler de). `adet_tarihi` (beyan günü) verilirse
+    adet, o günden SONRAKİ bölünmelerin çarpımıyla fiyatın tabanına taşınır; bölünme listesi okunamazsa kaynak alanı söyler."""
     if hisse_adedi is None or hisse_adedi <= 0:
         return None, "hisse_adedi_yok"
     bars = _guard(_bars_raw, symbol, "1d", _MAX_LOOKBACK if as_of else 5)
@@ -2495,21 +2830,42 @@ def _market_cap(symbol: str, hisse_adedi: float | None,
     try:
         if as_of:
             import pandas as pd
+            # Tur-202 (BULGU-202-21): günlük bar ET gece yarısını naive-UTC (04:00/05:00) taşır; 00:00 kesimi `as_of`
+            # gününün KENDİ barını her zaman dışlıyordu. Kıyas gün düzeyinde.
             cutoff = pd.Timestamp(as_of)
-            index = pd.DatetimeIndex(bars.index)
             if cutoff.tzinfo is not None:
-                cutoff = cutoff.tz_convert("UTC").tz_localize(None)
+                cutoff = cutoff.tz_convert("America/New_York").tz_localize(None)
+            index = pd.DatetimeIndex(bars.index)
             if index.tz is not None:
                 index = index.tz_convert("UTC").tz_localize(None)
-            bars = bars[index <= cutoff]
+            bars = bars[index.normalize() <= cutoff.normalize()]
         px = float(bars["close"].dropna().iloc[-1])
     except (KeyError, IndexError, ValueError):
         return None, "fiyat_yok"
-    return px * float(hisse_adedi), "kapanis_x_10K_hisse_adedi"
+    kaynak, kat = "kapanis_x_10K_hisse_adedi", 1.0
+    if adet_tarihi is not None:
+        from nihai.risk.bolunme import tum_bolunmeler
+        liste = tum_bolunmeler(symbol)
+        if liste is None:
+            kaynak += "_bolunme_olculemedi"
+        else:
+            for gun, oran in liste:
+                kat *= oran if gun > adet_tarihi else 1.0
+            kaynak += "_bolunme_duzeltmeli" if kat != 1.0 else ""
+    return px * float(hisse_adedi) * kat, kaynak
+
+
+def _adet_beyan_gunu(ham, donem_sonu, as_of: str | None):
+    """Cari dönemin 10-K hisse adedinin BEYAN günü (`annual_frame` ile aynı seçim: o dönem sonu için bilinen son beyan)."""
+    from nihai.data import edgar_facts as ef
+    d = ef.bilinen(ham, as_of=as_of)
+    d = d[(d["kalem"] == "hisse_adedi") & d["form"].astype(str).str.startswith("10-K")
+          & (d["end"].astype(str).str[:10] == str(donem_sonu)[:10])]
+    return None if d.empty else d["filed"].max().date()
 
 
 @router.get("/api/quant/fundamentals")
-def quant_fundamentals(symbol: str = "AAPL", as_of: str | None = None,
+def quant_fundamentals(request: Request, symbol: str = "AAPL", as_of: str | None = None,
                        fetch: bool = False) -> dict:
     """Sembolün 10-K temelleri + sekiz skor + olay dosyalamaları (KARAR-DIŞI).
 
@@ -2519,7 +2875,10 @@ def quant_fundamentals(symbol: str = "AAPL", as_of: str | None = None,
     """
     from nihai.ai import fundamentals as fu
     from nihai.data import edgar_facts as ef
+    from nihai.web.web_dashboard import istek_yetkili
 
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
     ham = _guard(ef.facts, symbol.upper(), fetch=fetch)
     if ham is None or getattr(ham, "empty", True):
         return _fail("EDGAR_ONBELLEK_YOK", symbol=symbol.upper(),
@@ -2534,7 +2893,13 @@ def quant_fundamentals(symbol: str = "AAPL", as_of: str | None = None,
     if not cari:
         return _fail("DONEM_YOK", symbol=symbol.upper(), as_of=as_of)
 
-    mcap, mcap_kaynak = _market_cap(symbol.upper(), cari.get("hisse_adedi"), as_of)
+    # Tur-185 (13Y-3): `fetch=False` olsa dahi `_market_cap` canlı kapanış barı çekebiliyor;
+    # yetkisiz/çapraz-tarayıcı isteğinde dış ağ çağrısı açma.
+    if istek_yetkili(request):
+        mcap, mcap_kaynak = _market_cap(symbol.upper(), cari.get("hisse_adedi"), as_of,
+                                        _guard(_adet_beyan_gunu, ham, cari.get("_donem_sonu"), as_of))
+    else:
+        mcap, mcap_kaynak = None, "yetki_gerekli"
     median = ef.median_snapshot(as_of=as_of)
     history = [{"_donem_sonu": str(t.date()), **row.to_dict()}
                for t, row in yillik.iterrows()]
@@ -2637,6 +3002,11 @@ def quant_drift(interval: str = "1m", ref_gun: int = 60, cur_gun: int = 30,
     from nihai.ai import drift_monitor as dm
     from nihai.config import DATA_DIR
 
+    # Tur-134 (BULGU-134-K1): kimliksiz uçta `bins` sınırsızdı (500.000 kova → çok-GB bellek). 2–50 dışı REDDEDİLİR.
+    if isinstance(bins, bool) or not 2 <= int(bins) <= 50 or not 2 <= int(min_n) <= 1_000_000:
+        return _fail("PARAMETRE_ARALIK_DISI", ipucu="bins 2–50, min_n 2–1.000.000 olmalı")
+    if not (math.isfinite(alpha) and 0.0 < alpha < 1.0):
+        return _fail("PARAMETRE_ARALIK_DISI", ipucu="alpha (0, 1) aralığında olmalı")
     yol = DATA_DIR / "live_features_log.csv"
     if not yol.exists():
         return _fail("CANLI_OZELLIK_LOGU_YOK", yol=str(yol),
@@ -2646,8 +3016,9 @@ def quant_drift(interval: str = "1m", ref_gun: int = 60, cur_gun: int = 30,
         return _fail("LOG_BOS_VEYA_ARALIK_YOK", interval=interval, yol=str(yol))
 
     son = pd.to_datetime(ham["bar_ts"]).max()
-    cur_bas = son - pd.Timedelta(days=int(max(1, cur_gun)))
-    ref_bas = cur_bas - pd.Timedelta(days=int(max(1, ref_gun)))
+    # Tur-132 (BULGU-132-14): `cur_gun=10**9` → OutOfBoundsTimedelta (HTTP 500); pencereler 1–3650 gün.
+    cur_bas = son - pd.Timedelta(days=max(1, min(int(cur_gun), 3650)))
+    ref_bas = cur_bas - pd.Timedelta(days=max(1, min(int(ref_gun), 3650)))
     ref = ham[(ham["bar_ts"] >= ref_bas) & (ham["bar_ts"] < cur_bas)]
     cur = ham[ham["bar_ts"] >= cur_bas]
 
@@ -2673,9 +3044,18 @@ def quant_drift(interval: str = "1m", ref_gun: int = 60, cur_gun: int = 30,
         ref, cur = ref[~aday_maske.loc[ref.index]], cur[~aday_maske.loc[cur.index]]
 
     if len(ref) < min_n or len(cur) < min_n:
+        # Tur-124 (BULGU-124-3): aday nüfusu cari pencerede BOŞSA neden açıkça söylenir — quant kipinde canlı
+        # tahmin servisi aday üretmiyor (BULGU-102-1) ve panel varsayılanı kalıcı olarak "yetersiz" kalıyordu.
+        # Ölçülebilir alternatif (homojen aday-dışı nüfus) önerilir; nüfuslar YİNE karıştırılmaz (BULGU-79-2).
+        ipucu = None
+        if populasyon == "aday" and karne["cur_aday"] == 0 and karne["ref_aday"] > 0:
+            dis_n = karne["cur_n"] - karne["cur_aday"]
+            ipucu = (f"Cari pencerede ({cur_gun} gün) hiç ADAY satırı yok: canlı tahmin servisi bu dönemde aday "
+                     f"üretmedi (quant kipinde beklenen, BULGU-102-1). Aday-dışı nüfus ölçülebilir: "
+                     f"cari {dis_n} satır → populasyon=aday_disi.")
         return _fail(f"PENCERE_YETERSIZ (ref={len(ref)}, cari={len(cur)}, "
                      f"gereken={min_n})", n_ref=int(len(ref)), n_cur=int(len(cur)),
-                     populasyon=populasyon, populasyon_karnesi=karne,
+                     populasyon=populasyon, populasyon_karnesi=karne, ipucu=ipucu,
                      ilk_bar=str(ham["bar_ts"].min())[:19], son_bar=str(son)[:19])
 
     rapor = _guard(dm.feature_drift_report, ref, cur, min_n=min_n, alpha=alpha, bins=bins)
@@ -2727,14 +3107,18 @@ def quant_econometrics(symbols: str = "", symbol: str = "SPY", interval: str = "
     from nihai.ai import econometrics as ec
     from nihai.ai import quant_math as qm
 
-    out: dict[str, Any] = {"ok": True, "interval": interval, "horizon": int(horizon)}
+    # Tur-132 (BULGU-132-1): `horizon=10000000` (horizon, N, N) float64 ayırıyordu (N=10'da 8 GB) → 1–60 bar.
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
+    hz = max(1, min(int(horizon), 60))
+    out: dict[str, Any] = {"ok": True, "interval": interval, "horizon": hz}
 
     dcc = None
     veri, hata = _symbol_panel(symbols, interval, lookback, min_rows=260)
     if veri is not None:
         fit = _guard(ec.dcc_garch_fit, veri["rets"])
         if fit is not None:
-            ileri = _guard(ec.dcc_forecast, fit, int(horizon))
+            ileri = _guard(ec.dcc_forecast, fit, hz)
             yollar = np.asarray(fit["corr_path"], dtype=float)   # (T, ikili_sayısı)
             R_son = np.asarray(fit["R_last"], dtype=float)
             dcc = {
@@ -2752,8 +3136,10 @@ def quant_econometrics(symbols: str = "", symbol: str = "SPY", interval: str = "
                 "ikili_yollar": [_arr(yollar[:, k], 6)
                                  for k in range(min(yollar.shape[1], 10))],
                 "R_son": [[_f(v) for v in row] for row in R_son],
-                "R_ileri": ([[_f(v) for v in row]
-                             for row in np.asarray(ileri["R"], dtype=float)]
+                # Tur-132 (BULGU-132-15): `ileri["R"]` (horizon, N, N) 3B'dir; iki iç içe döngü her `v`'yi 1B
+                # dizi görüp `_f` → None yapıyordu (R_ileri her istekte [[None, None], ...]). Ufuk başına N×N matris.
+                "R_ileri": ([[[_f(v) for v in row] for row in mat]
+                             for mat in np.asarray(ileri["R"], dtype=float)]
                             if ileri else None),
                 "n": int(fit.get("n") or 0), "N": int(fit.get("N") or 0),
             }
@@ -2816,16 +3202,28 @@ def quant_tda(symbols: str = "", interval: str = "1d", lookback: int = 500,
     """
     from nihai.ai import tda as td
 
-    veri, hata = _symbol_panel(symbols, interval, lookback, min_rows=int(window) + 20)
+    # Tur-132 (BULGU-132-1, Gemini 5. denetim K1): kimliksiz GET'te `k_max=1000000` her pencerede
+    # (k_max × 2000) float64 manzara ayırıyordu (16 GB → canlı süreç OOM); `window=200&step=1` 1.300 pencerede
+    # pencere başı ~12,5 sn Rips (ölçüldü: w=50 0,05 sn · 100 0,76 · 150 4,0 · 200 12,6). Sınırlar: k_max 1–10,
+    # pencere 10–100, kayan pencere sayısı ~15 sn'lik hesap BÜTÇESİNE göre adım büyütülerek kırpılır.
+    w = max(10, min(int(window), _TDA_PENCERE_TAVAN))
+    kmax = max(1, min(int(k_max), _TDA_KMAX_TAVAN))
+    veri, hata = _symbol_panel(symbols, interval, lookback, min_rows=w + 20)
     if veri is None:
         return hata or _fail("panel kurulamadı")
     rets = veri["rets"]
-    w = int(window)
-    kayan = _guard(td.sliding_window_tda, rets, window=w, step=int(step),
-                   k_max=int(k_max), standardize=bool(standardize))
-    diag = _guard(td.rips_persistence, rets[-w:])
-    norms = _guard(td.landscape_norms, (diag or {}).get("h1"), k_max=int(k_max))
-    manzara = _guard(td.persistence_landscape, (diag or {}).get("h1"), k_max=int(k_max))
+    adim = _tda_adim(int(rets.shape[0]), w, int(step))
+    kayan = _guard(td.sliding_window_tda, rets, window=w, step=adim,
+                   k_max=kmax, standardize=bool(standardize))
+    # Tur-128 (BULGU-128-89): son pencerenin çubukları/manzarası kayan seriyle AYNI ölçekte — `standardize` açıkken
+    # kayan pencere z-ölçeklenip son pencere ham getiriyle kuruluyordu (aynı yanıtta ~16.000× ölçek farkı).
+    son_pencere = rets[-w:]
+    if bool(standardize):
+        sd = np.std(son_pencere, axis=0)
+        son_pencere = son_pencere / np.where(sd > 0, sd, 1.0)   # kayanla aynı: merkezleme yok (Rips öteleme-değişmez)
+    diag = _guard(td.rips_persistence, son_pencere)
+    norms = _guard(td.landscape_norms, (diag or {}).get("h1"), k_max=kmax)
+    manzara = _guard(td.persistence_landscape, (diag or {}).get("h1"), k_max=kmax)
 
     def _cubuk(bars: Any) -> list[dict]:
         arr = np.asarray(bars, dtype=float) if bars is not None else np.empty((0, 2))
@@ -2852,7 +3250,8 @@ def quant_tda(symbols: str = "", interval: str = "1d", lookback: int = 500,
 
     return {
         "ok": True, "names": veri["names"], "interval": interval,
-        "window": w, "step": int(step), "n_obs": int(rets.shape[0]),
+        "window": w, "step": adim, "istenen": {"window": int(window), "step": int(step), "k_max": int(k_max)},
+        "k_max": kmax, "n_obs": int(rets.shape[0]),
         "boyut": int(rets.shape[1]), "missing": veri["missing"],
         "H0": _cubuk((diag or {}).get("h0")), "H1": _cubuk((diag or {}).get("h1")),
         "n_H0": int(np.asarray((diag or {}).get("h0", [])).reshape(-1, 2).shape[0]),
@@ -2887,6 +3286,8 @@ def quant_dispersion(etf: str = "SPY", n_top: int = 50, fetch: bool = False,
     from nihai.data import cboe_data as cb
     from nihai.data import etf_holdings as eh
 
+    if int(n_top) < 2:
+        return _fail("PARAMETRE_ARALIK_DISI", ipucu="n_top en az 2 olmalı", n_top=int(n_top))
     sepet = _guard(eh.holdings, etf.upper(), fetch=fetch)
     if sepet is None or getattr(sepet, "empty", True):
         return _fail("SEPET_ONBELLEKTE_YOK", etf=etf.upper(),
@@ -2949,3 +3350,949 @@ def quant_dispersion(etf: str = "SPY", n_top: int = 50, fetch: bool = False,
         "cor1m": cor1m, "ileri_varyans": ileri,
         "agirlik_pit_acigi": bool(kare.attrs.get("agirlik_sabit", True)),
     }
+
+
+def _trend_karne_ozeti() -> dict | None:
+    """Tur-121 karnesinden panoya kanıt tablosu: pencere başı Sharpe (motor medyanı, T0, T1, q1 medyanı, B0)
+    + üç hükmün birleşik z'si. Karne yoksa None (ölçüm yokluğu — uydurma tablo basılmaz)."""
+    import json
+
+    from nihai.signals import quant_portfoy as qp
+    try:
+        k = json.loads(qp.KARNE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pen: dict[str, dict] = {}
+    for ad, b in (k.get("pencereler") or {}).items():
+        ko = b.get("kollar") or {}
+        mo, mq = b.get("motor_q0") or {}, b.get("motor_q1") or {}
+        pen[ad] = {"motor_q0_medyan": _f(mo.get("sharpe_medyan"), 3), "motor_q1_medyan": _f(mq.get("sharpe_medyan"), 3),
+                   "T0": _f((ko.get("T0") or {}).get("sharpe"), 3), "T1": _f((ko.get("T1") or {}).get("sharpe"), 3),
+                   "B0": _f((ko.get("B0") or {}).get("sharpe"), 3),
+                   "devir_T0": _f((ko.get("T0") or {}).get("devir_yillik"), 2),
+                   "devir_T1": _f((ko.get("T1") or {}).get("devir_yillik"), 2)}
+    hip = {ad: {"gecti": h.get("gecti"), "birlesik_z": _f(h.get("birlesik_z"), 3),
+                "pencere_kosulu": h.get("pencere_kosulu"), "holm": h.get("holm")}
+           for ad, h in (k.get("hipotez") or {}).items()}
+    return {"uretim": k.get("uretim"), "c_son": k.get("c_son"), "hukum": k.get("hukum"), "hipotez": hip,
+            "pencereler": pen, "hayatta_kalan": _hayatta_kalan_ozeti()}
+
+
+def _hayatta_kalan_ozeti() -> dict | None:
+    """Tur-138 (K2) ölçümü: yukarıdaki pencere Sharpe'ları BUGÜNÜN izleme listesiyle geriye dönük kuruldu. Aynı motorun
+    2017-12-29 S&P 500 üyeliğinden rastgele 30'luk sepetlerdeki dağılımı + aynı sepetin al-tutu (teşhis) panoda kanıtın
+    YANINDA durur — yanlı kanıt uyarısız gösterilmez. Karne yoksa None (ölçüm yokluğu, uydurma yok)."""
+    import json
+
+    from nihai.config import DATA_DIR
+    try:
+        k = json.loads((DATA_DIR / "tur138_hayatta_kalan_karnesi.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    W, R = k.get("W") or {}, k.get("R") or {}
+    tes = (k.get("teshis_sonradan") or {}).get("R_medyan") or {}
+    pas = k.get("pasif") or {}
+    return {"pencere": k.get("pencere"), "W_sharpe": _f(W.get("sharpe"), 3), "R_sharpe_medyan": _f(R.get("sharpe_medyan"), 3),
+            "R_sharpe_p90": _f(R.get("sharpe_p90"), 3), "W_yuzdelik": _f(k.get("W_sharpe_yuzdeligi"), 1),
+            "R_n": R.get("n"), "al_tut_medyan": _f(tes.get("ew_al_tut"), 3),
+            "spy_sharpe": _f((pas.get("SPY") or {}).get("sharpe"), 3),
+            "altmis_kirk_sharpe": _f((pas.get("60/40") or {}).get("sharpe"), 3), "hukum": k.get("hukum")}
+
+
+@router.get("/api/quant/trend_portfoy")
+def quant_trend_portfoy(evren: Literal["odak", "odak+etf", "etf"] | None = None,
+                        skor: Literal["tsmom", "ewmac", "kirilim", "birlesik", "kesitsel", "donus",
+                                      "yuksek52"] | None = None, uzun_kisa: bool = False,
+                        hedef_sigma: float = 0.15, lookback: int = 600) -> dict:
+    """Tur-121 hedef-ağırlık PLANI (salt-okunur; emir/karar yolu DEĞİŞMEZ).
+
+    Varsayılanlar ön-kayıtlı karnenin hükmüdür (`quant_portfoy.varsayilanlar`): H2 geçtiyse skor EWMAC, H3
+    geçtiyse ETF kolu açık, H1 geçtiyse kip 'öneri' (aksi 'bilgi'). Odak = canlı quant'ın ölçtüğü katman
+    (`watchlist.partition(FOCUSED_TOP_N)["focused"]`, canlı `main._quant_odak` ile aynı kaynak). Günlük barlar
+    sağlayıcıdan paralel çekilir; çekilemeyen sembol `eksik`e yazılır ve plana GİRMEZ (doldurulmaz)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from nihai.config import FOCUSED_TOP_N, get_sector
+    from nihai.data.market_calendar import kapanmis_gunluk
+    from nihai.signals import quant as qq
+    from nihai.signals import quant_portfoy as qp
+
+    v = qp.varsayilanlar()
+    ev = evren or ("odak+etf" if v["etf_kolu"] else "odak")
+    if not (0.01 <= float(hedef_sigma) <= 0.60):
+        return _fail("hedef_sigma 0,01 ile 0,60 arasında olmalı (yıllık).")
+    gruplar: dict[str, str] = {}
+    if ev in ("odak", "odak+etf"):
+        try:
+            import nihai.execution.watchlist as wl
+            odak = list(wl.partition(FOCUSED_TOP_N)["focused"])
+        except Exception:  # noqa: BLE001 — izleme listesi okunamazsa odak boş kalır (fail-soft)
+            odak = []
+        gruplar.update({s.upper(): get_sector(s) for s in odak})
+    if ev in ("odak+etf", "etf"):
+        gruplar.update(qp.etf_gruplari())
+    if not gruplar:
+        return _fail("Evren boş (odak listesi okunamadı).", evren=ev)
+    lb = max(qq.MIN_BAR + 1, min(int(lookback), _MAX_LOOKBACK))
+
+    def _cek(sm: str):
+        # Tur-122 (BULGU-122-1): seans açıkken oluşmakta olan BUGÜN barı atılır — canlı tarama ve /api/analyze ile
+        # aynı kural (Tur-106, BULGU-106-17); aksi hâlde plan/aile skoru yarım günün fiyatına göre kurulurdu.
+        return sm, kapanmis_gunluk(_bars_raw(sm, "1d", lb))
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        cekilen = dict(ex.map(_cek, list(gruplar)))
+    data = {s: d[["open", "high", "low", "close"]] for s, d in cekilen.items()
+            if d is not None and {"open", "high", "low", "close"} <= set(d.columns)}
+    eksik = sorted(set(gruplar) - set(data))
+    if not data:
+        return _fail("Hiçbir sembolün günlük barı alınamadı.", evren=ev, eksik=eksik[:40])
+    ayar = qp.Ayar(skor=skor or v["skor"], hedef_sigma=float(hedef_sigma), uzun_yalniz=not uzun_kisa,
+                   uzun_yalniz_gruplar=(tuple(sorted({g for g in gruplar.values() if not g.startswith("ETF_")}))
+                                        if uzun_kisa else ()))
+    p = _guard(qp.plan, data, ayar, gruplar)
+    if p is None:
+        return _fail("Plan kurulamadı.", evren=ev)
+    if not p.get("hazir"):
+        return _fail(f"Plan hazır değil: {p.get('neden')}", evren=ev, ayrinti=p)
+    grup_brut: dict[str, float] = {}
+    for x in p["satirlar"]:
+        grup_brut[x["grup"]] = round(grup_brut.get(x["grup"], 0.0) + abs(x["agirlik"]), 4)
+    return {"ok": True, "evren": ev, "kip": v["kip"], "varsayilan": {k: v[k] for k in ("skor", "etf_kolu", "kip")},
+            "tarih": p["tarih"], "ayar": p["ayar"], "brut": p["brut"], "net": p["net"],
+            "sigma_ex_ante": p["sigma_ex_ante"], "sigma_tavan_oncesi": p["sigma_tavan_oncesi"],
+            "baglayan": p["baglayan"], "aktif": p["aktif"], "n_sembol": len(data), "eksik": eksik[:40],
+            "satirlar": p["satirlar"], "grup_brut": dict(sorted(grup_brut.items(), key=lambda kv: -kv[1])),
+            "karne": _trend_karne_ozeti(),
+            "uyari": "PLAN — emir değildir; canlı emir yolu (motor) Tur-121'de DEĞİŞMEDİ."}
+
+
+def _aile_karne_ozeti() -> dict | None:
+    """Tur-122 karnesinden panoya: aile × pencere Sharpe, hüküm, önerilen skor, getiri korelasyonu (C). Yoksa None."""
+    import json
+
+    from nihai.signals import quant_portfoy as qp
+    try:
+        k = json.loads(qp.KARNE_122.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pencereler = ("A", "B", "C", "Z")
+    sharpe = {a: [_f((b.get(p) or {}).get("sharpe"), 3) for p in pencereler] for a, b in (k.get("aileler") or {}).items()}
+    hip = {a: {"gecti": h.get("gecti"), "birlesik_z": _f(h.get("birlesik_z"), 3), "olumlu": h.get("olumlu_pencere")}
+           for a, h in (k.get("hipotez") or {}).items()}
+    return {"uretim": k.get("uretim"), "taban": k.get("taban"), "onerilen_skor": k.get("onerilen_skor"),
+            "pencereler": list(pencereler), "sharpe": sharpe, "hipotez": hip,
+            "korelasyon": k.get("korelasyon_C"), "on_kosul": (k.get("on_kosul_f") or {}).get("tamam")}
+
+
+def _ileri_sinama_ozeti(kok: Path | None = None) -> dict | None:
+    """İleri sınamanın son raporu (`data/ileri_quant_portfoy/rapor.json`, `guncelle` yazar). Yoksa None.
+
+    Tur-149 (BULGU-149-1): `guncelle` yazılmış satırlar yeniden hesapla tutmadığında (kanarya kilidi geçti → kod aynı →
+    VERİ REVİZYONU, Tur-134) deftere yazmadan `uyusmazlik_teshisi.json` bırakıp çıkış 3 ile durur; rapor ESKİ kalır ve
+    pano onu "BIRIKIYOR" diye gösteriyordu. Teşhis rapordan yeniyse `donuk` bloğu eklenir (defter bu tarihten sonra
+    ilerlemiyor; çözüm ön-kayıt §3 ↔ düzeltilmiş veri çelişkisi hakkında operatör kararı)."""
+    import json
+    kok = kok or Path(__file__).resolve().parents[2] / "data" / "ileri_quant_portfoy"
+    try:
+        rapor = json.loads((kok / "rapor.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    teshis_path = kok / "uyusmazlik_teshisi.json"
+    if teshis_path.exists():
+        try:
+            teshis = json.loads(teshis_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            teshis = None
+        if isinstance(teshis, dict) and str(teshis.get("zaman") or "") > str(rapor.get("uretim") or ""):
+            uy = teshis.get("uyusmayan") or []
+            rapor["donuk"] = {
+                "teshis_zamani": teshis.get("zaman"), "son_rapor": rapor.get("uretim"),
+                "n_uyusmayan": len(uy), "kollar": sorted({str(u.get("kol")) for u in uy}),
+                "neden": "VERİ REVİZYONU — yazılmış satırlar yeniden hesapla tutmadı (kanarya kilidi geçti, kod aynı); "
+                         "defter son rapordan beri ilerlemiyor, karar operatörde (Tur-134)"}
+        elif teshis is None:
+            rapor["donuk"] = {
+                "teshis_zamani": None, "son_rapor": rapor.get("uretim"),
+                "n_uyusmayan": 0, "kollar": [],
+                "neden": "bozuk uyusmazlik_teshisi.json — teşhis dosyası okunamadı, veri revizyonu şüphesiyle donuk"}
+    return rapor
+
+
+def _aile_paneli(symbol: str, lookback: int) -> dict:
+    """Tur-122 aile EVRENİ (canlı odak listesi + istenen sembol) ve günlük kapanış paneli. Tur-194: `/api/quant/aileler`
+    ile 3B sinyal aileleri yüzeyi AYNI paneli kursun diye tek yerde. Çekilemeyen sembol `eksik`e yazılır (doldurulmaz)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from nihai.config import FOCUSED_TOP_N
+    from nihai.data.market_calendar import kapanmis_gunluk
+    from nihai.signals import quant as qq
+    from nihai.signals import quant_portfoy as qp
+
+    sym = (symbol or "SPY").upper().strip()
+    try:
+        import nihai.execution.watchlist as wl
+        evren = [s.upper() for s in wl.partition(FOCUSED_TOP_N)["focused"]]
+    except Exception:  # noqa: BLE001 — izleme listesi okunamazsa yalnız sembol
+        evren = []
+    if sym not in evren:
+        evren = [sym, *evren]
+    lb = max(qq.MIN_BAR + 30, min(int(lookback), _MAX_LOOKBACK))
+
+    def _cek(sm: str):
+        # Tur-122 (BULGU-122-1): seans açıkken oluşmakta olan BUGÜN barı atılır — canlı tarama ve /api/analyze ile
+        # aynı kural (Tur-106, BULGU-106-17); aksi hâlde plan/aile skoru yarım günün fiyatına göre kurulurdu.
+        return sm, kapanmis_gunluk(_bars_raw(sm, "1d", lb))
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        cekilen = dict(ex.map(_cek, evren))
+    data = {s: d[["open", "high", "low", "close"]] for s, d in cekilen.items()
+            if d is not None and {"open", "high", "low", "close"} <= set(d.columns) and qq.gunluk_mu(d.index)}
+    eksik = sorted(set(evren) - set(data))
+    if sym not in data:
+        return _fail(f"{sym} için günlük bar alınamadı.", eksik=eksik[:40])
+    idx, semboller, _, C = qp.panel_kur(data)
+    if len(idx) < qq.MIN_BAR + 2:
+        return _fail(f"Geçmiş yetersiz ({len(idx)} gün; en az {qq.MIN_BAR + 2}).")
+    return {"ok": True, "sym": sym, "idx": idx, "semboller": semboller, "C": C, "eksik": eksik}
+
+
+@router.get("/api/quant/aileler")
+def quant_aileler(symbol: str = "SPY", lookback: int = 600, gecmis: int = 250) -> dict:
+    """Tur-122 — yedi quant sinyal ailesi (KARAR-DIŞI). Evren = canlı odak listesi + istenen sembol; kesitsel aileler
+    o günün evren içi sırasıdır. Günlük barlar paralel çekilir; çekilemeyen sembol `eksik`e yazılır (doldurulmaz)."""
+    from nihai.signals import quant as qq
+    from nihai.signals import quant_aileler as qa
+    from nihai.signals import quant_portfoy as qp
+
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
+    pan = _aile_paneli(symbol, lookback)
+    if not pan.get("ok"):
+        return pan
+    sym, idx, semboller, C, eksik = pan["sym"], pan["idx"], pan["semboller"], pan["C"], pan["eksik"]
+    skor = {a: qa.panel_skorlari(C, a) for a in qa.AILELER}
+    j = semboller.index(sym)
+    g = max(20, min(int(gecmis), len(idx) - qq.MIN_BAR))
+    son = len(idx) - 1
+    tablo: list[dict[str, Any]] = []
+    for k, s in enumerate(semboller):
+        tablo.append({"sembol": s, **{a: _f(float(skor[a][son, k]), 3) for a in qa.AILELER}})
+    tablo.sort(key=lambda r: -(r["ewmac"] if r.get("ewmac") is not None else -9.0))
+    uzlasi = {}
+    for a in qa.AILELER:
+        v = skor[a][son]
+        v = v[np.isfinite(v)]
+        uzlasi[a] = {"uzun_pay": _f(float(np.mean(v > 0)), 3) if v.size else None, "n": int(v.size)}
+    # aile skorlarının havuzlanmış korelasyonu (son g gün × evren): yedi model kaç bağımsız görüş?
+    mat = np.vstack([skor[a][-g:].ravel() for a in qa.AILELER])
+    ok = np.all(np.isfinite(mat), axis=0)
+    # Tur-132 (BULGU-132-14): güçlü trendde sabit kalan aile (`tsmom` hep +1) ham NaN korelasyon → HTTP 500.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        kor = ([[_f(v, 3) for v in row] for row in np.corrcoef(mat[:, ok])]
+               if int(ok.sum()) > 30 else None)
+    return {"ok": True, "symbol": sym, "tarih": str(idx[son].date()), "n_evren": len(semboller), "eksik": eksik[:40],
+            "aileler": list(qa.AILELER), "aciklama": qa.AILE_ACIKLAMA, "kesitsel": list(qa.KESITSEL_AILELER),
+            "dates": [str(x.date()) for x in idx[-g:]],
+            "seri": {a: _arr(skor[a][-g:, j], 4) for a in qa.AILELER},
+            "son": {a: _f(float(skor[a][son, j]), 4) for a in qa.AILELER},
+            "tablo": tablo, "uzlasi": uzlasi, "korelasyon": kor, "kor_n": int(ok.sum()),
+            "plan_varsayilan": qp.varsayilanlar()["skor"],
+            "karne": _aile_karne_ozeti(), "ileri": _ileri_sinama_ozeti()}
+
+
+# ===========================================================================
+# Tur-123 — boşta kalan modellerin pano köprüleri (risk · opsiyon · gülümseme). KARAR-DIŞI.
+# Her blok fail-soft: hesaplanamayan alt blok None döner (uydurma sayı basılmaz).
+# ===========================================================================
+LPPLS_PENCERE = 250          # LPPLS günlük barda son ~1 yıl (balon ölçeği aylar)
+HILL_KUYRUK_PAYI = 0.10      # Hill k = kuyruğun en büyük %10'u (en az 10) — klasik ufuk ödünleşimi
+GULUMSEME_BANT_SD = 3.0      # model karşılaştırma bandı: |k| ≤ 3·σ_ATM·√T (BULGU-123-5)
+LSMC_YOL = 4000              # Amerikan put MC yolu (seed sabit → belirlenimci)
+LSMC_EN_COK_ADIM = 504       # 2 işlem yılı: 4000 yol × 504 adım ≈ 16 MB, uç başına <1 sn
+MERTON_NADIR_LAM = 0.10      # λ > 0,1/bar: "sıçrama" barların >%10'unda → nadir olay değil, oynaklık KARIŞIMI
+MERTON_EN_COK = 1000         # Merton MLE son N getiri: ölçüldü 500 → 0,35 sn · 1000 → 0,37 · 4000 → 1,6 sn
+
+
+def _kuyruk_sicrama(close: np.ndarray, rets: np.ndarray, ppy: int) -> dict:
+    """Hill kuyruk üsteli (sol/sağ ayrı) · Merton sıçrama-difüzyon MLE'si · LPPLS balon teşhisi (yalnız günlük)."""
+    from nihai.ai import advanced_math as am
+    from nihai.ai import econophysics as ep
+    from nihai.ai import quant_math as qm
+
+    out: dict[str, Any] = {"hill": None, "merton": None, "lppls": None}
+    r = np.asarray(rets, dtype=float)
+    r = r[np.isfinite(r)]
+    neg, pos = -r[r < 0], r[r > 0]
+    if neg.size >= 30 and pos.size >= 30:
+        k_sol = max(10, int(HILL_KUYRUK_PAYI * neg.size))
+        k_sag = max(10, int(HILL_KUYRUK_PAYI * pos.size))
+        out["hill"] = {"sol": _f(_guard(qm.evt_hill_tail_index, neg, k_sol), 3),
+                       "sag": _f(_guard(qm.evt_hill_tail_index, pos, k_sag), 3),
+                       "k_sol": k_sol, "k_sag": k_sag}
+    rm = r[-MERTON_EN_COK:]
+    mj = _guard(am.merton_jump_fit, rm)
+    if mj:
+        lam, jm, js, sg = float(mj["lam"]), float(mj["jump_mu"]), float(mj["jump_sigma"]), float(mj["sigma"])
+        sicrama_var = lam * (jm * jm + js * js)
+        toplam = sg * sg + sicrama_var
+        out["merton"] = {"lam_bar": _f(lam, 5), "lam_yillik": _f(lam * ppy, 3), "sicrama_ort": _f(jm, 5),
+                         "sicrama_std": _f(js, 5), "difuzyon_sigma_yillik": _f(sg * math.sqrt(ppy), 4),
+                         "sicrama_varyans_payi": _f(sicrama_var / toplam, 4) if toplam > 0 else None,
+                         "n": int(rm.size), "nadir": bool(lam <= MERTON_NADIR_LAM)}
+    if ppy == 252 and close.size >= LPPLS_PENCERE:
+        lp = _guard(ep.lppls_fit, np.log(np.asarray(close, dtype=float)[-LPPLS_PENCERE:]))
+        if lp:
+            std = lp.get("t_c_std")
+            sinirda = list(lp.get("sinirda") or [])
+            okunur = bool(lp.get("filter_pass") and not sinirda and std is not None and std < 20.0
+                          and (lp.get("t_c_bars_ahead") or 0.0) > 0.0)
+            out["lppls"] = {"t_c_gun_sonra": _f(lp.get("t_c_bars_ahead"), 1), "t_c_std": _f(std, 1),
+                            "m": _f(lp.get("m"), 3), "omega": _f(lp.get("omega"), 3), "B": _f(lp.get("B"), 5),
+                            "filtre": bool(lp.get("filter_pass")), "sinirda": sinirda, "okunur": okunur,
+                            "pencere": LPPLS_PENCERE}
+    return out
+
+
+def _opsiyon_modelleri(s: float, k: float, t: float, r: float, sigma: float, kappa: float, volvol: float,
+                       rho: float) -> dict:
+    """Amerikan PUT (Crank-Nicolson PDE + Longstaff-Schwartz MC) ↔ Avrupa BS → erken kullanım primi; Heston
+    (Carr-Madan FFT) altında ima edilen gülümseme. Heston'da v0 = θ = σ² seçilir → ortalama varyans BS ile AYNI,
+    gülümseme yalnız vol-of-vol (ξ) ve korelasyondan (ρ) doğar."""
+    from nihai.ai import advanced_math as am
+    from nihai.ai import options_math as om
+    from nihai.ai import quant_math as qm
+
+    out: dict[str, Any] = {"amerikan_put": None, "heston": None}
+    bs_put = _guard(qm.bs_price, s, k, t, r, sigma, "p")
+    cn = _guard(am.american_crank_nicolson, s, k, r, sigma, t)
+    # `mc_gbm_paths` adımı SABİT 1/252'dir → yol sayısı vadeyi belirler. Adımı kırpmak (ör. 2 yıla) LSMC'nin
+    # CN'den FARKLI bir vadeyi fiyatlaması olurdu; aralık dışında LSMC yazılmaz, nedeni söylenir.
+    gun = int(round(t * 252)) if math.isfinite(t) else 0
+    lsmc, lsmc_neden = None, None
+    if 2 <= gun <= LSMC_EN_COK_ADIM:
+        yol = _guard(qm.mc_gbm_paths, s0=s, mu=r, sigma=sigma, days=gun, n_paths=LSMC_YOL, seed=7)
+        if yol is not None and getattr(yol, "ndim", 0) == 2 and yol.shape[1] > 1:
+            lsmc = _guard(am.longstaff_schwartz_lsmc, yol, k, r, 1.0 / 252)
+    else:
+        lsmc_neden = f"vade {gun} işlem günü: LSMC yalnız 2–{LSMC_EN_COK_ADIM} gün aralığında koşar"
+    # Izgara hatası KONTROLÜ: temettüsüz dayanakta r = 0 iken Amerikan put'u erken kullanmak asla optimal
+    # değildir → gerçek prim 0'dır; CN'nin orada ürettiği "prim" PDE ızgarasının kendi hatasıdır (ölçüldü:
+    # S=80 K=100 T=1 σ=0,25'te 0,0199 $; Tur-127 merkezi fark + doğru Brennan-Schwartz yönüyle 0,0040 $).
+    # Prim bu tabanla birlikte okunur.
+    cn0, bs0 = _guard(am.american_crank_nicolson, s, k, 0.0, sigma, t), _guard(qm.bs_price, s, k, t, 0.0, sigma, "p")
+    izgara = abs(cn0 - bs0) if (cn0 is not None and bs0 is not None) else None
+    if bs_put is not None and cn is not None:
+        out["amerikan_put"] = {"avrupa_bs": _f(bs_put, 4), "amerikan_cn": _f(cn, 4), "amerikan_lsmc": _f(lsmc, 4),
+                               "erken_kullanim_primi": _f(cn - bs_put, 4), "cn_izgara_hatasi": _f(izgara, 4),
+                               "lsmc_yol": LSMC_YOL, "lsmc_adim": gun, "lsmc_neden": lsmc_neden}
+    try:
+        kf, xi, rh = float(kappa), float(volvol), float(rho)
+    except (TypeError, ValueError):
+        return out
+    if not (kf > 0 and xi > 0 and abs(rh) < 1):
+        out["heston"] = {"neden": "κ > 0, ξ > 0 ve |ρ| < 1 olmalı"}
+        return out
+    prm = {"kappa": kf, "theta": sigma * sigma, "sigma": xi, "rho": rh, "v0": sigma * sigma}
+    K = np.linspace(0.7 * s, 1.3 * s, 31)
+    fiyat = _guard(am.carr_madan_fft_price, s, K, r, t, prm)
+    if fiyat is None:
+        return out
+    iv = [_f(_guard(om.implied_vol, float(p), s, float(kk), t, r, "c"), 5) for p, kk in zip(fiyat, K, strict=True)]
+    hk = _guard(am.carr_madan_fft_price, s, np.array([k]), r, t, prm)
+    out["heston"] = {"params": {kk: _f(v, 4) for kk, v in prm.items()},
+                     "feller": bool(2 * kf * prm["theta"] > xi * xi),
+                     "strikes": _arr(K, 2), "iv": iv, "bs_iv": _f(sigma, 4),
+                     "fiyat_k": _f(float(hk[0]), 4) if hk is not None else None,
+                     "bs_fiyat_k": _f(_guard(qm.bs_price, s, k, t, r, sigma, "c"), 4)}
+    return out
+
+
+def _gulumseme_modelleri(fwd: float, under: float, tt: float, r: float, k_m: np.ndarray, iv_m: np.ndarray,
+                         strikes_m: np.ndarray, mid_m: np.ndarray, svi: dict | None) -> dict:
+    """Aynı vade diliminde üç model: SVI (mevcut), SABR (β = 0,5 sabit — α/β özdeşleşmez), Heston (call-eşdeğeri
+    orta fiyatlara kalibrasyon; `under` = etkin spot F·e^{−rT}). Karşılaştırma ölçüsü IV RMSE'si, AYNI noktalarda.
+    Gülümseme OTM'den ve orta fiyattan kurulduğunda (`_otm_dilim`) `fiyat_iv_taban` yapısı gereği ~0'dır; call-yalnız
+    geri dönüş hattında (sağlayıcı IV'si) anlam taşır.
+
+    Karşılaştırma ve SABR/Heston kalibrasyonu ATM çevresindeki ±`GULUMSEME_BANT_SD` standart sapmalık bantta
+    (|k| ≤ n·σ_ATM·√T) yapılır. Neden (BULGU-123-5, ölçüldü): sağlayıcının derin ITM call IV'leri bozuktur —
+    SPY 30 günlük vadede k ≈ −1'de %130–%377 — ve tüm noktalara uyan SABR/Heston sınıra yapışıyordu. Bandın
+    dışında 5'ten az nokta kalırsa tam örneklem kullanılır ve `bant.tam_orneklem` bunu söyler. Mevcut SVI uyumu
+    (`svi`) DEĞİŞMEDİ; yalnız hatası bantta ölçülür."""
+    from nihai.ai import advanced_math as am
+    from nihai.ai import options_math as om
+
+    out: dict[str, Any] = {"sabr": None, "heston": None, "svi_rmse_iv": None, "bant": None}
+    k_all = np.asarray(k_m, dtype=float)
+    ks_all = np.asarray(strikes_m, dtype=float)
+    iv_all = np.asarray(iv_m, dtype=float)
+    mid_all = np.asarray(mid_m, dtype=float)
+    if not k_all.size:
+        return out
+    sira = np.argsort(k_all)
+    atm = float(np.interp(0.0, k_all[sira], iv_all[sira]))
+    k_max = GULUMSEME_BANT_SD * atm * math.sqrt(max(tt, 1e-12))
+    bant = np.abs(k_all) <= k_max
+    tam = int(bant.sum()) < 5
+    if tam:
+        bant = np.ones(k_all.size, dtype=bool)
+    out["bant"] = {"k_max": _f(k_max, 4), "atm_iv": _f(atm, 4), "n": int(bant.sum()),
+                   "dislanan": int(k_all.size - bant.sum()), "tam_orneklem": tam}
+    k_b, ks, ivs, mid_m = k_all[bant], ks_all[bant], iv_all[bant], mid_all[bant]
+    izgara = np.linspace(float(ks.min()), float(ks.max()), 60)
+    if svi:
+        w = _guard(om.svi_total_variance, k_b, svi)
+        if w is not None:
+            svi_iv = np.sqrt(np.maximum(np.asarray(w, dtype=float), 1e-12) / tt)
+            out["svi_rmse_iv"] = _f(float(np.sqrt(np.mean((svi_iv - ivs) ** 2))), 5)
+    sb = _guard(om.sabr_calibrate, fwd, ks, ivs, tt, 0.5)
+    if sb and sb.get("success", True):
+        egri = [_guard(om.sabr_lognormal_vol, fwd, float(x), tt, sb["alpha"], sb["beta"], sb["rho"], sb["nu"])
+                for x in izgara]
+        out["sabr"] = {"alpha": _f(sb["alpha"], 5), "beta": _f(sb["beta"], 3), "rho": _f(sb["rho"], 4),
+                       "nu": _f(sb["nu"], 4), "rmse_iv": _f(sb.get("rmse"), 5), "n": int(sb.get("n") or ks.size),
+                       "sinirda": _sinira_yapisik([sb["alpha_olcekli"], sb["rho"], sb["nu"]], ("alpha", "rho", "nu"),
+                                                  [a for a, _ in om.SABR_SINIRLAR], [b for _, b in om.SABR_SINIRLAR]),
+                       "egri": {"strikes": _arr(izgara, 2), "iv": [_f(v, 5) for v in egri]}}
+    mids = np.asarray(mid_m, dtype=float)
+    ok = np.isfinite(mids) & (mids > 0)
+    if int(ok.sum()) >= 5:
+        hc = _guard(am.heston_calibrate, ks[ok], mids[ok], under, r, tt)
+        if hc:
+            prm = {kk: float(hc[kk]) for kk in am._HESTON_KEYS}
+            mf = _guard(am.carr_madan_fft_price, under, ks[ok], r, tt, prm)
+            rmse = None
+            if mf is not None:
+                miv = np.array([_guard(om.implied_vol, float(p), under, float(x), tt, r, "c") or np.nan
+                                for p, x in zip(mf, ks[ok], strict=True)], dtype=float)
+                fark = miv - ivs[ok]
+                if int(np.isfinite(fark).sum()) >= 3:
+                    rmse = float(np.sqrt(np.nanmean(fark ** 2)))
+            # Heston FİYATA uyar, SVI/SABR sağlayıcının IV'sine. Orta fiyattan (bizim r ile) çözülen IV ile
+            # sağlayıcı IV'si ayrışıyorsa fiyatı BİREBİR tutturan bir model bile bu kadar RMSE taşır → AYRICA
+            # raporlanır (Heston'un IV hatası bu tabanla birlikte okunur).
+            piv = np.array([_guard(om.implied_vol, float(p), under, float(x), tt, r, "c") or np.nan
+                            for p, x in zip(mids[ok], ks[ok], strict=True)], dtype=float)
+            pf = piv - ivs[ok]
+            taban = float(np.sqrt(np.nanmean(pf ** 2))) if int(np.isfinite(pf).sum()) >= 3 else None
+            eg = _guard(am.carr_madan_fft_price, under, izgara, r, tt, prm)
+            egri_iv = ([_f(_guard(om.implied_vol, float(p), under, float(x), tt, r, "c"), 5)
+                        for p, x in zip(eg, izgara, strict=True)] if eg is not None else None)
+            out["heston"] = {"params": {kk: _f(v, 4) for kk, v in prm.items()},
+                             "feller": bool(2 * prm["kappa"] * prm["theta"] > prm["sigma"] ** 2),
+                             "rmse_iv": _f(rmse, 5), "fiyat_iv_taban": _f(taban, 5), "n": int(ok.sum()),
+                             "sinirda": _sinira_yapisik([prm[kk] for kk in am._HESTON_KEYS], am._HESTON_KEYS,
+                                                        am.HESTON_ALT, am.HESTON_UST),
+                             "egri": None if egri_iv is None else {"strikes": _arr(izgara, 2), "iv": egri_iv}}
+    return out
+
+
+def _gex_zinciri(calls: Any, puts: Any) -> tuple[Any, Any, dict]:
+    """GEX/vanna/charm girdisi: Emir Akışı sekmesiyle AYNI temizlik (Tur-204, BULGU-204-1). Yahoo ITM satırlara IV
+    1e-05 yazar; ham zincirle o satırlar "ölçülmüş, gamması 0" sayılıp net GEX'in işaretini çeviriyordu. Hiç
+    temiz satırı kalmayan taraf, kaynağın hazır gamması varsa ham hâliyle, yoksa boş geçer."""
+    from nihai.data.orderflow import gex_iv_tamamla, gex_temizle
+    c1, p1, dolan = gex_iv_tamamla(calls, puts)
+    c, dc = gex_temizle(c1)
+    p, dp = gex_temizle(p1)
+
+    def _yedek(temiz: Any, ham: Any) -> Any:
+        if temiz is not None:
+            return temiz
+        try:
+            return ham if "gamma" in ham and np.isfinite(np.asarray(ham["gamma"], dtype=float)).any() else None
+        except (TypeError, ValueError, KeyError):
+            return None
+
+    return _yedek(c, calls), _yedek(p, puts), {"iv_karsi_taraftan": int(dolan), "atilan_satir": int(dc + dp)}
+
+
+def _sinira_yapisik(degerler: list[float], adlar: Any, alt: Any, ust: Any) -> list[str]:
+    """Kutu-kısıtlı kalibrasyonda SINIRA yapışmış parametre adları (Tur-123; BULGU-123-1'in SABR/Heston hâli).
+    Sınırdaki değer bir tahmin değil kısıttır: model veriyi o parametreyle açıklayamamıştır. Tolerans sınır
+    değerine göreli (‰1; sıfıra yakın sınırda en az 1e-6) — geniş aralıkların alt ucunu da yakalar (κ = 0,001)."""
+    out: list[str] = []
+    for ad, x, lo, hi in zip(adlar, degerler, alt, ust, strict=True):
+        if x is None or not math.isfinite(float(x)):
+            continue
+        for b in (lo, hi):
+            if abs(float(x) - b) <= 1e-3 * max(abs(b), 1e-3):
+                out.append(str(ad))
+                break
+    return out
+
+
+PARITE_FORWARD_N = 5            # örtük forward: ATM'ye en yakın N ortak strike'ın medyanı
+PARITE_FORWARD_TOLERANS = 0.10  # faiz forward'ından >%10 sapan parite forward'ı kirli veri sayılır
+
+
+def _parite_forward(c: dict, p: dict, under: float, tt: float, r: float) -> float | None:
+    """Put-call paritesinden ÖRTÜK forward: F = K + e^{rT}(C − P), ATM'ye en yakın N ortak strike'ın medyanı.
+    Temettüyü (q) içerir — `under·e^{rT}` içermez. Yalnız iki tarafı da canlı (alış > 0, orta > 0) strike'lar."""
+    ortak = np.intersect1d(c["strikes"], p["strikes"])
+    adaylar: list[float] = []
+    for K in ortak[np.argsort(np.abs(ortak - under))]:
+        ci = int(np.flatnonzero(c["strikes"] == K)[0])
+        pi = int(np.flatnonzero(p["strikes"] == K)[0])
+        if c["mid"][ci] > 0 and p["mid"][pi] > 0 and c["bid"][ci] > 0 and p["bid"][pi] > 0:
+            adaylar.append(float(K) + math.exp(r * tt) * float(c["mid"][ci] - p["mid"][pi]))
+        if len(adaylar) >= PARITE_FORWARD_N:
+            break
+    if not adaylar:
+        return None
+    F = float(np.median(adaylar))
+    F0 = under * math.exp(r * tt)
+    return F if (F > 0 and abs(F / F0 - 1.0) <= PARITE_FORWARD_TOLERANS) else None
+
+
+def _canli_kotasyon(x: dict) -> np.ndarray:
+    """Alış teklifi olan satırlar; tarafta HİÇ teklif yoksa (kapalı piyasa/teklif vermeyen sağlayıcı) orta fiyatı olanlar."""
+    return (x["bid"] > 0) if bool(np.any(x["bid"] > 0)) else (x["mid"] > 0)
+
+
+def _otm_dilim(c: dict, p: dict | None, under: float, tt: float, r: float) -> dict:
+    """Bir vadenin gülümseme noktaları (Tur-123, BULGU-123-5).
+
+    OTM kuralı (piyasa konvansiyonu, CBOE VIX ile aynı): K < F'de PUT, K ≥ F'de CALL. Derin ITM opsiyonun IV'si
+    fiyata karşı kötü koşulludur ve sağlayıcı orada %130–%377 basıyordu. Alış teklifi olmayan (bid = 0) kotasyon
+    dışlanır ve SAYILIR (`n_bid_sifir`). IV sağlayıcıdan değil ORTA FİYATTAN çözülür: etkin spot
+    S_eff = F·e^{−rT} ile (temettüyü parite forward'ı taşır) → fiyat, forward ve IV birbiriyle tutarlı. `cmid`
+    call-eşdeğeri fiyattır (put için parite: P + e^{−rT}(F − K)) — RND ve Heston onu kullanır.
+    Put tarafı yoksa ya da 5'ten az geçerli OTM noktası kalırsa ESKİ call-yalnız hat (sağlayıcı IV'si, faiz
+    forward'ı) — `kaynak` bunu söyler."""
+    from nihai.ai import options_math as om
+
+    F0 = under * math.exp(r * tt)
+    Fp = _parite_forward(c, p, under, tt, r) if p is not None else None
+    F, f_kay = (Fp, "parite") if Fp is not None else (F0, "faiz")
+    s_eff = F * math.exp(-r * tt)
+    if p is not None:
+        pm = (p["strikes"] < F) & (p["mid"] > 0)
+        cm = (c["strikes"] >= F) & (c["mid"] > 0)
+        n_bid0 = int((pm & ~_canli_kotasyon(p)).sum() + (cm & ~_canli_kotasyon(c)).sum())
+        pm &= _canli_kotasyon(p)
+        cm &= _canli_kotasyon(c)
+        K = np.r_[p["strikes"][pm], c["strikes"][cm]]
+        mid = np.r_[p["mid"][pm], c["mid"][cm]]
+        prov = np.r_[p["iv"][pm], c["iv"][cm]]
+        tip = ["p"] * int(pm.sum()) + ["c"] * int(cm.sum())
+        iv = np.array([_guard(om.implied_vol, float(m), s_eff, float(k), tt, r, t_) or np.nan
+                       for m, k, t_ in zip(mid, K, tip, strict=True)], dtype=float)
+        k = np.log(K / F)
+        ok = np.isfinite(iv) & (iv > 0.001) & np.isfinite(k) & (np.abs(k) < 1.2)
+        if int(ok.sum()) >= 5:
+            cmid = np.where(np.array(tip) == "p", mid + math.exp(-r * tt) * (F - K), mid)
+            o = np.argsort(k[ok])
+            atm = float(np.interp(0.0, k[ok][o], iv[ok][o]))
+            bant = ok & (np.abs(k) <= GULUMSEME_BANT_SD * atm * math.sqrt(tt)) & np.isfinite(prov) & (prov > 0)
+            fark = float(np.median(np.abs(prov[bant] - iv[bant]))) if bant.any() else None
+            return {"k": k[ok], "iv": iv[ok], "strikes": K[ok], "cmid": cmid[ok],
+                    "tip": [t_ for t_, o_ in zip(tip, ok, strict=True) if o_], "F": F, "s_eff": s_eff,
+                    "forward_kaynak": f_kay, "kaynak": "otm_orta", "n_bid_sifir": n_bid0,
+                    "saglayici_iv_farki": fark}
+    # Geri dönüş: eski call-yalnız hat (put tarafı yok ya da OTM noktası yetersiz)
+    k = np.log(c["strikes"] / F)
+    mask = np.isfinite(k) & np.isfinite(c["iv"]) & (c["iv"] > 0.001) & (np.abs(k) < 1.2)
+    return {"k": k[mask], "iv": c["iv"][mask], "strikes": c["strikes"][mask], "cmid": c["mid"][mask],
+            "tip": ["c"] * int(mask.sum()), "F": F, "s_eff": s_eff, "forward_kaynak": f_kay,
+            "kaynak": "call_saglayici", "n_bid_sifir": 0, "saglayici_iv_farki": None}
+
+
+def _durrleman_veri_min(kk: np.ndarray, g: np.ndarray, k_min: float, k_max: float) -> float | None:
+    """Durrleman g'nin yalnız VERİ aralığındaki [k_min, k_max] minimumu (Tur-123). Izgaranın bu aralık dışındaki
+    kısmı kanat UZATMASIDIR; oradaki ihlal piyasa noktalarının değil uyumun ekstrapolasyonunun özelliğidir."""
+    ic = (np.asarray(kk) >= k_min) & (np.asarray(kk) <= k_max)
+    return float(np.nanmin(np.asarray(g)[ic])) if bool(ic.any()) else None
+
+
+RND_SVI_IZGARA = 201           # SVI tabanlı RND: veri aralığında düzgün strike ızgarası
+
+
+def _rnd_svi(svi: dict, k_m: np.ndarray, fwd: float, s_eff: float, tt: float, r: float) -> dict | None:
+    """SVI uyumundan PÜRÜZSÜZ risk-nötr yoğunluk (Tur-124, BULGU-124-4).
+
+    Ham Breeden-Litzenberger (`risk_neutral_density`, piyasa orta fiyatları) ikinci FARK alır; ince aralıklı kanat
+    kotasyonlarının gürültüsü negatif yoğunluk üretir (Tur-123: SPY 7 günlükte 29 negatif nokta). Burada SVI
+    eğrisi VERİ ARALIĞINDA düzgün bir strike ızgarasına çevrilir, call fiyatı etkin spotla (F·e^{−rT}) BS ile
+    kurulur ve aynı B-L uygulanır. SVI veri aralığında kelebek-arbitrajsızsa (Durrleman g ≥ 0) yoğunluk negatif
+    OLAMAZ — kalan negatif nokta uyumun kendisinin arbitraj taşıdığını söyler (bastırılmaz, sayılır). Ekstrapolasyon
+    YOK: ızgara gözlenen k aralığıyla sınırlı, bu yüzden `mass` < 1 kuyruğun ızgara dışında kaldığını gösterir.
+    Ham RND yerinde kalır (piyasanın kendisi); bu ikinci, model-düzgünleştirilmiş görünümdür."""
+    from nihai.ai import options_math as om
+    from nihai.ai import quant_math as qm
+
+    k = np.asarray(k_m, dtype=float)
+    if k.size < 5 or not (tt > 0 and fwd > 0 and s_eff > 0):
+        return None
+    kk = np.linspace(float(k.min()), float(k.max()), RND_SVI_IZGARA)
+    w = _guard(om.svi_total_variance, kk, svi)
+    if w is None:
+        return None
+    iv = np.sqrt(np.maximum(np.asarray(w, dtype=float), 1e-12) / tt)
+    K = fwd * np.exp(kk)
+    c = np.array([_guard(qm.bs_price, s_eff, float(x), tt, r, float(v), "c") for x, v in zip(K, iv, strict=True)],
+                 dtype=float)
+    if not np.all(np.isfinite(c)):
+        return None
+    d = _guard(om.risk_neutral_density, K, c, tt, r)
+    if not d:
+        return None
+    return {"strikes": _arr(d["strikes"], 2), "density": _arr(d["density"], 8), "mass": _f(d["mass"], 4),
+            "n_negative": int(d["n_negative"]), "mean": _f(d["mean"], 3), "std": _f(d["std"], 3),
+            "skew": _f(d["skew"], 3), "kurtosis": _f(d["kurtosis"], 3), "n_izgara": int(K.size)}
+
+
+def _yari_varyans(rets: np.ndarray, ppy: int) -> dict | None:
+    """Aşağı/yukarı gerçekleşen yarı-varyans (Barndorff-Nielsen; Tur-124). Toplam varyans 'kötü' ve 'iyi'
+    hareketi aynı sayar; yarı-varyans ayırır. Yıllık oynaklık birimine çevrilir (√(RS·ppy/n))."""
+    from nihai.ai import quant_math as qm
+
+    d = _guard(qm.realized_semivariance, rets)
+    if not d or not d.get("n"):
+        return None
+    n = float(d["n"])
+
+    def yv(x: float) -> float | None:
+        return _f(math.sqrt(max(float(x), 0.0) * ppy / n), 4)
+
+    return {"asagi_vol": yv(d["rs_minus"]), "yukari_vol": yv(d["rs_plus"]), "toplam_vol": yv(d["rv"]),
+            "asimetri": _f(d["asymmetry"], 4), "n_neg": int(d["n_neg"]), "n_pos": int(d["n_pos"]),
+            "n_zero": int(d["n_zero"])}
+
+
+def _bayes_kelly_ozet(p: float, b: float, n_islem: int, fraction: float) -> dict | None:
+    """Parametre belirsizliği altında Kelly (Tur-73 bulgusu, Tur-124 panele bağlandı). p_win'in `n_islem` gözleme
+    dayandığı varsayılır (kazanç = p·n). Bayes-ORTALAMA Kelly klasik Kelly'nin ta kendisidir (log-büyüme p'de
+    doğrusal); belirsizlik indirimi ancak posterior KUANTİLİNDEN gelir (`f_robust`, p'nin %5 alt kuantili)."""
+    from nihai.ai import portfolio as pf
+
+    try:
+        n = int(n_islem)
+    except (TypeError, ValueError):
+        return None
+    if n < 1 or n > 10_000_000:
+        return None
+    wins = int(round(p * n))
+    d = _guard(pf.bayesian_kelly, wins, n - wins, b, 1.0, 1.0, 0.05, fraction)
+    if not d:
+        return None
+    return {"n": n, "wins": wins, "losses": n - wins, "p_mean": _f(d.get("p_mean"), 4), "p_lo": _f(d.get("p_lo"), 4),
+            "f_bayes": _f(d.get("f_bayes"), 4), "f_robust": _f(d.get("f_robust"), 4),
+            "f_naive": _f(d.get("f_naive"), 4), "kesinti": _f(d.get("kesinti"), 4), "kuantil": 0.05}
+
+
+def _gece_ayikla(rets: np.ndarray, tarihler: list[str], acilis, close: np.ndarray) -> np.ndarray:
+    """Her günün ilk getirisindeki GECE BOŞLUĞUNU çıkarır: ln(c/önceki c) → ln(c/o); açılış yoksa NaN (ölçülmedi).
+
+    Tur-202 (BULGU-202-19): gerçekleşen varyans ve sıçrama GÜN İÇİ ölçülerdir; gece boşluğu gün içi sıçrama sayılıyordu
+    (pürüzsüz bir günde +%3 boşluk → sıçrama payı %93, RV 151 kat). `tarihler`/`acilis`/`close` bar dizileri, `rets` 1 kısa."""
+    r = np.array(rets, dtype=float)
+    o = None if acilis is None else np.asarray(acilis, dtype=float)
+    for i in range(1, len(tarihler)):
+        if str(tarihler[i])[:10] != str(tarihler[i - 1])[:10]:
+            oi = float(o[i]) if o is not None else math.nan
+            r[i - 1] = math.log(close[i] / oi) if (oi > 0 and close[i] > 0) else math.nan
+    return r
+
+
+def _har_cj(rets: np.ndarray, tarihler: list[str]) -> dict | None:
+    """HAR-CJ (Andersen-Bollerslev-Diebold 2007; Tur-124) — ÖRTÜŞMEYEN GÜNLÜK bloklarda.
+
+    Gün içi getiriler takvim gününe göre gruplanır (bar damgası UTC; ABD seansı tek UTC gününe düşer): günlük RV,
+    BV ve J = max(RV − BV, 0) (`jump_split`), C = RV − J. Sürekli kısım ile sıçrama AYRI regresörlerdir; literatür
+    sürekli kısmın kalıcı, sıçramanın neredeyse kalıcı OLMADIĞINI söyler (`jump_beta` küçük).
+    NEDEN örtüşen pencere DEĞİL (ölçüldü, SPY 1h): HAR-RV'nin kayan pencerelerinde bir sıçrama w ardışık pencerede
+    yeniden sayılır ve kalıcı görünür → `jump_beta` 0,95 çıkıyordu (yapay). Aynı günlük seride HAR-RV de yeniden
+    uydurulur → iki R² AYNI hedefte kıyaslanır. Günde ≥3 getiri, ≥24 gün gerekir; aksi None."""
+    from nihai.ai import microstructure as ms
+
+    r = np.asarray(rets, dtype=float)
+    if r.size != len(tarihler):
+        return None
+    gunler: dict[str, list[float]] = {}
+    for x, t in zip(r, tarihler, strict=True):
+        if np.isfinite(x):
+            gunler.setdefault(str(t)[:10], []).append(float(x))
+    rv, jp = [], []
+    for g in sorted(gunler):
+        gx = np.asarray(gunler[g], dtype=float)
+        if gx.size < 3:
+            continue
+        js = _guard(ms.jump_split, gx)
+        if not js or js.get("rv") is None or js.get("jump") is None:
+            continue
+        rv.append(float(js["rv"]))
+        jp.append(float(js["jump"]))
+    rva, jpa = np.asarray(rv), np.asarray(jp)
+    if rva.size < 24:
+        return None
+    m = _guard(ms.har_cj_fit, rva, jpa)
+    if not m:
+        return None
+    har_g = _guard(ms.har_rv_fit, rva, False)
+    return {"coef": _arr(m["coef"], 4), "r2": _f(m.get("r2"), 4), "persistence": _f(m.get("persistence"), 4),
+            "jump_beta": _f(m.get("jump_beta"), 4), "n": int(m.get("n") or 0), "n_gun": int(rva.size),
+            "r2_har_rv_gunluk": _f((har_g or {}).get("r2"), 4),
+            # Tur-128: tek sıfır-RV (yatay) gün ortalamayı NaN yapmasın → nanmean.
+            "sicrama_payi_ort": _f(float(np.nanmean(jpa / np.where(rva > 0, rva, np.nan))), 4)
+            if np.any(rva > 0) else None,
+            "sicramali_gun": int((jpa > 0).sum())}
+
+
+# ===========================================================================
+# Tur-129 — VaR/ES GERİ TESTİ (risk paneli) + HAWKES öz-uyarım (mikro paneli)
+# ===========================================================================
+GERITEST_EN_COK = 2520          # ~10 yıl günlük; sağlayıcı daha azını verirse o kadarıyla
+GERITEST_GRAFIK = 500           # grafikte gösterilen son gün sayısı
+GERITEST_ETIKET = {"hs": "Tarihsel simülasyon", "ewma": "EWMA (λ 0,94)", "garch": "GARCH(1,1)-N",
+                   "gjr": "GJR-GARCH-N", "egarch": "EGARCH-N", "fhs": "Filtrelenmiş TS (GARCH)",
+                   # Tur-191: kalın kuyruk + kuantil modelleri
+                   "garch_t": "GARCH(1,1)-t", "gjr_t": "GJR-GARCH-t", "egarch_t": "EGARCH-t",
+                   "caviar_sav": "CAViaR SAV", "caviar_as": "CAViaR AS",
+                   # Tur-192: gün içi gerçekleşen varyansla beslenen ölçek (kuyruk FHS)
+                   "har": "HAR-RV (FHS)", "rgarch": "Realized GARCH (FHS)",
+                   # Tur-193: aynı ölçek, koşullu EVT kuyruk (GPD, McNeil-Frey 2000)
+                   "fhs_evt": "GARCH-EVT", "har_evt": "HAR-RV (EVT)", "rgarch_evt": "Realized GARCH (EVT)"}
+GERITEST_MCS_AILELERI = ("qlike", "mse", "fz0", "tick")
+HAWKES_ESIK = 2.5               # mevsimsellikten arındırılmış |r| / σ̂ eşiği (olay tanımı)
+HAWKES_EN_AZ_OLAY = 15
+HAWKES_IZGARA = 300
+
+
+@lru_cache(maxsize=16)
+def _geritest_onbellek(anahtar: bytes, pencere: int, yeniden: int, rv_anahtar: bytes | None = None) -> dict | None:
+    """`risk_geritest.geri_test` sonucunun GİRDİ BAYTLARINA göre önbelleği (aynı seri + aynı ayar → aynı
+    sonuç; yeni bir kapanmış bar anahtarı değiştirir). Bootstrap tohumu sabit → deterministik.
+    `rv_anahtar` (Tur-192): gün içi gerçekleşen varyans serisinin baytları (yoksa None → RV modelleri koşmaz)."""
+    import time as _time
+
+    from nihai.ai import risk_geritest as rg
+    r = np.frombuffer(anahtar, dtype=np.float64)
+    rv = np.frombuffer(rv_anahtar, dtype=np.float64) if rv_anahtar is not None else None
+    t0 = _time.perf_counter()
+    sonuc = rg.geri_test(r, pencere=pencere, yeniden=yeniden, rv=rv)
+    if sonuc is not None:
+        sonuc["hesap_ms"] = (_time.perf_counter() - t0) * 1000.0   # önbellekten dönen çağrıda da ASIL hesap süresi
+    return sonuc
+
+
+def _geritest_girdisi(symbol: str, interval: str, lookback: int, gun_ici: bool) -> dict:
+    """VaR geri testinin GİRDİSİ: getiri (+ isteğe bağlı gün içi RV) + tarih. Tur-194: uç ile 3B kuyruk yüzeyi AYNI
+    seriyi (→ aynı `_geritest_onbellek` anahtarını) kursun diye tek yerde. Başarısızlıkta `_fail` sözlüğü (ok: False)."""
+    from nihai.ai import quant_math as qm
+
+    rv_dizi: np.ndarray | None = None
+    rv_ozet: dict | None = None
+    if gun_ici:
+        # Tur-192: getiri + gerçekleşen varyans YEREL SIP 1 dk deposundan (ağ YOK; `nihai.data.gun_ici_rv`).
+        if interval != "1d":
+            return _fail("Gün içi RV geri testi yalnız günlük aralıkta (interval=1d).", symbol=symbol)
+        from nihai.data import gun_ici_rv as _gr
+        try:
+            seri = _gr.gunluk_seri(symbol)
+        except Exception as e:  # noqa: BLE001 — rapor katmanı; depo okuma hatası sekmeyi düşürmesin
+            logger.warning(f"[api_quant] gün içi RV okunamadı {symbol}: {e}")
+            seri = None
+        if seri is None:
+            return _fail(f"{symbol} yerel SIP 1 dk deposunda yok (~/nihai_hist/sip_1m veya noral_282m/sip_rth); "
+                         "gün içi RV modelleri koşturulamadı.", symbol=symbol, gun_ici=True)
+        seri = seri[np.isfinite(seri["getiri"].to_numpy(dtype=float))]
+        rets = np.ascontiguousarray(seri["getiri"].to_numpy(dtype=float))
+        rv_dizi = np.ascontiguousarray(seri["rv_top"].to_numpy(dtype=float))
+        tarihler = [str(t)[:10] for t in seri.index]
+        bosluk_kirpilan = 0
+        rv_poz = rv_dizi[np.isfinite(rv_dizi) & (rv_dizi >= 0.0)]
+        rv_ozet = {"kaynak": "sip_1m_yerel", "gun": int(rets.size), "eksik_rv_gun": int(np.sum(~np.isfinite(rv_dizi))),
+                   "rv_yillik_oynaklik": _f(math.sqrt(float(np.mean(rv_poz)) * 252.0), 4) if rv_poz.size else None,
+                   "getiri_yillik_oynaklik": _f(float(np.std(rets)) * math.sqrt(252.0), 4) if rets.size else None}
+    else:
+        data = _ohlc(symbol, interval, lookback, en_cok=GERITEST_EN_COK)
+        if data is None:
+            return _fail(f"{symbol} için bar verisi alınamadı.", symbol=symbol)
+        rets = qm.log_returns(data["close"])
+        ok = np.isfinite(rets)
+        rets = np.ascontiguousarray(rets[ok], dtype=np.float64)
+        tarihler = [d for d, k in zip(data["dates"][1:], ok, strict=True) if k]
+        bosluk_kirpilan = int(data.get("bosluk_kirpilan") or 0)
+    return {"ok": True, "rets": rets, "rv": rv_dizi, "tarihler": tarihler, "bosluk_kirpilan": bosluk_kirpilan,
+            "rv_ozet": rv_ozet}
+
+
+@router.get("/api/quant/var_geritest")
+def quant_var_geritest(symbol: str = "SPY", interval: str = "1d", lookback: int = GERITEST_EN_COK,
+                       pencere: int = 500, yeniden: int = 21, grafik: int = GERITEST_GRAFIK,
+                       gun_ici: bool = False) -> dict:
+    """VaR/ES'in örneklem-DIŞI geri testi: her gün yalnız geçmişle tahmin, gerçekleşenle sınama (Tur-129).
+
+    On bir model (tarihsel · EWMA · GARCH · GJR · EGARCH · filtrelenmiş tarihsel + Tur-191: GARCH/GJR/EGARCH-t ·
+    CAViaR SAV/AS) × Kupiec · Christoffersen · Engle-Manganelli DQ · Basel trafik ışığı · Acerbi-Szekely Z2 (+ modelin
+    kendi dağılımından simülasyonlu p), ve QLIKE/MSE (oynaklık) · FZ0 (VaR+ES birlikte) · pinball (VaR %99) MCS'leri.
+    GARCH ailesinin yeniden uydurmaları C çekirdeğiyle (analitik gradyan) koşar — `hizlandirma` alanı
+    yerel kütüphanenin durumunu taşır; yoksa aynı hesap Python'da koşar. KARAR-DIŞI."""
+    import time as _time
+
+    from nihai import native
+
+    if (hata := _sembol_hatasi(symbol)) is not None:
+        return hata
+    w = int(pencere)
+    if not 250 <= w <= 1500:
+        return _fail("pencere 250–1500 arasında olmalı.", symbol=symbol)
+    rr = int(yeniden)
+    # Tur-132 (BULGU-132-1): `yeniden=1` tek kimliksiz GET'te ~2.270 ardışık GARCH/GJR/EGARCH uyumu (22,4 sn CPU;
+    # ölçüldü) koşturuyor, `maxsize=16` önbellek parametre değiştirilerek atlanıyordu. Alt sınır 5 bar (~5× daha az
+    # uyum) + aynı anda TEK ağır geri test (ikinci istek beklemeden reddedilir).
+    if not 5 <= rr <= 126:
+        return _fail("yeniden uydurma aralığı 5–126 bar olmalı.", symbol=symbol)
+    girdi = _geritest_girdisi(symbol, interval, lookback, gun_ici)
+    if not girdi.get("ok"):
+        return girdi
+    rets, rv_dizi, tarihler = girdi["rets"], girdi["rv"], girdi["tarihler"]
+    bosluk_kirpilan, rv_ozet = girdi["bosluk_kirpilan"], girdi["rv_ozet"]
+    if rets.size < w + 250:
+        return _fail(f"Yetersiz bar ({rets.size} getiri); pencere {w} + en az 250 örneklem-dışı gün gerekir.",
+                     symbol=symbol, n_bars=int(rets.size))
+    t0 = _time.perf_counter()
+    if not _AGIR_HESAP_KILIDI.acquire(blocking=False):
+        return _fail("Başka bir ağır geri test sürüyor; birkaç saniye sonra yeniden deneyin.", symbol=symbol,
+                     mesgul=True)
+    try:
+        isabet0 = _geritest_onbellek.cache_info().hits
+        sonuc = _geritest_onbellek(rets.tobytes(), w, rr, rv_dizi.tobytes() if rv_dizi is not None else None)
+        onbellekten = _geritest_onbellek.cache_info().hits > isabet0
+    finally:
+        _AGIR_HESAP_KILIDI.release()
+    sure = (_time.perf_counter() - t0) * 1000.0
+    if sonuc is None:
+        return _fail("Geri test kurulamadı.", symbol=symbol)
+    tah = sonuc["tahmin"]
+    mcs = sonuc["mcs"]
+
+    def _test(s: dict) -> dict:
+        k, c, dq = s.get("kupiec") or {}, s.get("christoffersen") or {}, s.get("dq") or {}
+        return {"x": k.get("x"), "n": k.get("n"), "oran": _f(k.get("oran"), 5), "beklenen": _f(k.get("beklenen"), 2),
+                "p_pof": _f(k.get("p_deger"), 4), "yon": k.get("yon"), "p_ind": _f(c.get("p_ind"), 4),
+                "p_cc": _f(c.get("p_cc"), 4), "n11": c.get("n11"), "ort_var": _f(s.get("ort_var"), 6),
+                "p_dq": _f(dq.get("p_deger"), 4), "dq_df": dq.get("df")}                 # Tur-191: Engle-Manganelli DQ
+
+    def _aile(ad_: str) -> dict:
+        return ((mcs.get(ad_) or {}).get("p") or {}) if mcs else {}
+
+    mq, mm, mf, mt = (_aile(a_) for a_ in GERITEST_MCS_AILELERI)
+    kume_q = ((mcs.get("qlike") or {}).get("kume") or []) if mcs else []
+    pencere_tur = {ad: d.get("pencere", "kayan") for ad, d in tah["modeller"].items()}
+    satirlar = []
+    for ad, s in sonuc["modeller"].items():
+        satirlar.append({
+            "ad": ad, "etiket": GERITEST_ETIKET.get(ad, ad), "n": s["n"],
+            "var_99": _test(s["var_99"]), "var_95": _test(s["var_95"]),
+            # `_nums` metin alanını DÜŞÜRÜR (bölge "yesil/sari/kirmizi" kaybolurdu — BULGU-56-1 sınıfı) → `_nums_derin`.
+            "basel": _nums_derin(s.get("basel")), "z2": _nums_derin(s.get("z2")), "ort_es": _f(s.get("ort_es"), 6),
+            "qlike": _f(s.get("qlike"), 5), "mse": _f(s.get("mse"), 12),
+            "fz0": _f(s.get("fz0"), 5), "tick": _f(s.get("tick"), 8),                   # Tur-191
+            "nu_ort": _f(s.get("nu_ort"), 2), "nu_son": _f(s.get("nu_son"), 2),
+            "kalicilik_ort": _f(s.get("kalicilik_ort"), 4),                            # Tur-192: Realized GARCH β+φγ
+            "xi_ort": _f(s.get("xi_ort"), 3), "n_evt_basarisiz": s.get("n_evt_basarisiz"),   # Tur-193: GPD ξ
+            "pencere_turu": pencere_tur.get(ad, "kayan"), "n_kesisme": s.get("n_kesisme"),
+            "mcs_qlike_p": _f(mq.get(ad), 4), "mcs_mse_p": _f(mm.get(ad), 4),
+            "mcs_fz0_p": _f(mf.get(ad), 4), "mcs_tick_p": _f(mt.get(ad), 4),
+            "mcs_icinde": (ad in kume_q) if ad in mq else None,
+            "n_uydurma": s["n_uydurma"], "n_basarisiz": s["n_basarisiz"], "n_sicak": s["n_sicak"]})
+    g = max(50, min(int(grafik), tah["n_oos"]))
+    bas = tah["n_oos"] - g
+    oos_tarih = tarihler[tah["t0"]:]
+    seri = {"dates": [str(x)[:10] for x in oos_tarih[bas:]], "getiri": _arr(tah["gercek"][bas:], 6),
+            "var99": {ad: _arr(d["var"][0.01][bas:], 6) for ad, d in tah["modeller"].items()},
+            "var95": {ad: _arr(d["var"][0.05][bas:], 6) for ad, d in tah["modeller"].items()}}
+    d_n = native.durum()
+
+    def _mcs_ozet(m: dict | None) -> dict | None:
+        if not m:
+            return None
+        return {"kume": m["kume"], "elenme_sirasi": m["elenme_sirasi"], "alfa": m["alfa"], "b": m["b"],
+                "ort_blok": _f(m["ort_blok"], 1), "n": m["n"]}
+
+    return {
+        "ok": True, "symbol": symbol.upper().strip(), "interval": interval, "n_getiri": int(rets.size),
+        "baslangic": str(tarihler[0])[:10], "bitis": str(tarihler[-1])[:10],
+        "pencere": w, "yeniden": rr, "n_oos": int(tah["n_oos"]), "oos_baslangic": str(oos_tarih[0])[:10],
+        "bosluk_kirpilan": bosluk_kirpilan,
+        "kaynak": "sip_1m_yerel" if gun_ici else "saglayici", "rv_ozet": rv_ozet,          # Tur-192
+        "sure_ms": _f(sure, 1), "hesap_ms": _f(sonuc.get("hesap_ms"), 1), "onbellekten": bool(onbellekten),
+        "modeller": satirlar,
+        "mcs": {a_: _mcs_ozet(mcs.get(a_)) for a_ in GERITEST_MCS_AILELERI},
+        "seri": seri,
+        "hizlandirma": {"dil": "C", "etkin": bool(d_n.get("etkin")), "neden": d_n.get("neden"),
+                        "aciklama": d_n.get("aciklama")},
+        "causal": True,
+    }
+
+
+def _hawkes_blok(rets: np.ndarray, tarihler: list[str], interval: str) -> dict | None:
+    """Aşırı hareketlerin KÜMELENMESİ — tek boyutlu üstel Hawkes (Tur-129; `advanced_math.hawkes_fit`).
+
+    OLAY: mevsimsellikten arındırılmış |r|/σ̂ > HAWKES_ESIK olan bar. Gün içinde σ̂ AYNI DAKİKA DİLİMİNİN medyan
+    |r|'sinden (÷0,6745) gelir. NEDEN (ölçüldü, 4 sembol × 1h): arındırma yoksa eşiği çoğunlukla HER GÜNÜN açılış
+    barı aşar; bu olaylar günde bir ve DÜZENLİ aralıklıdır → üstel çekirdek bunu Poisson'dan ayıramaz ve gerçek
+    kümelenme MASKELENİR (SPY 1h: arındırmasız dallanma 0,00 / 162 olay ↔ arındırılmış 0,71 / 108 olay; QQQ 0,00 ↔
+    0,73; AAPL 0,00 ↔ 0,51; TSLA 0,00 ↔ 0,64). Saat etkisi kümelenme YARATMADI, gizledi. ZAMAN EKSENİ bar
+    indeksidir (işlem zamanı) → gece/hafta sonu boşluğu kümelenmeyi sulandırmaz.
+    `dallanma` = α/β: bir olayın tetiklediği ortalama yavru olay sayısı (endojenlik / refleksivite oranı). OKUMA
+    SINIRI: oynaklık kümelenmesi (GARCH tipi) ile öz-uyarım aynı izi bırakır — dallanma ikisini AYIRMAZ; sabit
+    taban varsayımı rejim değişimini de kümelenme gibi okutabilir (Filimonov-Sornette 2015 eleştirisi). Poisson'a
+    karşı LR tanısaldır: H0'da α=0 sınırda ve β tanımsız (Davies sorunu) → χ² p-değeri BASILMAZ. Kısa örneklemde
+    kararsızdır (SPY 1h 500 bar: 0,00 ↔ 1.500 bar: 0,71). Olabilirliğin A_i özyinelemesi C'de koşar (Tur-129)."""
+    from nihai.ai import advanced_math as am
+
+    r = np.asarray(rets, dtype=float)
+    n = r.size
+    if n < 200 or len(tarihler) != n:
+        return None
+    a = np.abs(r)
+    olcek = np.full(n, np.nan)
+    if not interval.endswith("d"):
+        import pandas as _pd
+        # Tur-130 (BULGU-130-7): sağlayıcı sözleşmesi gün-içi damgalar için naive = UTC'dir. Dilim UTC saatinden
+        # kuruluyordu → DST geçişini kesen her geçmişte kış açılışı 09:30 EST (14:30 UTC) yazın 10:30 EDT ile AYNI
+        # dilime düşüyor, açılış artefaktı geri geliyordu (kış açılış barlarının %23'ü "olay", yaz %2). Borsa saati.
+        # Tur-131 (BULGU-131-B15): karışık ofsetli (−05:00/−04:00, DST'yi kesen) ISO damgalar `utc=True` olmadan
+        # ValueError atıyordu (_guard yüzünden sessizce None). naive = UTC sözleşmesi utc=True ile aynı kalır.
+        idx = _pd.DatetimeIndex(_pd.to_datetime(tarihler, utc=True))
+        idx = idx.tz_convert("America/New_York")
+        dilim = (idx.hour * 60 + idx.minute).to_numpy()
+        for s in np.unique(dilim):
+            m = dilim == s
+            if m.sum() >= 5:
+                olcek[m] = np.nanmedian(a[m]) / 0.6745
+    genel = float(np.nanmedian(a)) / 0.6745
+    if not genel > 0:
+        return None
+    olcek = np.where(np.isfinite(olcek) & (olcek > 0), olcek, genel)
+    z = a / olcek
+    olay_idx = np.flatnonzero(np.isfinite(z) & (z > HAWKES_ESIK))
+    ozet: dict[str, Any] = {"esik": HAWKES_ESIK, "n_bar": int(n), "n_olay": int(olay_idx.size),
+                            "olay_orani": _f(olay_idx.size / n, 4),
+                            "mevsimsellik": "dakika dilimi" if not interval.endswith("d") else "yok (günlük)"}
+    if olay_idx.size < HAWKES_EN_AZ_OLAY:
+        return {**ozet, "fit": None, "neden": f"{olay_idx.size} olay < {HAWKES_EN_AZ_OLAY}"}
+    t = olay_idx.astype(float) + 0.5
+    big_t = float(n)
+    fit = _guard(am.hawkes_fit, t, big_t)
+    if not fit:
+        return {**ozet, "fit": None, "neden": "MLE yakınsamadı"}
+    k = olay_idx.size
+    ll_p = k * math.log(k / big_t) - k
+    izgara = np.linspace(0.0, big_t, min(HAWKES_IZGARA, n))
+    yog = _guard(am.hawkes_intensity, t, izgara, fit)
+    return {**ozet, "fit": {"mu": _f(fit["mu"], 6), "alpha": _f(fit["alpha"], 6), "beta": _f(fit["beta"], 6),
+                            "dallanma": _f(fit["branching"], 4),
+                            "yari_omur_bar": _f(math.log(2.0) / fit["beta"], 2) if fit["beta"] > 0 else None,
+                            "loglik": _f(fit["loglik"], 4), "loglik_poisson": _f(ll_p, 4),
+                            "lr_poisson": _f(2.0 * (fit["loglik"] - ll_p), 3),
+                            "taban_payi": _f(fit["mu"] * big_t / k, 4)},
+            "neden": None,
+            "olay_bar": [int(i) for i in olay_idx], "olay_tarih": [str(tarihler[i])[:16] for i in olay_idx],
+            "izgara_bar": _arr(izgara, 2),
+            "izgara_tarih": [str(tarihler[min(int(x), n - 1)])[:16] for x in izgara],
+            "yogunluk": _arr(yog, 6) if yog is not None else None}

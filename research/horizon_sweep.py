@@ -65,7 +65,10 @@ def load_predictions(path: str | None = None) -> pd.DataFrame:
     `key` = `_canon_ts` ile kanonikleştirilmiş bar zaman damgası (üretimdeki eşleme
     sözleşmesinin AYNISI — tz-aware kayıt / naive çözüm karışımı buradan gelir)."""
     p = path or str(DATA_DIR / "predictions_log.csv")
-    df = pd.read_csv(p)
+    from pathlib import Path
+
+    from nihai.defter_arsivi import csv_cerceve
+    df = csv_cerceve(Path(p))                  # Tur-198: arşiv + canlı defter
     df = df[df["direction"].isin(["+", "-"])].copy()
     df["sign"] = np.where(df["direction"].to_numpy() == "+", 1.0, -1.0)
     df["key"] = [_canon_ts(t) for t in df["bar_ts"]]
@@ -89,12 +92,22 @@ def to_rth_grid(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return df
     idx = pd.to_datetime(pd.Series(df.index))
-    et = idx.dt.tz_localize("UTC").dt.tz_convert("America/New_York")
+    # Tur-166 (12Y-11): tz-aware indekste `tz_localize("UTC")` TypeError atıyordu; ayrıca
+    # tz-aware indeks naive-UTC `full` ızgarasıyla hiç eşleşmez → `reindex` tüm barları
+    # NaN yapıp sessizce boş seri döndürürdü. Tz-aware → ET'ye çevir, indeksi naive-UTC'ye indir.
+    tz_aware = idx.dt.tz is not None
+    if tz_aware:
+        et = idx.dt.tz_convert("America/New_York")
+    else:
+        et = idx.dt.tz_localize("UTC").dt.tz_convert("America/New_York")
     mins = et.dt.hour * 60 + et.dt.minute
     keep = (mins >= 9 * 60 + 30) & (mins <= 15 * 60 + 59)
     d = df[keep.to_numpy()]
     if d.empty:
         return d
+    if tz_aware:
+        d = d.copy()
+        d.index = pd.to_datetime(d.index, utc=True).tz_localize(None)
     et_k = et[keep.to_numpy()]
     parts = []
     for day, sub in d.groupby(et_k.dt.date.to_numpy()):
@@ -149,10 +162,13 @@ def _cluster_t(signed: np.ndarray, clusters: np.ndarray) -> tuple[float | None, 
     k = int(s.size)
     if k < 3:
         return None, k
+    mu = float(s.mean())
     sd = float(s.std(ddof=1))
-    if not np.isfinite(sd) or sd <= 0:
+    # Tur-166 (12Y-11): sabit küme ortalamalarında std yuvarlama artığıdır (~1e-19) ve t
+    # ±1e15 mertebesine şişiyordu → göreli sıfır testi (Tur-134 dersi).
+    if not np.isfinite(sd) or sd <= 0 or sd <= 1e-12 * abs(mu):
         return None, k
-    return float(s.mean() / (sd / np.sqrt(k))), k
+    return float(mu / (sd / np.sqrt(k))), k
 
 
 def _stats(signed: np.ndarray, net: np.ndarray, clusters: np.ndarray | None = None) -> dict:
@@ -170,6 +186,9 @@ def _stats(signed: np.ndarray, net: np.ndarray, clusters: np.ndarray | None = No
     ml = float(abs(losses.mean())) if losses.size else 0.0
     rr = (mw / ml) if ml > 0 else None
     sd = float(signed.std(ddof=1)) if signed.size > 1 else 0.0
+    mu_s = float(signed.mean())
+    # Tur-166 (12Y-11): göreli sıfır-varyans koruması — sabit seride sd yuvarlama artığıdır.
+    sd_ok = bool(np.isfinite(sd) and sd > 0.0 and sd > 1e-12 * abs(mu_s))
     out: dict[str, Any] = {
         "n": int(signed.size),
         "isabet": round(float((signed > 0).mean()), 4),
@@ -178,7 +197,7 @@ def _stats(signed: np.ndarray, net: np.ndarray, clusters: np.ndarray | None = No
         "profit_factor_net": round(pf, 4) if pf is not None else None,
         "odul_risk": round(rr, 4) if rr is not None else None,
         "basabas_isabet": round(1.0 / (1.0 + rr), 4) if rr else None,
-        "t_ham": round(float(signed.mean() / (sd / np.sqrt(signed.size))), 3) if sd > 0 else None,
+        "t_ham": round(float(mu_s / (sd / np.sqrt(signed.size))), 3) if sd_ok else None,
     }
     if clusters is not None and clusters.size == ok.size:
         tc, k = _cluster_t(net, clusters[ok])

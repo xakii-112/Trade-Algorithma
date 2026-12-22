@@ -37,6 +37,8 @@ from scipy.signal import lfilter as _lfilter
 from scipy.signal import welch as _welch
 from scipy.spatial import cKDTree
 
+from nihai import native as _native
+
 # sklearn LAZY (Tur-26): `LedoitWolf`/`PCA` bu dosyada YALNIZ `ledoit_wolf_cov` ve
 # `pca_risk` içinde kullanılıyor, ama modül-düzeyi import'ları `import nihai.ai`
 # zincirinin 1,3 sn'sini tek başına oluşturuyordu (ölçüm: `python -X importtime`).
@@ -44,8 +46,10 @@ from scipy.spatial import cKDTree
 
 try:
     from statsmodels.tsa.stattools import adfuller as _adfuller
+    from statsmodels.tsa.stattools import coint as _coint
 except ImportError:  # pragma: no cover - opsiyonel bağımlılık (anayasa madde 3: guard'lı)
     _adfuller = None
+    _coint = None
 
 
 # ---------------------------------------------------------------------------
@@ -60,6 +64,28 @@ def _as_1d(x: ArrayLike) -> np.ndarray:
     except (TypeError, ValueError):
         return np.array([], dtype=float)
     return arr
+
+
+def _sonlu_ya_da_none(fn):
+    """Tur-134 (BULGU-134-M7q, Gemini 6. denetim): modül "hiçbir girdi istisna fırlatmaz" der ama `bs_price(r=-1000)`
+    OverflowError, `t=1e-320` ZeroDivisionError, `calmar` taşma OverflowError, sözlükte sayı-dışı parametre ValueError
+    atıyor; `sharpe(rf=nan)`/`ppy=inf` NaN/inf sızdırıyordu. Aritmetik istisna ve sonlu olmayan sayısal sonuç → None
+    (ölçüm yokluğu; Tur-31). Sözlük döndürenlerde sayısal alanlardan biri sonlu değilse sözlük de None."""
+    import functools
+
+    @functools.wraps(fn)
+    def sar(*a, **k):
+        try:
+            v = fn(*a, **k)
+        except (OverflowError, ZeroDivisionError, ValueError, TypeError):
+            return None
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, dict) and any(isinstance(x, float) and not math.isfinite(x) for x in v.values()):
+            return None
+        return v
+    return sar
+
 
 
 def _clean_1d(x: ArrayLike, min_len: int = 1) -> np.ndarray | None:
@@ -156,12 +182,21 @@ def zscore(x: ArrayLike, window: int | None = None) -> np.ndarray:
     if arr.size == 0:
         return np.array([], dtype=float)
     if window is None:
-        mu = float(np.nanmean(arr))
-        sd = float(np.nanstd(arr))
-        if sd == 0.0 or not math.isfinite(sd):
+        arr_c = np.where(np.isfinite(arr), arr, np.nan)
+        if not np.any(np.isfinite(arr_c)):
             return np.zeros_like(arr)
-        return (arr - mu) / sd
-    w = int(window)
+        mu = float(np.nanmean(arr_c))
+        sd = float(np.nanstd(arr_c))
+        if sd == 0.0 or not (math.isfinite(mu) and math.isfinite(sd)):
+            return np.zeros_like(arr)
+        return (arr_c - mu) / sd
+    # Tur-166 (12Y-17): bool/çevrilemez pencere "İSTİSNA YOK" sözleşmesini bozuyordu.
+    if isinstance(window, bool) or (isinstance(window, float) and not float(window).is_integer()):
+        return np.full(arr.shape, np.nan)
+    try:
+        w = int(window)
+    except (TypeError, ValueError, OverflowError):
+        return np.full(arr.shape, np.nan)
     if w < 2 or w > arr.size:
         return np.full(arr.shape, np.nan)
     out = np.full(arr.shape, np.nan)
@@ -199,8 +234,12 @@ def vol_parkinson(high: ArrayLike, low: ArrayLike) -> float | None:
         return None
     if h.size != lo.size or np.any(h <= 0) or np.any(lo <= 0) or np.any(h < lo):
         return None
-    term = np.log(h / lo) ** 2
+    # Tur-166 (12Y-17): `h / lo` uç değerlerde taşıp inf üretiyordu (1e300/1e-100);
+    # log farkı aynı sayıdır ve taşmaz.
+    term = (np.log(h) - np.log(lo)) ** 2
     var = float(np.mean(term)) / (4.0 * math.log(2.0))
+    if not math.isfinite(var):
+        return None
     return math.sqrt(var) if var >= 0 else None
 
 
@@ -224,10 +263,15 @@ def vol_garman_klass(o: ArrayLike, h: ArrayLike, l: ArrayLike, c: ArrayLike) -> 
         return None
     if np.any(oa <= 0) or np.any(ha <= 0) or np.any(la <= 0) or np.any(ca <= 0) or np.any(ha < la):
         return None
-    log_hl = np.log(ha / la)
-    log_co = np.log(ca / oa)
+    # Tur-166 (12Y-17): oranlar uç değerlerde taşıyordu → log farkı.
+    log_hl = np.log(ha) - np.log(la)
+    log_co = np.log(ca) - np.log(oa)
     term = 0.5 * log_hl**2 - (2.0 * math.log(2.0) - 1.0) * log_co**2
+    if not np.all(np.isfinite(term)):
+        return None
     var = float(np.mean(term))
+    if not math.isfinite(var):
+        return None
     return math.sqrt(var) if var >= 0 else None
 
 
@@ -250,24 +294,24 @@ def vol_yang_zhang(o: ArrayLike, h: ArrayLike, l: ArrayLike, c: ArrayLike) -> fl
     n = oa.size
     if not (ha.size == la.size == ca.size == n):
         return None
-    if np.any(oa <= 0) or np.any(ha <= 0) or np.any(la <= 0) or np.any(ca <= 0):
+    if np.any(oa <= 0) or np.any(ha <= 0) or np.any(la <= 0) or np.any(ca <= 0) or np.any(ha < la):
         return None
     prev_close = ca[:-1]
     o_t, h_t, l_t, c_t = oa[1:], ha[1:], la[1:], ca[1:]
     m = o_t.size
     if m < 2:
         return None
-    overnight = np.log(o_t / prev_close)
-    close_open = np.log(c_t / o_t)
-    u = np.log(h_t / o_t)
-    d = np.log(l_t / o_t)
+    overnight = np.log(o_t) - np.log(prev_close)
+    close_open = np.log(c_t) - np.log(o_t)
+    u = np.log(h_t) - np.log(o_t)
+    d = np.log(l_t) - np.log(o_t)
     rs = u * (u - close_open) + d * (d - close_open)
     v_o = float(np.var(overnight, ddof=1))
     v_c = float(np.var(close_open, ddof=1))
     v_rs = float(np.mean(rs))
     k = 0.34 / (1.34 + (m + 1) / (m - 1))
     var_yz = v_o + k * v_c + (1.0 - k) * v_rs
-    return math.sqrt(var_yz) if var_yz >= 0 else None
+    return math.sqrt(var_yz) if (math.isfinite(var_yz) and var_yz >= 0.0) else None
 
 
 def volatility_cone(o: ArrayLike, h: ArrayLike, l: ArrayLike, c: ArrayLike, *,
@@ -348,12 +392,18 @@ def ewma_vol(returns: ArrayLike, lam: float = 0.94) -> float | None:
     FIRLATIR, çarpma ise numpy gibi `inf` verir (Tur-49). Modülün "hiçbir girdi istisna
     fırlatmaz" sözleşmesi buna bağlıdır; taşan yol artık istisna değil None üretir."""
     arr = _clean_1d(returns, min_len=1)
-    if arr is None or not (0.0 < lam < 1.0):
+    if arr is None or isinstance(lam, bool):
+        return None
+    try:
+        lf = float(lam)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(lf) and 0.0 < lf < 1.0):
         return None
     var = float(arr[0]) * float(arr[0])
     for r in arr[1:]:
         rf = float(r)
-        var = lam * var + (1.0 - lam) * rf * rf
+        var = lf * var + (1.0 - lf) * rf * rf
     return math.sqrt(var) if math.isfinite(var) and var >= 0 else None
 
 
@@ -377,34 +427,55 @@ def cvar_historical(returns: ArrayLike, alpha: float = 0.05) -> float | None:
     arr = _clean_1d(returns, min_len=2)
     if arr is None or not (0.0 < alpha < 1.0):
         return None
-    q = np.percentile(arr, alpha * 100.0)
-    tail = arr[arr <= q]
-    if tail.size == 0:
-        k = max(1, int(math.ceil(alpha * arr.size)))
-        tail = np.sort(arr)[:k]
-    return max(0.0, float(-np.mean(tail)))
+    # Tur-128 (BULGU-128-30, Gemini 3. tur): Acerbi-Tasche/Rockafellar-Uryasev ampirik ES — kuyruk kütlesi TAM α·n;
+    # sınırdaki gözlem kesirli ağırlık alır (`portfolio._cvar_tail_weights` ile aynı tanım). Eskiden `<= persentil`
+    # kümesinin düz ortalaması α·n tam sayı değilken kuyruğu yanlış tartıyor, EVaR ≥ CVaR yapısal sıralamasını
+    # bozuyordu ([−0,50; 0; 0,01; 0,02; 0,03], α 0,24: CVaR 0,50 ↔ doğrusu 0,4167).
+    kayip = np.sort(-arr)[::-1]
+    kutle = alpha * arr.size
+    k = int(math.floor(kutle))
+    toplam = float(kayip[:k].sum())
+    if k < kayip.size:
+        toplam += (kutle - k) * float(kayip[k])
+    return max(0.0, toplam / kutle)
 
 
 def var_cornish_fisher(returns: ArrayLike, alpha: float = 0.05) -> float | None:
     """Cornish-Fisher genişlemesiyle çarpıklık/basıklık-ayarlı VaR (kayıp BÜYÜKLÜĞÜ, ≥0).
     En az 4 gözlem ister (anlamlı çarpıklık/basıklık için); azı/NaN/alpha∉(0,1) → None."""
     arr = _clean_1d(returns, min_len=4)
-    if arr is None or not (0.0 < alpha < 1.0):
+    if arr is None or isinstance(alpha, bool):
+        return None
+    try:
+        af = float(alpha)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(af) and 0.0 < af < 1.0):
         return None
     mu = float(np.mean(arr))
     sd = float(np.std(arr, ddof=1))
+    if not (math.isfinite(mu) and math.isfinite(sd)):
+        return None
     if sd == 0.0:
-        return 0.0
-    s = float(stats.skew(arr))
-    k = float(stats.kurtosis(arr, fisher=True))
-    z = _norm_ppf(alpha)
+        out0 = max(0.0, -mu)
+        return out0 if math.isfinite(out0) else None
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)      # katastrofik iptal uyarısı aşağıda ele alınır
+        s = float(stats.skew(arr))
+        k = float(stats.kurtosis(arr, fisher=True))
+    if not (math.isfinite(s) and math.isfinite(k)):
+        out0 = max(0.0, -mu)
+        return out0 if math.isfinite(out0) else None
+    z = _norm_ppf(af)
     z_cf = (
         z
         + (z**2 - 1.0) * s / 6.0
         + (z**3 - 3.0 * z) * k / 24.0
         - (2.0 * z**3 - 5.0 * z) * (s**2) / 36.0
     )
-    return max(0.0, float(-(mu + z_cf * sd)))
+    out = float(-(mu + z_cf * sd))
+    return max(0.0, out) if math.isfinite(out) else None
 
 
 def max_drawdown(equity: ArrayLike) -> tuple[float, int] | None:
@@ -428,6 +499,7 @@ def max_drawdown(equity: ArrayLike) -> tuple[float, int] | None:
     return (abs(worst), trough_idx - peak_idx)
 
 
+@_sonlu_ya_da_none
 def downside_deviation(returns: ArrayLike, mar: float = 0.0) -> float | None:
     """Aşağı-yönlü sapma (Sortino semi-deviation): sqrt( mean( min(r-mar,0)^2 ) ), tüm n
     üzerinden (yalnız kayıp sayısı değil). Kısa/NaN girdi → None."""
@@ -452,6 +524,7 @@ def ulcer_index(equity: ArrayLike) -> float | None:
 # ---------------------------------------------------------------------------
 # Risk-ayarlı performans oranları
 # ---------------------------------------------------------------------------
+@_sonlu_ya_da_none
 def sharpe(returns: ArrayLike, rf: float = 0.0, ppy: float = 252) -> float | None:
     """Yıllıklandırılmış Sharpe: (mean(r) - rf/ppy) / std(r,ddof=1) * sqrt(ppy). rf YILLIK
     oran kabul edilir. std=0 veya ppy<=0 veya kısa/NaN girdi → None."""
@@ -459,12 +532,16 @@ def sharpe(returns: ArrayLike, rf: float = 0.0, ppy: float = 252) -> float | Non
     if arr is None or ppy <= 0:
         return None
     sd = float(np.std(arr, ddof=1))
-    if sd == 0.0:
+    mu_r = float(np.mean(arr))
+    # Tur-166 (12Y-17): sabit seri [0.1]*30 yuvarlama artığı sd≈1e-17 bırakıp ~1e16 Sharpe
+    # üretiyordu — sıfır denetimi ölçeğe göreli (Tur-134 dersi).
+    if sd <= 0.0 or not math.isfinite(sd) or sd <= 1e-12 * abs(mu_r):
         return None
-    excess = float(np.mean(arr)) - rf / ppy
+    excess = mu_r - rf / ppy
     return float(excess / sd * math.sqrt(ppy))
 
 
+@_sonlu_ya_da_none
 def sortino(returns: ArrayLike, rf: float = 0.0, ppy: float = 252) -> float | None:
     """Yıllıklandırılmış Sortino: (mean(r) - rf/ppy) / downside_deviation(r, mar=rf/ppy) *
     sqrt(ppy). Aşağı-sapma 0 (kayıp yok) veya kısa/NaN girdi → None."""
@@ -479,6 +556,7 @@ def sortino(returns: ArrayLike, rf: float = 0.0, ppy: float = 252) -> float | No
     return float(excess / dd * math.sqrt(ppy))
 
 
+@_sonlu_ya_da_none
 def calmar(returns: ArrayLike, ppy: float = 252) -> float | None:
     """Calmar oranı: geometrik-yıllıklandırılmış getiri / max_drawdown büyüklüğü. `returns`'ten
     kümülatif ekuiti (başlangıç=1.0) türetilir. max_drawdown=0 veya kısa/NaN/negatif-ekuiti
@@ -500,6 +578,7 @@ def calmar(returns: ArrayLike, ppy: float = 252) -> float | None:
     return float(ann_ret / mdd[0])
 
 
+@_sonlu_ya_da_none
 def omega(returns: ArrayLike, threshold: float = 0.0) -> float | None:
     """Omega oranı: eşik-üstü kazanç alanı / eşik-altı kayıp alanı. Kayıp alanı 0 (tanımsız/
     sonsuz oran) veya kısa/NaN girdi → None."""
@@ -521,9 +600,10 @@ def profit_factor(pnls: ArrayLike) -> float | None:
         return None
     gains = float(np.sum(arr[arr > 0]))
     losses = float(-np.sum(arr[arr < 0]))
-    if losses == 0.0:
+    if not (math.isfinite(gains) and math.isfinite(losses)) or losses <= 0.0:
         return None
-    return float(gains / losses)
+    pf = float(gains / losses)
+    return pf if math.isfinite(pf) else None
 
 
 # ---------------------------------------------------------------------------
@@ -553,7 +633,8 @@ def kelly_continuous(mean_ret: float, var_ret: float) -> float:
         return 0.0
     if not math.isfinite(m) or not math.isfinite(v) or v <= 0.0:
         return 0.0
-    return float(m / v)
+    k = m / v
+    return float(k) if math.isfinite(k) else 0.0      # Tur-134 (M7q): m/v taşması inf sızdırıyordu
 
 
 def fractional_kelly(k: float, fraction: float = 0.25, cap: float = 0.02) -> float:
@@ -575,8 +656,14 @@ def fractional_kelly(k: float, fraction: float = 0.25, cap: float = 0.02) -> flo
 # ---------------------------------------------------------------------------
 def ou_half_life(series: ArrayLike) -> float | None:
     """Ornstein-Uhlenbeck yarı-ömrü, AR(1) katsayısından (pairs-trading konvansiyonu):
-    Δy_t = a + b·y_{t-1} + ε (OLS), half_life = -ln(2)/b. b>=0 (mean-reversion YOK) veya
-    b sonlu-değil veya <5 nokta → None."""
+    Δy_t = a + b·y_{t-1} + ε (OLS), φ = 1+b, half_life = −ln(2)/ln(φ) bar (AR(1)'in KESİN yarı-ömrü:
+    φ^h = ½). Tur-141 (BULGU-141-1): eskiden sürekli-zaman yaklaşımı −ln(2)/b basılıyordu; b → 0'da ikisi
+    örtüşür ama yaklaşım HEP yukarı yanlıdır (φ=0,9 → 6,93↔6,58 · φ=0,7 → 2,31↔1,94 · φ=0,5 → 1,39↔1,00 bar)
+    ve kardeş `statarb.residual_ou_fit` aynı seride kesin formülü (−ln2/ln b) basıyordu.
+    Monoton ortalamaya dönüş yalnız φ = 1+b ∈ (0,1), yani −1 < b < 0'dır:
+    b ≥ 0 dönüş YOK, b ≤ −1 SALINIM (φ ≤ 0), b ≤ −2 PATLAYAN süreç (|φ| > 1). Bunlar, sonlu-olmayan
+    b veya <5 nokta → None. Tur-127 (BULGU-127-20): eskiden yalnız b ≥ 0 eleniyordu → (−1,5)^t
+    patlayan seriye 0,277 bar "ultra-hızlı dönüş" deniyordu."""
     arr = _clean_1d(series, min_len=5)
     if arr is None:
         return None
@@ -589,9 +676,9 @@ def ou_half_life(series: ArrayLike) -> float | None:
     except np.linalg.LinAlgError:
         return None
     b = float(coef[1])
-    if not math.isfinite(b) or b >= 0:
+    if not math.isfinite(b) or not (-1.0 < b < 0.0):
         return None
-    hl = -math.log(2.0) / b
+    hl = -math.log(2.0) / math.log1p(b)
     if not math.isfinite(hl) or hl <= 0:
         return None
     return float(hl)
@@ -602,7 +689,12 @@ def hurst_exponent(series: ArrayLike, max_lag: int = 20) -> float | None:
     eğimi (yapı-fonksiyonu yöntemi). H<0.5 → ortalamaya-dönüş eğilimi, H≈0.5 → rastgele-yürüyüş,
     H>0.5 → trend-sürekliliği. En az max(20, 2*max_lag) nokta ister; yetersiz/dejenere → None."""
     arr = _clean_1d(series, min_len=1)
-    ml = int(max_lag)
+    if isinstance(max_lag, bool) or (isinstance(max_lag, float) and not float(max_lag).is_integer()):
+        return None
+    try:
+        ml = int(max_lag)
+    except (TypeError, ValueError, OverflowError):
+        return None
     if arr is None or ml < 4 or arr.size < max(20, ml * 2):
         return None
     lags = np.arange(2, ml)
@@ -625,19 +717,27 @@ def variance_ratio(series: ArrayLike, q: int) -> float | None:
     getiri)). VR≈1 rastgele-yürüyüş, VR<1 ortalamaya-dönüş, VR>1 trend. q<2 veya yetersiz
     veri/NaN → None."""
     arr = _clean_1d(series, min_len=1)
-    qi = int(q)
+    if isinstance(q, bool) or (isinstance(q, float) and not float(q).is_integer()):
+        return None
+    try:
+        qi = int(q)
+    except (TypeError, ValueError, OverflowError):
+        return None
     if arr is None or qi < 2:
         return None
     r = log_returns(arr)
     n = r.size
     if n < 2 * qi or not np.all(np.isfinite(r)):
         return None
-    var_1 = float(np.var(r, ddof=1))
-    if var_1 == 0.0:
+    mu = float(np.mean(r))
+    var_1 = float(np.sum((r - mu) ** 2)) / (n - 1)
+    if not math.isfinite(var_1) or var_1 <= 0.0:
         return None
-    rq = np.array([float(np.sum(r[i : i + qi])) for i in range(0, n - qi + 1)])
-    var_q = float(np.var(rq, ddof=1))
-    vr = var_q / (qi * var_1)
+    cs = np.concatenate(([0.0], np.cumsum(r)))
+    rq = cs[qi:] - cs[:-qi]                       # örtüşen q-bar getirileri (n − q + 1 adet)
+    m = qi * (n - qi + 1) * (1.0 - qi / n)
+    var_q = float(np.sum((rq - qi * mu) ** 2)) / m
+    vr = var_q / var_1                            # m zaten q çarpanını içerir (σ²_c(q) birim-ufuk varyansı)
     return float(vr) if math.isfinite(vr) else None
 
 
@@ -663,7 +763,12 @@ def engle_granger(y: ArrayLike, x: ArrayLike) -> dict | None:
     adf_stat/pvalue None kalır ama beta/alpha/half_life yine de hesaplanır (kısmi-defensif).
     En az 10 eşit-uzunlukta nokta ister; azı/uyumsuz boy → None.
 
-    Dönüş: {'beta','alpha','adf_stat','pvalue','half_life'}."""
+    `pvalue` Tur-127'den beri MacKinnon (2010) EŞBÜTÜNLEŞME p-değeridir (`statsmodels.coint`):
+    tahmin edilmiş β'nın kalıntısı durağana YAKIN seçildiği için sıradan ADF tablosu fazla liberaldir
+    (BULGU-127-21: aynı kalıntıda düz ADF p'si sahte eşbütünleşmeyi büyütüyordu). Düz ADF p'si
+    `adf_pvalue_duz` alanında, karşılaştırma için kalır.
+
+    Dönüş: {'beta','alpha','adf_stat','pvalue','adf_pvalue_duz','half_life'}."""
     y_arr = _clean_1d(y, min_len=10)
     if y_arr is None:
         return None
@@ -678,10 +783,17 @@ def engle_granger(y: ArrayLike, x: ArrayLike) -> dict | None:
     alpha, beta = float(coef[0]), float(coef[1])
     resid = y_arr - (alpha + beta * x_arr)
     adf = adf_test(resid)
-    adf_stat, pvalue = adf if adf is not None else (None, None)
+    adf_stat, p_duz = adf if adf is not None else (None, None)
+    pvalue: float | None = None
+    if _coint is not None:
+        try:
+            _st, p_eg, _cv = _coint(y_arr, x_arr, trend="c", autolag="AIC")
+            pvalue = float(p_eg) if math.isfinite(float(p_eg)) else None
+        except (ValueError, np.linalg.LinAlgError):
+            pvalue = None
     half_life = ou_half_life(resid)
     return {"beta": beta, "alpha": alpha, "adf_stat": adf_stat, "pvalue": pvalue,
-            "half_life": half_life}
+            "adf_pvalue_duz": p_duz, "half_life": half_life}
 
 
 def kalman_beta(y: ArrayLike, x: ArrayLike, q: float = 1e-5, r: float = 1e-2) -> np.ndarray | None:
@@ -693,7 +805,9 @@ def kalman_beta(y: ArrayLike, x: ArrayLike, q: float = 1e-5, r: float = 1e-2) ->
     if y_arr is None:
         return None
     x_arr = _clean_1d(x, min_len=2)
-    if x_arr is None or y_arr.size != x_arr.size or q <= 0 or r <= 0:
+    # Tur-134 (BULGU-134-H3q, Gemini 6. denetim): `q <= 0` NaN'ı geçiriyordu (q=NaN → None yerine [0, 0, …]).
+    if (x_arr is None or y_arr.size != x_arr.size or not math.isfinite(float(q)) or not math.isfinite(float(r))
+            or q <= 0 or r <= 0):
         return None
     n = y_arr.size
     beta = np.empty(n, dtype=float)
@@ -703,10 +817,21 @@ def kalman_beta(y: ArrayLike, x: ArrayLike, q: float = 1e-5, r: float = 1e-2) ->
         p += q
         xt = float(x_arr[t])
         s = xt * xt * p + r
+        # Tur-157 (BULGU-157-Y8, Gemini 9. nesil): x = 1e160'ta s = inf → K = sonlu/inf = 0 ve p = 0 (ikisi de SONLU) →
+        # β hiç güncellenmeden [0, 0, 0, 0] çıkışta `isfinite` kapısını atlatıyordu. Taşan varyans → ölçülemedi.
+        if not math.isfinite(s):
+            return None
         k_gain = (p * xt / s) if s > 0 else 0.0
         beta_est = beta_est + k_gain * (float(y_arr[t]) - beta_est * xt)
-        p = (1.0 - k_gain * xt) * p
+        # Tur-134 (BULGU-134-H3q): `p = (1 − K·x)·p` x²p ≫ r iken yuvarlamayla K·x > 1 verip varyansı NEGATİF yapıyor,
+        # sonraki adımda kazanç ters işaretle patlayıp β = +2 iken filtre −12,87'ye kilitleniyordu. Skaler Kalman'da
+        # cebirsel özdeş ve daima pozitif biçim: p = p·r / s.
+        p = (p * r / s) if s > 0 else p
         beta[t] = beta_est
+    # Tur-135 (BULGU-135-8Y9, Gemini 8. denetim): x = 1e160 / q = 1e200'de x²p = inf → K = inf/inf = NaN, yol
+    # [nan, nan, nan] sızıyordu (modül sözleşmesi: sonlu değil → None).
+    if not np.all(np.isfinite(beta)):
+        return None
     return beta
 
 
@@ -734,10 +859,12 @@ def ewma_cov(ret_matrix: ArrayLike, lam: float = 0.94) -> np.ndarray | None:
     arr = _clean_2d(ret_matrix, min_rows=2, min_cols=1)
     if arr is None or not (0.0 < lam < 1.0):
         return None
-    cov = np.outer(arr[0], arr[0])
-    for t in range(1, arr.shape[0]):
-        cov = lam * cov + (1.0 - lam) * np.outer(arr[t], arr[t])
-    return np.asarray(cov)
+    with np.errstate(over="ignore", invalid="ignore"):
+        cov = np.outer(arr[0], arr[0])
+        for t in range(1, arr.shape[0]):
+            cov = lam * cov + (1.0 - lam) * np.outer(arr[t], arr[t])
+    cov = np.asarray(cov)
+    return cov if np.all(np.isfinite(cov)) else None     # Tur-134 (M7q): 1e200 girdide [[inf, …]] dönüyordu
 
 
 def pca_risk(ret_matrix: ArrayLike, n: int = 3) -> dict | None:
@@ -750,11 +877,18 @@ def pca_risk(ret_matrix: ArrayLike, n: int = 3) -> dict | None:
     k = min(int(n), arr.shape[1], arr.shape[0])
     if k < 1:
         return None
+    import warnings
+
     from sklearn.decomposition import PCA  # lazy — dosya başındaki gerekçeye bak
     try:
-        pca = PCA(n_components=k)
-        pca.fit(arr)
+        with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
+            warnings.simplefilter("ignore", RuntimeWarning)
+            pca = PCA(n_components=k)
+            pca.fit(arr)
     except ValueError:
+        return None
+    # Tur-134 (BULGU-134-M7q): sabit matriste açıklanan oran [nan, …] dönüyordu → dejenere girdi None.
+    if not (np.all(np.isfinite(pca.explained_variance_ratio_)) and np.all(np.isfinite(pca.components_))):
         return None
     return {"explained": pca.explained_variance_ratio_.tolist(),
             "loadings": pca.components_.tolist()}
@@ -768,25 +902,39 @@ def mc_gbm_paths(s0: float, mu: float, sigma: float, days: int, n_paths: int, se
     = s0. Günlük adım (dt=1/252; annualize_* fonksiyonlarındaki ppy=252 konvansiyonuyla
     tutarlı). `seed` ZORUNLU determinizm için: aynı seed → bit-bit aynı çıktı. Geçersiz girdi
     (days<0, n_paths<=0, s0<=0, sigma<0, sonlu-değil) → boş/sabit dizi (İSTİSNA YOK)."""
+    if any(isinstance(v, bool) for v in (s0, mu, sigma, days, n_paths, seed)):
+        return np.zeros((0, 1))
+    if (isinstance(days, float) and not float(days).is_integer()) or (isinstance(n_paths, float) and not float(n_paths).is_integer()):
+        return np.zeros((0, 1))
     try:
         d, npaths = int(days), int(n_paths)
         s0f, muf, sigf = float(s0), float(mu), float(sigma)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return np.zeros((0, 1))
     if npaths <= 0:
         return np.zeros((0, max(d, 0) + 1))
-    if d < 0 or s0f <= 0 or not math.isfinite(muf) or not math.isfinite(sigf) or sigf < 0:
+    # Tur-166 (12Y-17) + Tur-185 (13Y-17): sig² taşması / exp taşması kontrol edilir.
+    sig2 = sigf * sigf
+    if (d < 0 or not math.isfinite(s0f) or s0f <= 0 or not math.isfinite(muf)
+            or not math.isfinite(sigf) or sigf < 0 or not math.isfinite(sig2)):
         fallback = s0f if math.isfinite(s0f) and s0f > 0 else 0.0
         return np.full((npaths, 1), fallback)
     if d == 0:
         return np.full((npaths, 1), s0f)
-    rng = np.random.default_rng(seed)
+    try:
+        rng = np.random.default_rng(seed)
+    except (TypeError, ValueError, OverflowError):
+        return np.full((npaths, 1), s0f)
     dt = 1.0 / 252.0
     z = rng.standard_normal((npaths, d))
-    increments = (muf - 0.5 * sigf**2) * dt + sigf * math.sqrt(dt) * z
+    increments = (muf - 0.5 * sig2) * dt + sigf * math.sqrt(dt) * z
     log_cum = np.cumsum(increments, axis=1)
     log_cum = np.concatenate([np.zeros((npaths, 1)), log_cum], axis=1)
-    return s0f * np.exp(log_cum)
+    with np.errstate(over="ignore", invalid="ignore"):
+        paths = s0f * np.exp(log_cum)
+    if not np.all(np.isfinite(paths)):
+        return np.full((npaths, 1), s0f)
+    return paths
 
 
 def mc_bootstrap_terminal(returns: ArrayLike, horizon: int, n_paths: int, seed: int,
@@ -802,38 +950,33 @@ def mc_bootstrap_terminal(returns: ArrayLike, horizon: int, n_paths: int, seed: 
     arr = _clean_1d(returns, min_len=2)
     if arr is None:
         return empty
+    if any(isinstance(v, bool) for v in (horizon, n_paths, block, seed)):
+        return empty
+    if any(isinstance(v, float) and not float(v).is_integer() for v in (horizon, n_paths, block)):
+        return empty
     try:
         h, npaths, blk = int(horizon), int(n_paths), max(1, int(block))
-    except (TypeError, ValueError):
+        rng = np.random.default_rng(seed)
+    except (TypeError, ValueError, OverflowError):
         return empty
     if h <= 0 or npaths <= 0:
         return empty
     n = arr.size
-    rng = np.random.default_rng(seed)
     max_start = max(1, n - blk + 1)
-    # --- Katalog #21 (Tur-67): yol başına Python döngüsü → tek matris. ÖLÇÜLDÜ:
-    # n=1500·h=21·4000 yol 146,22 → 2,11 ms (69,2×); n=250·h=63 314,42 → 5,91 ms (53,2×).
-    # Çıktı BİT-DENKTİR (testle kilitli) ve bu iki ayrıntıya bağlıdır:
-    #   1) `rng.integers(0, max_start, size=(npaths, n_blk))` skaler çağrı akışıyla
-    #      ÖZDEŞ dizi verir (ölçüldü: 5 ayrı `max_start` için akış eşitliği) ve satır-
-    #      öncelikli sıra, eski döngünün yol-yol çekiş sırasının aynısıdır.
-    #   2) Çarpım `np.multiply.accumulate(...)[:, -1]` ile ARDIŞIK yapılır. `np.prod`
-    #      eksende pairwise indirger; eski gövde her yolu ayrı `np.prod` ile 1-B
-    #      çarptığı için sıra farkı son bitlerde ayrışırdı.
-    # Kuyruk kırpılmaz: `start ≤ n-blk` olduğundan blok hep tam uzunluktadır; n < blk
-    # ise max_start=1 ve dilim `arr` kadardır — `seg_len` ikisini de karşılar.
     seg_len = min(blk, n)
     n_blk = -(-h // seg_len)                    # ceil(h / seg_len)
     starts = rng.integers(0, max_start, size=(npaths, n_blk))
     ofs = np.arange(seg_len)
     idx = (starts[:, :, None] + ofs[None, None, :]).reshape(npaths, n_blk * seg_len)[:, :h]
-    terminal = np.multiply.accumulate(1.0 + arr[idx], axis=1)[:, -1] - 1.0
-    return {
-        "p5": float(np.percentile(terminal, 5)),
-        "p50": float(np.percentile(terminal, 50)),
-        "p95": float(np.percentile(terminal, 95)),
-        "prob_loss": float(np.mean(terminal < 0.0)),
-    }
+    with np.errstate(over="ignore", invalid="ignore"):
+        terminal = np.multiply.accumulate(1.0 + arr[idx], axis=1)[:, -1] - 1.0
+    if not np.all(np.isfinite(terminal)):
+        return empty
+    p5, p50, p95 = float(np.percentile(terminal, 5)), float(np.percentile(terminal, 50)), float(np.percentile(terminal, 95))
+    prob_loss = float(np.mean(terminal < 0.0))
+    if not all(math.isfinite(v) for v in (p5, p50, p95, prob_loss)):
+        return empty
+    return {"p5": p5, "p50": p50, "p95": p95, "prob_loss": prob_loss}
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +1033,7 @@ def _bs_inputs_valid(s: float, k: float, t: float, r: float, sigma: float) -> bo
     return s > 0 and k > 0 and t > 0 and sigma > 0
 
 
+@_sonlu_ya_da_none
 def bs_price(s: float, k: float, t: float, r: float, sigma: float, kind: str = "c") -> float | None:
     """Black-Scholes (1973) kapalı-form Avrupa opsiyon fiyatı (kendi implementasyonu;
     scipy.stats.norm ile). kind: 'c'/'call' veya 'p'/'put'. Geçersiz girdi (s,k,t,sigma<=0,
@@ -910,6 +1054,7 @@ def bs_price(s: float, k: float, t: float, r: float, sigma: float, kind: str = "
     return float(kf * disc * _norm_cdf(-d2) - sf * _norm_cdf(-d1))
 
 
+@_sonlu_ya_da_none
 def bs_greeks(s: float, k: float, t: float, r: float, sigma: float, kind: str = "c") -> dict | None:
     """Black-Scholes kapalı-form Greek'ler → {'delta','gamma','vega','theta','rho'}. vega ham
     (1.0 vol birimi başına, yani sigma=0.20→0.21 değişimi); theta YILLIK (bar-başına çevirmek
@@ -1001,7 +1146,9 @@ def classify_regime(close: ArrayLike, high: ArrayLike | None = None,
     else:
         hist = np.asarray(vol_series[-252:])
         cur = hist[-1]
-        pct = float(np.mean(hist <= cur))
+        # Tur-134 (BULGU-134-M7q): bağ kırılmıyordu → sıfır oynaklıklı düz seri pct = 1,0 ile "high" sınıflanıyordu.
+        # Orta-sıra (mid-rank) yüzdeliği: bağlı değerler sıranın ortasına düşer.
+        pct = 0.5 * (float(np.mean(hist < cur)) + float(np.mean(hist <= cur)))
         vol_bucket = "low" if pct < 0.33 else "high" if pct > 0.67 else "mid"
 
     h_exp = hurst_exponent(arr)
@@ -1296,7 +1443,9 @@ def copula_fit_gaussian(u: ArrayLike, v: ArrayLike) -> dict | None:
     gözlem OLABİLİR — içeride ampirik rank/(n+1) dönüşümüyle uniform hale getirilir (copula
     parametreleri marjinal dağılımdan BAĞIMSIZDIR; Sklar teoreminin temel sonucu). Uniform
     gözlemler standart-normale (stats.norm.ppf) taşınır; rho = normal-skorların Pearson
-    korelasyonu (Gauss kopulasında bu KAPALI-FORM MLE'dir, sayısal optimizasyon gerekmez).
+    korelasyonu. Tur-163: bu tam MLE DEĞİLDİR — marjinaller standart normal sabitken MLE kübik bir denklemin köküdür;
+    Pearson ona çok yakın bir moment tahminidir (ölçüldü, 200 Gauss örneği n=60–1000: log-olabilirlik farkı ort. 0,04,
+    en çok 0,17; `copula_select` AIC seçiminde 0/200 değişiklik). Sayısal optimizasyon bu yüzden eklenmedi.
     En az 10 eşleşmiş nokta ister; uyumsuz-uzunluk/kısa/NaN/dejenere (sabit seri) → None.
 
     Dönüş: {'rho','loglik','n'}."""
@@ -1502,6 +1651,7 @@ def copula_fit_gumbel(u: ArrayLike, v: ArrayLike) -> dict | None:
     return _fit_archimedean(u, v, "gumbel")
 
 
+@_sonlu_ya_da_none
 def copula_tail_dependence(family: str, params: dict) -> dict | None:
     """Aile + parametre → TEORİK kuyruk-bağımlılık katsayıları (kapalı form). Ampirik
     `tail_dependence()`in model karşılığıdır: biri veriden sayar, bu türetir; ikisinin
@@ -1616,8 +1766,15 @@ def tail_dependence(u: ArrayLike, v: ArrayLike, q: float = 0.10) -> dict | None:
     n = ua.size
     pu = stats.rankdata(ua) / (n + 1.0)
     pv = stats.rankdata(va) / (n + 1.0)
-    upper = float(np.mean((pu > 1.0 - qf) & (pv > 1.0 - qf)) / qf)
-    lower = float(np.mean((pu <= qf) & (pv <= qf)) / qf)
+    # Tur-134 (BULGU-134-M2q, Gemini 6. denetim): (a) q < 1/(n+1) iken hiçbir gözlem kuyruğa düşemez ama ölçüm yokluğu
+    # "bağımlılık yok" (0,0) diye raporlanıyordu; (b) payda n·q (2,5) gerçek kuyruk sayısından (2) farklıydı → özdeş
+    # serilerde bile λ = 0,80; (c) sabit seride 0,0. λ(q) = P(V kuyrukta | U kuyrukta): payda U'nun kuyruktaki SAYISI;
+    # kuyrukta gözlem yoksa None.
+    u_ust, u_alt = pu > 1.0 - qf, pu <= qf
+    if not u_ust.any() or not u_alt.any():
+        return None
+    upper = float(np.sum(u_ust & (pv > 1.0 - qf)) / np.sum(u_ust))
+    lower = float(np.sum(u_alt & (pv <= qf)) / np.sum(u_alt))
     return {"lower": float(np.clip(lower, 0.0, 1.0)), "upper": float(np.clip(upper, 0.0, 1.0)),
             "n": int(n)}
 
@@ -1706,7 +1863,10 @@ def welch_psd(series: ArrayLike, fs: float = 1.0) -> dict | None:
     dominant_idx = int(np.argmax(psd[1:]) + 1)
     return {
         "freqs": freqs.tolist(), "psd": psd.tolist(),
-        "dominant_freq": float(freqs[dominant_idx]), "total_power": float(np.sum(psd)),
+        # Tur-128 (BULGU-128-32): psd bir YOĞUNLUKtur (x²/Hz) → toplam güç frekansta İNTEGRALdir (Parseval ≈ Var(x));
+        # eskiden düz toplam alınıyor, n=256/fs=1'de 256× şişiyordu.
+        "dominant_freq": float(freqs[dominant_idx]),
+        "total_power": float(np.trapezoid(psd, freqs)),
     }
 
 
@@ -1724,7 +1884,13 @@ def haar_dwt_vol(returns: ArrayLike, levels: int = 3) -> dict | None:
     arr = _clean_1d(returns, min_len=4)
     if arr is None:
         return None
-    lv = int(levels)
+    # Tur-166 (12Y-17): bool/çevrilemez seviye istisna atıyordu.
+    if isinstance(levels, bool) or (isinstance(levels, float) and not float(levels).is_integer()):
+        return None
+    try:
+        lv = int(levels)
+    except (TypeError, ValueError, OverflowError):
+        return None
     if lv < 1:
         return None
     step = 2**lv
@@ -1742,10 +1908,17 @@ def haar_dwt_vol(returns: ArrayLike, levels: int = 3) -> dict | None:
         odds = approx[1::2]
         a = (evens + odds) / math.sqrt(2.0)
         d = (evens - odds) / math.sqrt(2.0)
-        detail_energy.append(float(np.sum(d**2)))
+        with np.errstate(over="ignore", invalid="ignore"):
+            de = float(np.sum(d**2))
+        if not math.isfinite(de):
+            return None
+        detail_energy.append(de)
         approx = a
-    approx_energy = float(np.sum(approx**2))
+    with np.errstate(over="ignore", invalid="ignore"):
+        approx_energy = float(np.sum(approx**2))
     total_energy = approx_energy + sum(detail_energy)
+    if not (math.isfinite(approx_energy) and math.isfinite(total_energy)):
+        return None
     energy_ratio = {
         f"level_{i + 1}": (e / total_energy if total_energy > 0.0 else 0.0)
         for i, e in enumerate(detail_energy)
@@ -1781,10 +1954,14 @@ def almgren_chriss_cost(q: float, sigma: float, eta: float, gamma_risk: float,
 
     Dönüş: {'trajectory','trades','expected_temp_impact_cost','cost_variance',
             'risk_adjusted_cost','kappa'}."""
+    if any(isinstance(v, bool) for v in (q, sigma, eta, gamma_risk, t, n)):
+        return None
+    if isinstance(n, float) and not float(n).is_integer():
+        return None
     try:
         qf, sigf, etaf, gr, tf = float(q), float(sigma), float(eta), float(gamma_risk), float(t)
         ni = int(n)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not all(math.isfinite(v) for v in (qf, sigf, etaf, gr, tf)):
         return None
@@ -1798,30 +1975,53 @@ def almgren_chriss_cost(q: float, sigma: float, eta: float, gamma_risk: float,
         trajectory = qf * (1.0 - j / ni)
         kappa = None
     else:
-        cosh_arg = 1.0 + gr * sigf**2 * tau**2 / (2.0 * etaf)
-        if cosh_arg <= 1.0 + 1e-12:
+        # Tur-135 (BULGU-135-8Y9): `sigf**2` σ = 1e200'de OverflowError atıyordu; çarpım taşmada inf verir (istisna yok).
+        # Tur-157 (BULGU-157-Y7, Gemini 9. nesil): `cosh_arg = 1 + x` ince adımda (τ² < 1e-12) float iptaliyle 1'e eşitlenip
+        # boyutsuz κT = 2 sabitken yörünge TWAP'a çöküyordu (n = 2·10⁶: orta nokta +%54, maliyet +%12,5). İptalsiz özdeşlik
+        # acosh(1 + x) = 2·asinh(√(x/2)) ve TWAP eşiği κT üzerinde (κT < 1e-9 → doğrusal limit, hata O((κT)²)).
+        # Tur-159 (10D-3): `sigf * sigf` ve `gr / etaf` ara taşma/alt-taşması önlenir:
+        # s = (√γ / √(2η))·σ·τ, κτ = 2·asinh(s/√2).
+        s_ac = (math.sqrt(gr) / math.sqrt(2.0 * etaf)) * sigf * tau
+        kap_t = (2.0 * math.asinh(s_ac / math.sqrt(2.0)) / tau) if math.isfinite(s_ac) else math.inf
+        if math.isfinite(kap_t) and kap_t * tf < 1e-9:
             trajectory = qf * (1.0 - j / ni)
             kappa = None
         else:
-            kap = math.acosh(cosh_arg) / tau
-            denom = math.sinh(kap * tf)
-            if denom == 0.0 or not math.isfinite(denom):
+            kap = kap_t
+            # Tur-134 (BULGU-134-H1q, Gemini 6. denetim): `math.sinh(κT)` κT > 710'da OverflowError atıyordu (modül
+            # sözleşmesi: istisna yok) ve sonlu-olmayan dal TWAP'a düşüyordu — oysa κT → ∞ limiti risk-NÖTR doğrusal
+            # değil, ÖN-YÜKLÜ (anında) tasfiyedir. Kararlı üstel biçim taşmaz:
+            #   x_j = q·(e^{−κt_j} − e^{−κ(2T−t_j)}) / (1 − e^{−2κT})  (sinh oranının cebirsel özdeşi)
+            kt = kap * tf
+            if not math.isfinite(kt) or kap * tau > 708.0:
+                # Tur-135 (BULGU-135-8Y9): κT = ∞ (aşırı riskten kaçınma) sınırı ANINDA tasfiyedir, doğrusal TWAP değil
+                # (Tur-134'ün yorumu doğruydu ama dal hâlâ TWAP'a düşüyordu).
+                # κτ > 708 → e^{-κτ} < float64 normal alt sınırı (~2,2e-308, alt-normal toz) → anında tasfiye limiti.
+                trajectory = np.r_[qf, np.zeros(ni)]
+                kappa = None
+            elif kt <= 0.0:
                 trajectory = qf * (1.0 - j / ni)
                 kappa = None
             else:
-                trajectory = qf * np.sinh(kap * (tf - t_j)) / denom
+                pay = np.exp(-kap * t_j) - np.exp(-kap * (2.0 * tf - t_j))
+                trajectory = qf * pay / (-math.expm1(-2.0 * kt))
                 kappa = float(kap)
     trajectory = np.asarray(trajectory, dtype=float)
     if not np.all(np.isfinite(trajectory)):
         return None
     trades = -np.diff(trajectory)
-    temp_impact_cost = float(np.sum(etaf * trades**2 / tau))
-    variance_cost = float(sigf**2 * np.sum((trajectory[:-1] ** 2) * tau))
-    risk_adjusted = temp_impact_cost + gr * variance_cost
+    with np.errstate(over="ignore", invalid="ignore"):
+        temp_impact_cost = float(np.sum(etaf * trades**2 / tau))
+        variance_cost = float(np.sum(((trajectory[:-1] * sigf) ** 2) * tau))
+        risk_adjusted = temp_impact_cost + gr * variance_cost
+    # Tur-135 (BULGU-135-8Y9): q = 1e200 / σ = 1e200 → inf maliyet sızıyordu. Bileşenler sonlu değilse sonuç yok;
+    # yalnız λ·varyans taşarsa (λ = 1e308) yörünge geçerlidir, risk-ayarlı maliyet ölçülemez (None).
+    if not (math.isfinite(temp_impact_cost) and math.isfinite(variance_cost)):
+        return None
     return {
         "trajectory": trajectory.tolist(), "trades": trades.tolist(),
         "expected_temp_impact_cost": temp_impact_cost, "cost_variance": variance_cost,
-        "risk_adjusted_cost": float(risk_adjusted), "kappa": kappa,
+        "risk_adjusted_cost": float(risk_adjusted) if math.isfinite(risk_adjusted) else None, "kappa": kappa,
     }
 
 
@@ -1879,7 +2079,9 @@ def sample_entropy(series: ArrayLike, m: int = 2, r: float = 0.2) -> float | Non
     if n < mi + 3:
         return None
     sd = float(np.std(arr, ddof=0))
-    if sd == 0.0:
+    mu = float(np.mean(arr))
+    # Tur-166 (12Y-17): sabit seride yuvarlama artığı sd'si "düzensizlik" sayılıyordu.
+    if sd <= 0.0 or not math.isfinite(sd) or sd <= 1e-12 * abs(mu):
         return None
     tol = rf * sd
     n_templates = n - mi
@@ -1961,7 +2163,9 @@ def coskewness(ret_matrix: ArrayLike) -> np.ndarray | None:
     n_obs = arr.shape[0]
     mu = arr.mean(axis=0)
     sd = arr.std(axis=0, ddof=0)
-    if np.any(sd == 0.0):
+    # Tur-166 (12Y-17): sabit sütunun yuvarlama artığı sd'si z'yi ±1 gürültüyle dolduruyordu.
+    if (not np.all(np.isfinite(mu)) or not np.all(np.isfinite(sd)) or np.any(sd <= 0.0)
+            or np.any(sd <= 1e-12 * np.abs(mu))):
         return None
     z = (arr - mu) / sd
     tensor = np.einsum("ti,tj,tk->ijk", z, z, z) / n_obs
@@ -1986,7 +2190,9 @@ def cokurtosis(ret_matrix: ArrayLike) -> np.ndarray | None:
     n_obs = arr.shape[0]
     mu = arr.mean(axis=0)
     sd = arr.std(axis=0, ddof=0)
-    if np.any(sd == 0.0):
+    # Tur-166 (12Y-17): coskewness ile aynı göreli sıfır-varyans kapısı.
+    if (not np.all(np.isfinite(mu)) or not np.all(np.isfinite(sd)) or np.any(sd <= 0.0)
+            or np.any(sd <= 1e-12 * np.abs(mu))):
         return None
     z = (arr - mu) / sd
     tensor = np.einsum("ti,tj,tk,tl->ijkl", z, z, z, z) / n_obs
@@ -2000,6 +2206,7 @@ def cokurtosis(ret_matrix: ArrayLike) -> np.ndarray | None:
 # ---------------------------------------------------------------------------
 _EABS_Z = math.sqrt(2.0 / math.pi)       # Gauss yenilikte E|z|
 _EGARCH_BETA_MAX = 0.999                 # log-varyans AR(1) durağanlık kenarı
+_EGARCH_LYAP_PAY = 1e-3                  # Tur-192: kararlı QML'de örneklem Lyapunov üssü ≤ −pay
 
 
 def _gjr_sigma2_path(omega: float, alpha: float, gamma: float, beta: float,
@@ -2117,9 +2324,22 @@ def _egarch_logs2_path(omega: float, alpha: float, gamma: float, beta: float,
     z_t = eps_t / sigma_t.
 
     GARCH/GJR'nin aksine `lfilter`'a İNDİRGENEMEZ: z_{t-1} bir önceki sigma'ya bölünür,
-    yani girdi terimi durumun kendisine bağlıdır (doğrusal DEĞİL). Saf Python döngüsü
-    bilinçlidir. Taşmayı önlemek için log-varyans [−50, 50] aralığına kırpılır — bu
-    aralığın dışı zaten sayısal olarak anlamsızdır (sigma² < 2e−22 veya > 5e21)."""
+    yani girdi terimi durumun kendisine bağlıdır (doğrusal DEĞİL). Taşmayı önlemek için
+    log-varyans [−50, 50] aralığına kırpılır — bu aralığın dışı zaten sayısal olarak
+    anlamsızdır (sigma² < 2e−22 veya > 5e21).
+
+    Tur-129: döngü C'de koşar (`nihai.native.egarch_yol`, aynı işlem sırası + aynı UCRT exp →
+    `_egarch_logs2_path_py` ile BİT-DENK, testte kilitli). Yerel kütüphane yoksa ya da C bir taşma
+    kodu dönerse Python referansı koşar (Python'un OverflowError/ZeroDivisionError'ı aynen oluşur)."""
+    yerel = _native.egarch_yol(resid, omega, alpha, gamma, beta, logvar0, _EABS_Z)
+    if yerel is not None:
+        return yerel
+    return _egarch_logs2_path_py(omega, alpha, gamma, beta, resid, logvar0)
+
+
+def _egarch_logs2_path_py(omega: float, alpha: float, gamma: float, beta: float,
+                          resid: np.ndarray, logvar0: float) -> np.ndarray:
+    """`_egarch_logs2_path`in saf Python referansı (Tur-72 gövdesi, test_tur129 paritesi korunur)."""
     n = int(resid.size)
     out = np.empty(n, dtype=float)
     out[0] = logvar0
@@ -2129,7 +2349,9 @@ def _egarch_logs2_path(omega: float, alpha: float, gamma: float, beta: float,
         e = eps[t - 1]
         z = e / math.exp(0.5 * prev)
         prev = omega + alpha * (abs(z) - _EABS_Z) + gamma * z + beta * prev
-        if prev > 50.0:
+        if math.isinf(prev):            # Tur-131 (BULGU-131-B8): ±inf kırpılmaz, NaN olur (C ile bit-denk)
+            prev = math.nan
+        elif prev > 50.0:
             prev = 50.0
         elif prev < -50.0:
             prev = -50.0
@@ -2139,13 +2361,56 @@ def _egarch_logs2_path(omega: float, alpha: float, gamma: float, beta: float,
 
 def _egarch_neg_loglik(params: np.ndarray, resid: np.ndarray, logvar0: float) -> float:
     """EGARCH negatif log-olabilirlik (Gauss yenilik)."""
+    if resid.size == 0 or not math.isfinite(float(logvar0)):
+        return 1e10
     omega, alpha, gamma, beta = (float(v) for v in params)
-    logs2 = _egarch_logs2_path(omega, alpha, gamma, beta, resid, logvar0)
+    try:
+        logs2 = _egarch_logs2_path(omega, alpha, gamma, beta, resid, logvar0)
+    except (OverflowError, ZeroDivisionError, IndexError, ValueError):
+        return 1e10
     if not np.all(np.isfinite(logs2)):
         return 1e10
     sigma2 = np.exp(logs2)
     nll = 0.5 * float(np.sum(logs2 + math.log(2.0 * np.pi) + (resid * resid) / sigma2))
     return nll if math.isfinite(nll) else 1e10
+
+
+def egarch_lyapunov(alpha: float, gamma: float, beta: float, z: ArrayLike) -> float:
+    """EGARCH süzgecinin örneklem Lyapunov üssü (Wintenberger 2013, TERSİNİRLİK; Tur-192 BULGU-192-2):
+
+        Λ̂ = ort_t log|β − ½(α|z_t| + γ z_t)|
+
+    ln σ²_t = ω + α(|z| − E|z|) + γz + β ln σ²_{t−1} ve z = ε/σ olduğundan süzgecin bir önceki ln σ²'ye göre
+    türevi β − ½(α|z| + γz)'dir. Λ̂ < 0 → süzgeç başlangıcını unutur (gözlenen getirilerden σ geri kurulabilir).
+    Λ̂ ≥ 0 → haber etki eğrisinin AZALAN kolunda (büyük şok σ'yı düşürür → |z| büyür → σ daha da düşer) yol
+    sarmal biçimde ±50 kırpmasına gider. Ölçüldü: 8 sembol × 284 pencerede kısıtsız MLE'nin 8'i tersinemezdi."""
+    zz = np.asarray(z, dtype=float)
+    if zz.size == 0 or not np.all(np.isfinite(zz)):
+        return math.inf
+    d = np.abs(beta - 0.5 * (alpha * np.abs(zz) + gamma * zz))
+    return float(np.mean(np.log(np.maximum(d, 1e-300))))
+
+
+def _egarch_lyap_birim(params: np.ndarray, resid_scaled: np.ndarray) -> float:
+    """Birim ölçekte (ln σ²_0 = 0) θ ile süzülmüş z'lerden Λ̂; süzülemeyen θ → +∞."""
+    omega, alpha, gamma, beta = (float(v) for v in params)
+    try:
+        ls = _egarch_logs2_path(omega, alpha, gamma, beta, resid_scaled, 0.0)
+    except (OverflowError, ZeroDivisionError, IndexError, ValueError):
+        return math.inf
+    if not np.all(np.isfinite(ls)):
+        return math.inf
+    return egarch_lyapunov(alpha, gamma, beta, resid_scaled / np.exp(0.5 * ls))
+
+
+def _egarch_nll_jac(params: np.ndarray, resid: np.ndarray) -> tuple[float, np.ndarray]:
+    """EGARCH Gauss NLL + ANALİTİK gradyan (birim ölçek, ln sigma2_0 = 0). `nihai.native.garch_nll_grad`
+    (C; yerel yoksa aynı işlem sırasıyla Python referansı). Amaç `_egarch_neg_loglik` ile aynıdır (yol, ±50
+    kırpması, z = e/exp(h/2)); kırpılan adımda türev 0. Dejenere yol → (1e10, 0)."""
+    r = _native.garch_nll_grad("egarch", resid, np.asarray(params, dtype=float), 1.0, _EABS_Z)
+    if r is None:
+        return 1e10, np.zeros(4)
+    return r
 
 
 def egarch_fit(returns: ArrayLike) -> dict | None:
@@ -2168,8 +2433,11 @@ def egarch_fit(returns: ArrayLike) -> dict | None:
     ile geri ölçeklenir (ln sigma² doğrusal kaydırma altında eşdeğişkendir). En az 50 gözlem;
     yakınsamazsa None.
 
+    Tur-192: kısıtsız optimum TERSİNEMEZSE (`egarch_lyapunov` ≥ 0) tersinir aday, o da yoksa kararlı QML seçilir;
+    hiçbiri yoksa optimum `tersinir=False` bayrağıyla döner.
+
     Dönüş: {'model','omega','alpha','gamma','beta','mean','loglik','persistence' (=beta),
-    'uncond_log_var','uncond_var_median','last_sigma2','last_z','leverage','n'}."""
+    'uncond_log_var','uncond_var_median','last_sigma2','last_z','leverage','n','lyapunov','tersinir','kararli_qml'}."""
     arr = _clean_1d(returns, min_len=50)
     if arr is None:
         return None
@@ -2182,23 +2450,62 @@ def egarch_fit(returns: ArrayLike) -> dict | None:
     bounds = [(-5.0, 5.0), (-2.0, 2.0), (-2.0, 2.0), (-_EGARCH_BETA_MAX, _EGARCH_BETA_MAX)]
     starts = ((0.10, -0.05, 0.90), (0.15, -0.10, 0.85), (0.05, 0.00, 0.95))
     best = None
+    best_ters = None
     for a0, g0, b0 in starts:
         x0 = np.array([0.0, a0, g0, b0])
         try:
+            # Tur-129 (BULGU-129-1): ANALİTİK gradyan. Sonlu farkla L-BFGS-B'nin ilk denemesi kutunun köşesine
+            # (−5, 2, −2, 0,999) sıçrıyor, log-varyans yolu +50 kırpmasına çarpıyor (amaç ≈ 9e16) ve kırpma
+            # kıvrımları üstünden alınan sonlu fark türevi satır aramasını x0'a geri döndürüyordu → "göreli azalma
+            # ≤ ftol" ile 1. iterasyonda DURMA, başlangıç noktası "fit" diye dönüyordu. Ölçüldü: 10 sembol × kayan
+            # 500 günlük pencere, 268 pencerenin 71'inde fit gerçek optimumun gerisinde (en çok 37,2 log-olabilirlik
+            # birimi), 58'inde parametreler BAŞLANGIÇ değerlerinin aynısı. Analitik türevde kırpılan adımın türevi
+            # tutarlı biçimde 0'dır; üç başlangıç aynı optimuma iner.
             result = minimize(
-                _egarch_neg_loglik, x0, args=(resid_scaled, 0.0), method="L-BFGS-B",
+                _egarch_nll_jac, x0, args=(resid_scaled,), jac=True, method="L-BFGS-B",
                 bounds=bounds, options={"maxiter": 400, "ftol": 1e-12},
             )
         except (ValueError, FloatingPointError, np.linalg.LinAlgError):
             continue
         if not result.success:
             continue
+        # Tur-130 (BULGU-130-2): ceza (1e10) ya da taşmış amaç "yakınsadı" diye kabul ediliyordu (risk_geritest'in
+        # `fun >= 1e9` denetimi burada yoktu); sıfır gradyanlı ceza noktası L-BFGS-B'ye success=True döndürür.
+        if not math.isfinite(float(result.fun)) or float(result.fun) >= 1e9:
+            continue
         if abs(float(result.x[3])) >= _EGARCH_BETA_MAX - 1e-9:
             continue
         if best is None or result.fun < best.fun:
             best = result
+        # Tur-192 (BULGU-192-2): tersinir adaylar AYRICA izlenir; kısıtsız optimum tersinemezse onlar yeğlenir.
+        if _egarch_lyap_birim(result.x, resid_scaled) < 0.0 and (best_ters is None or result.fun < best_ters.fun):
+            best_ters = result
     if best is None:
         return None
+    kararli = False
+    if best_ters is None:
+        # Kararlı QML (Wintenberger 2013): olabilirlik Λ̂ ≤ −pay kısıtıyla; başlangıçlar tersinir olanlar.
+        for a0, g0, b0 in starts:
+            x0 = np.array([0.0, a0, g0, b0])
+            if not _egarch_lyap_birim(x0, resid_scaled) < 0.0:
+                continue
+            try:
+                result = minimize(
+                    _egarch_nll_jac, x0, args=(resid_scaled,), jac=True, method="SLSQP", bounds=bounds,
+                    constraints=[{"type": "ineq",
+                                  "fun": lambda th: -_EGARCH_LYAP_PAY - _egarch_lyap_birim(th, resid_scaled)}],
+                    options={"maxiter": 300, "ftol": 1e-12})
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                continue
+            if (not result.success or not math.isfinite(float(result.fun)) or float(result.fun) >= 1e9
+                    or abs(float(result.x[3])) >= _EGARCH_BETA_MAX - 1e-9
+                    or not _egarch_lyap_birim(result.x, resid_scaled) < 0.0):
+                continue
+            if best_ters is None or result.fun < best_ters.fun:
+                best_ters, kararli = result, True
+    if best_ters is not None:
+        best = best_ters
+    lyap = _egarch_lyap_birim(best.x, resid_scaled)
     omega_s, alpha, gamma, beta = (float(v) for v in best.x)
     omega = omega_s + (1.0 - beta) * math.log(var0)      # log-ölçek geri kaydırma
     logs2 = _egarch_logs2_path(omega, alpha, gamma, beta, resid, math.log(var0))
@@ -2216,6 +2523,9 @@ def egarch_fit(returns: ArrayLike) -> dict | None:
         "last_sigma2": float(math.exp(float(logs2[-1]))),
         "last_z": float(resid[-1] / sigma_last) if sigma_last > 0 else None,
         "leverage": bool(gamma < 0.0), "n": int(arr.size),
+        # Tur-192: tersinirlik (Λ̂ < 0) · kararlı QML kullanıldı mı · tersinemezse yol ve öngörü GÜVENİLMEZ
+        "lyapunov": float(lyap) if math.isfinite(lyap) else None, "tersinir": bool(lyap < 0.0),
+        "kararli_qml": kararli,
     }
 
 
@@ -2251,7 +2561,12 @@ def asym_garch_forecast(fit: dict, horizon: int = 1) -> float | None:
             beta = float(fit["beta"])
             s2 = float(fit["last_sigma2"])
             e2 = float(fit["last_resid2"])
-            neg = 1.0 if float(fit["last_resid"]) < 0.0 else 0.0
+            last_r = float(fit["last_resid"])
+            if not all(math.isfinite(v) for v in (omega, alpha, gamma, beta, s2, e2, last_r)):
+                return None
+            if omega <= 0.0 or alpha < 0.0 or beta < 0.0 or alpha + gamma < 0.0 or s2 <= 0.0 or e2 < 0.0:
+                return None
+            neg = 1.0 if last_r < 0.0 else 0.0
             s2 = omega + (alpha + gamma * neg) * e2 + beta * s2
             persist = alpha + 0.5 * gamma + beta
             for _ in range(h - 1):
@@ -2263,13 +2578,17 @@ def asym_garch_forecast(fit: dict, horizon: int = 1) -> float | None:
             gamma = float(fit["gamma"])
             beta = float(fit["beta"])
             z = fit.get("last_z")
-            ls2 = math.log(float(fit["last_sigma2"]))
-            if z is None:
+            s2_prev = float(fit["last_sigma2"])
+            if z is None or not (math.isfinite(s2_prev) and s2_prev > 0.0):
                 return None
-            ls2 = omega + alpha * (abs(float(z)) - _EABS_Z) + gamma * float(z) + beta * ls2
+            zf = float(z)
+            if not all(math.isfinite(v) for v in (omega, alpha, gamma, beta, zf)):
+                return None
+            ls2 = math.log(s2_prev)
+            ls2 = omega + alpha * (abs(zf) - _EABS_Z) + gamma * zf + beta * ls2
             for _ in range(h - 1):
                 ls2 = omega + beta * ls2
-            out = math.exp(0.5 * ls2) if abs(ls2) < 500 else None
+            out = math.exp(0.5 * ls2) if (math.isfinite(ls2) and abs(ls2) < 500) else None
         else:
             return None
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -3049,7 +3368,11 @@ def nss_fit(
         # aralığın genişliğinin yarısı kadar (en az 0,5 puan) taşırılır; canlı eğrideki
         # dejenere uyum (b0=−2,08, bant [3,12; 5,96]) bu toleransla da REDDEDİLİR.
         y_lo, y_hi = float(np.min(ys)), float(np.max(ys))
-        pay = max(0.5, 0.5 * (y_hi - y_lo))
+        # Tur-134 (BULGU-134-H5q, Gemini 6. denetim): sabit 0,5 tabanı YÜZDE PUAN birimini varsayıyordu; ondalık
+        # getiride (0,0435) 0,5 = 50 puan olup dejenere-β0 korumasını kapatıyordu (β0 = −%6,08 `dejenere=False`). NSS
+        # doğrusaldır → bant ölçekle eşdeğişken olmalı: taban getiri DÜZEYİNİN %10'u (yüzde birimde 5,25 → 0,525 ≈ eski
+        # 0,5; ondalıkta 0,0525 → 0,00525). Aralık terimi aynen kalır.
+        pay = max(0.1 * max(abs(y_lo), abs(y_hi)), 0.5 * (y_hi - y_lo))
         y_lo, y_hi = y_lo - pay, y_hi + pay
         ms_key = ms.astype(np.float64, copy=False).tobytes()
         with np.errstate(all="ignore"):
@@ -3105,10 +3428,16 @@ def residual_momentum(
 ) -> dict | None:
     """Son lookback gözlemde sabit terimli OLS: r_asset = alpha + F*beta + e.
 
-    F tek faktör için 1B, birden çok faktör için n*k'dır. Son skip kalıntı atılır
-    (skip=0 ise tümü); kalan m gözlemde resid_mom=sum(e), resid_vol=std(e,ddof=1),
-    resid_mom_z=sum(e)/(std(e)*sqrt(m)). r2=1-SSR/TSS; n=OLS gözlem sayısı (lookback).
+    F tek faktör için 1B, birden çok faktör için n*k'dır. Kalıntı (idiyosinkratik) getiri
+    u_t = r_t − F_t·β̂ = α̂ + e_t'dir. Son skip gözlem atılır (skip=0 ise tümü); kalan m
+    gözlemde resid_mom=Σu, resid_vol=std(e,ddof=1) (= std(u); α̂ sabit), resid_mom_z=Σu/(std·√m).
+    r2=1-SSR/TSS (OLS kalıntısı e üzerinden); n=OLS gözlem sayısı (lookback).
     Bu toplam kalıntı momentumu 12-1 konvansiyonudur; bileşik getiri değildir.
+
+    Tur-127 (BULGU-127-19): eskiden toplam e üzerindendi. Sabitli OLS'te Σe ≡ 0 olduğundan
+    skip=0'da sonuç özdeş SIFIR (−1,7e-16), skip=21'de ise Σe[:-21] = −Σe[-21:] → fonksiyon 12-1
+    momentumu değil SON 21 GÜNÜN TERSİNİ ölçüyordu; 12 aylık kalıcı idiyosinkratik sürüklenme
+    (α̂) sabit terime yutuluyordu. β̂ yine sabitli OLS'ten (sapmasız); kalıntı getiriye α̂ dahil.
     Uzunluk uyuşmazlığı, kesirli lookback/skip, skip < 0, lookback <= skip+10,
     n < lookback, NaN/Inf, dönüştürülemeyen girdi, sayısal olarak sıfır resid_vol
     veya başarısız/sonlu olmayan OLS sonucu → None.
@@ -3133,8 +3462,9 @@ def residual_momentum(
             coefficients, _, _, _ = np.linalg.lstsq(design, ys, rcond=None)
             fitted = design @ coefficients
             residuals = ys - fitted
-            momentum = residuals[:-omitted] if omitted else residuals
-            vol = float(np.std(momentum, ddof=1))
+            idio = residuals + coefficients[0]                 # u = r − F·β̂ = α̂ + e
+            momentum = idio[:-omitted] if omitted else idio
+            vol = float(np.std(residuals[:-omitted] if omitted else residuals, ddof=1))
             scale = float(np.max(np.abs(ys)))
             tolerance = np.finfo(float).eps * max(design.shape) * scale
             if not math.isfinite(vol) or vol <= tolerance:
@@ -3264,6 +3594,9 @@ def realized_semivariance(returns: ArrayLike) -> dict | None:
     rs_n = float(np.sum(neg * neg))
     rs_p = float(np.sum(poz * poz))
     rv = rs_n + rs_p
+    # Tur-166 (12Y-17): |r|≈1e200 kareleri taşıyıp inf/NaN asimetri üretiyordu.
+    if not (math.isfinite(rs_n) and math.isfinite(rs_p) and math.isfinite(rv)):
+        return None
     return {
         "rv": rv,
         "rs_minus": rs_n,
@@ -3276,8 +3609,28 @@ def realized_semivariance(returns: ArrayLike) -> dict | None:
 
 
 def _garch_m_neg_loglik(params: np.ndarray, r: np.ndarray, var0: float) -> float:
+    """GARCH-M negatif log-olabilirlik. Tur-129: döngü C'de (`nihai.native.garch_m_nll`, Python
+    referansı `_garch_m_neg_loglik_py` ile BİT-DENK); yerel yoksa Python referansı koşar."""
     mu, delta, omega, alpha, beta = (float(v) for v in params)
-    if omega <= 0.0 or alpha < 0.0 or beta < 0.0 or alpha + beta >= 0.999:
+    if (not all(math.isfinite(v) for v in (mu, delta, omega, alpha, beta))
+            or omega <= 0.0 or alpha < 0.0 or beta < 0.0 or alpha + beta > 0.999 + 1e-12):
+        return 1e18
+    yerel = _native.garch_m_nll(r, mu, delta, omega, alpha, beta, var0)
+    if yerel is not None:
+        return yerel
+    return _garch_m_neg_loglik_py(params, r, var0)
+
+
+def _garch_m_neg_loglik_py(params: np.ndarray, r: np.ndarray, var0: float) -> float:
+    mu, delta, omega, alpha, beta = (float(v) for v in params)
+    if not all(math.isfinite(v) for v in (mu, delta, omega, alpha, beta)):
+        return 1e18
+    # Tur-131 (BULGU-131-B8): var0 ≤ 0 / sonlu değil → C 1e18 dönüyor, bu yol math.log'da ValueError atıyordu.
+    if not (var0 > 0.0) or not math.isfinite(var0):
+        return 1e18
+    # Tur-128 (BULGU-128-33): kalıcılık sınırı `garch11_fit` ile AYNI (≤ 0,999). Eskiden ≥ 0,999 cezalanıyordu;
+    # GARCH(1,1) çözümü sınırda (0,999) iken GARCH-M'nin iç içe başlangıcı cezaya çarpıp LR negatif çıkıyordu.
+    if omega <= 0.0 or alpha < 0.0 or beta < 0.0 or alpha + beta > 0.999 + 1e-12:
         return 1e18
     n = r.size
     s2 = np.empty(n)
@@ -3329,7 +3682,7 @@ def garch_m_fit(returns: ArrayLike) -> dict | None:
     if not math.isfinite(olcek) or olcek <= 0.0:
         return None
     r = r0 / olcek
-    var0 = float(np.var(r, ddof=1))
+    var0 = float(np.var(r))         # Tur-128 (BULGU-128-33): garch11_fit ile aynı başlangıç varyansı (ddof=0)
     baz = garch11_fit(r)
     if baz is None:
         return None
@@ -3355,6 +3708,13 @@ def garch_m_fit(returns: ArrayLike) -> dict | None:
             continue
         if en_iyi is None or res.fun < en_iyi[0]:
             en_iyi = (float(res.fun), np.asarray(res.x, dtype=float))
+    # Tur-128 (BULGU-128-33): GARCH-M, δ = 0'da GARCH(1,1)'i İÇERİR → en çok olabilirlik iç içe modelinkinden düşük
+    # olamaz. Yerel arama iç içe noktanın altında kalırsa (30 seride 6'sında LR < 0 ölçülmüştü) iç içe çözüm
+    # adaydır: LR ≥ 0 yapısal olarak korunur.
+    ic_ice = np.array([r_ort, 0.0, float(baz["omega"]), float(baz["alpha"]), float(baz["beta"])])
+    nll_ic = _garch_m_neg_loglik(ic_ice, r, var0)
+    if nll_ic < 1e17 and (en_iyi is None or nll_ic < en_iyi[0]):
+        en_iyi = (float(nll_ic), ic_ice)
     if en_iyi is None:
         return None
     nll, cozum = en_iyi
@@ -3407,6 +3767,14 @@ def evar(returns: ArrayLike, alpha: float = 0.05) -> dict | None:
     if olcek <= 0.0:      # tamamen düz seri: her risk ölçüsü tam olarak 0'dır
         return {"evar": 0.0, "cvar": 0.0, "var": 0.0, "z": None,
                 "alpha": a, "n": int(r.size)}
+    # Tur-128 (BULGU-128-30): arama aralığı DAĞILIMIN ölçeğinden (std) kurulur; |kayıp|'ın en büyüğünden kurulunca
+    # kaydırılmış dar dağılımda optimal z alt sınırın altında kalıyordu. Sabit seride EVaR = kayıp (kesin).
+    yayilim = float(np.std(loss))
+    if yayilim <= 0.0:
+        sabit = max(0.0, float(loss[0]))
+        return {"evar": sabit, "cvar": cvar_historical(r, a), "var": var_historical(r, a), "z": None,
+                "alpha": a, "n": int(r.size)}
+    olcek = yayilim
 
     def _hedef(logz: float) -> float:
         z = math.exp(logz)
@@ -3423,7 +3791,9 @@ def evar(returns: ArrayLike, alpha: float = 0.05) -> dict | None:
     if not res.success or not math.isfinite(res.fun):
         return None
     return {
-        "evar": float(res.fun),
+        # Kayıp BÜYÜKLÜĞÜ konvansiyonu (≥0) — paketteki cvar/var ile aynı; aksi hâlde tümü pozitif getiride
+        # EVaR negatif, CVaR = VaR = 0 kalıp sıralama bozuluyordu (Tur-128).
+        "evar": max(0.0, float(res.fun)),
         "cvar": cvar_historical(r, a),
         "var": var_historical(r, a),
         "z": float(math.exp(res.x)),
@@ -3434,7 +3804,26 @@ def evar(returns: ArrayLike, alpha: float = 0.05) -> dict | None:
 
 def _quantile_regression(x: np.ndarray, y: np.ndarray,
                          tau: float) -> tuple[float, float] | None:
-    """Pinball kaybını minimize eden (a, b): y ≈ a + b·x. Türevsiz (Powell)."""
+    """Pinball kaybını minimize eden (a, b): y ≈ a + b·x.
+
+    Tur-134 (BULGU-134-H2q, Gemini 6. denetim): kuantil regresyonu parçalı-doğrusal bir DOĞRUSAL PROGRAMdır; türevsiz
+    Powell köşelerde takılıp ortalaması sıfırdan kaymış seride β'yı 5,5× yanlış (1,0655 ↔ 0,1923), ΔCoVaR'ı %32'ye
+    dek sapık veriyordu. Kesin çözüm: min τ·1ᵀu⁺ + (1−τ)·1ᵀu⁻  s.t. a + b·x + u⁺ − u⁻ = y, u± ≥ 0 (HiGHS).
+    LP çözülemezse eski Powell yolu yedek kalır."""
+    n = int(x.size)
+    try:
+        from scipy.optimize import linprog
+        from scipy.sparse import eye as _seye
+        from scipy.sparse import hstack as _shstack
+
+        a_eq = _shstack([np.ones((n, 1)), x.reshape(-1, 1), _seye(n), -_seye(n)], format="csr")
+        cvec = np.r_[0.0, 0.0, np.full(n, tau), np.full(n, 1.0 - tau)]
+        lp = linprog(cvec, A_eq=a_eq, b_eq=y, bounds=[(None, None)] * 2 + [(0, None)] * (2 * n), method="highs")
+        if lp.status == 0 and np.all(np.isfinite(lp.x[:2])):
+            return float(lp.x[0]), float(lp.x[1])
+    except (ImportError, ValueError):               # pragma: no cover - fail-soft
+        pass
+
     def _kayip(p: np.ndarray) -> float:
         e = y - (p[0] + p[1] * x)
         return float(np.sum(np.where(e >= 0, tau * e, (tau - 1.0) * e)))
@@ -3473,7 +3862,10 @@ def covar(asset_returns: ArrayLike, system_returns: ArrayLike,
         return None
     if not (0.0 < al < 0.5):
         return None
-    if float(np.var(a_r, ddof=1)) <= 0.0:
+    var_a = float(np.var(a_r, ddof=1))
+    # Tur-166 (12Y-17): sabit varlık serisinde yuvarlama artığı varyansı "değişken" sayılıyordu.
+    if (not math.isfinite(var_a) or var_a <= 0.0
+            or math.sqrt(var_a) <= 1e-12 * abs(float(np.mean(a_r)))):
         return None
     fit = _quantile_regression(a_r, s_r, al)
     if fit is None:
@@ -3510,17 +3902,33 @@ def marginal_risk_contributions(weights: ArrayLike, cov: ArrayLike) -> dict | No
     S = _clean_2d(cov, 1, 1)
     if w is None or S is None or S.shape[0] != S.shape[1] or S.shape[0] != w.size:
         return None
-    var_p = float(w @ S @ w)
+    if not np.allclose(S, S.T, rtol=1e-6, atol=1e-12):
+        return None
+    sym = 0.5 * S + 0.5 * S.T
+    if not np.all(np.isfinite(sym)) or np.any(np.diag(sym) < 0.0):
+        return None
+    mx = float(np.max(np.abs(sym)))
+    c_scale = mx if mx > 0.0 else 1.0
+    try:
+        eigs = np.linalg.eigvalsh(sym / c_scale)
+    except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+        return None
+    if not np.all(np.isfinite(eigs)) or float(np.min(eigs)) < -1e-8:
+        return None
+    var_p = float(w @ sym @ w)
     if not math.isfinite(var_p) or var_p <= 0.0:
         return None
     sigma = math.sqrt(var_p)
-    mcr = (S @ w) / sigma
+    mcr = (sym @ w) / sigma
     cr = w * mcr
+    share = cr / sigma
+    if not (np.all(np.isfinite(mcr)) and np.all(np.isfinite(cr)) and np.all(np.isfinite(share))):
+        return None
     return {
         "portfolio_vol": sigma,
         "mcr": mcr,
         "component_risk": cr,
-        "share": cr / sigma,
+        "share": share,
         "component_var": _norm_ppf(0.95) * cr,
         "max_share_idx": int(np.argmax(np.abs(cr))),
         "n": int(w.size),

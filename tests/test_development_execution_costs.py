@@ -102,7 +102,7 @@ def test_position_round_trip_restart_and_csv_identity(side, reference, exit_pric
     sig = Signal(SignalAction[side], "TEST", 100, 50, 150)
     pos = manager.open_from_signal(sig, {"shares": 10}, now=datetime(2024, 1, 2), signal_price=reference)
     portfolio.open_positions[:] = [_deserialize_position(_serialize(pos))]
-    manager = PositionManager(portfolio, model)
+    manager = PositionManager(portfolio, model, record_logs=True)   # Tur-156: canli yeniden baslatma = acik yazim
     manager.rehydrate_trackers()
     monkeypatch.setattr(se, "TRADES_CSV", tmp_path / "trades.csv")
     monkeypatch.setattr("nihai.risk.position_manager.log_trade_postmortem", lambda *args: None)

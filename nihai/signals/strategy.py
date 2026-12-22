@@ -28,6 +28,7 @@ import pandas as pd
 
 from nihai.config import ACTIVE_STRATEGY, CONFIG
 from nihai.signals import quant as _quant
+from nihai.signals import quant_aileler as _quant_aileler
 
 
 class SignalAction(str, Enum):
@@ -60,11 +61,16 @@ class Signal:
 # evrensel standardı (TradingView/TA-Lib varsayılanı). Basit SMA varyantı, 30/70
 # (RSI) ve 20/25 (ADX) eşiklerinin anlamını bozar. RMA = ewm(alpha=1/period,
 # adjust=False): y_t = ((period-1)·y_{t-1} + x_t)/period — Wilder rekürsiyonunun ta kendisi.
+# Tur-136 (BULGU-136-D2): rekürsiyon Wilder'ınkidir ama TOHUM değildir — Wilder/TA-Lib ilk değeri ilk `period`
+# gözlemin SMA'sıyla kurar, ewm(adjust=False) ilk gözlemle (RSI'da d[0]=NaN→0 da ilk ortalamaya girer). Ölçüldü
+# (200 barlık rastgele yürüyüş): RSI farkı 14. barda −7,9 · 20'de −3,7 · 30'da −1,6 puan, ~100 barda 0. Karar yolu
+# ≥60 barlık pencereler ve backtest tam seri kullanır; TA-Lib ile BİREBİR eşitlik ancak ~100 bar ısınmadan sonra
+# vardır. Tohum DEĞİŞTİRİLMEDİ: tüm göstergelerin bit-denk parite testleri ve ölçülmüş backtestler bu tohuma bağlı.
 # ---------------------------------------------------------------------------
 def _true_range(df: pd.DataFrame) -> pd.Series:
     # numpy fmax zinciri = eski pd.concat(...).max(axis=1) ile BİREBİR aynı değerler
     # (fmax NaN'ı yok sayar = skipna; ilk barda shift-NaN → h-l düşer). concat+max
-    # backtest sıcak yolunda ~%40 CPU yiyordu (bkz. OPTIMIZASYON_LOG Tur-6).
+    # backtest sıcak yolunda ~%40 CPU yiyordu (bkz. docs/arsiv/OPTIMIZASYON_LOG.md Tur-6).
     h = df["high"].to_numpy(dtype=float)
     l = df["low"].to_numpy(dtype=float)
     c = df["close"].to_numpy(dtype=float)
@@ -104,6 +110,15 @@ def vote(x: float, y: float = 0.0) -> int:
     if not (math.isfinite(a) and math.isfinite(b)):
         return 0
     return 1 if a > b else (-1 if a < b else 0)
+
+
+def son_bar(s) -> float:
+    """Serinin SON BARDAKİ değeri; orada tanımsızsa NaN (geriye bakmaz).
+
+    Tur-203 (BULGU-203-1): panel oyları `last_valid` ile okunuyordu → trendden sonra 14+ düz barda (yüksek = düşük)
+    Williams %R, UO, IMI, CMO… son barda TANIMSIZ iken onlarca bar önceki değerleriyle oy veriyordu."""
+    a = np.asarray(s, dtype=float)
+    return float(a[-1]) if a.ndim == 1 and a.size else float("nan")
 
 
 def last_valid(s) -> float:
@@ -488,12 +503,14 @@ def detect_event(df: pd.DataFrame, shared=None) -> tuple[SignalAction, list[str]
     e50_now, e50_prev = shared.ema_at(50, -1), shared.ema_at(50, -2)
 
     # Crossover ANI: önceki bar farkı ≤ 0, son bar > 0 → bullish cross.
-    cross_up = e20_prev <= e50_prev and e20_now > e50_now
-    cross_dn = e20_prev >= e50_prev and e20_now < e50_now
-
     # Breakout: son 20 bar yüksek/düşük kırılımı (karar barı hariç).
     hh20, ll20 = shared.breakout_at(-1, 20)
     last_close = shared.close_at(-1)
+    if (not all(math.isfinite(float(x)) for x in (e20_now, e20_prev, e50_now, e50_prev, hh20, ll20, last_close))
+            or last_close <= 0):
+        return SignalAction.WAIT, ["NO_EVENT"]
+    cross_up = e20_prev <= e50_prev and e20_now > e50_now
+    cross_dn = e20_prev >= e50_prev and e20_now < e50_now
     breakout_up = last_close > hh20
     breakout_dn = last_close < ll20
 
@@ -507,9 +524,15 @@ def detect_event(df: pd.DataFrame, shared=None) -> tuple[SignalAction, list[str]
     if breakout_dn:
         reasons.append(f"BREAKDOWN_LOW_{ll20:.2f}")
 
-    if cross_up or breakout_up:
+    # Tur-127: aynı barda boğa VE ayı olayı (ör. EMA yukarı kesişim + 20-bar dibi kırılımı) eskiden koşulsuz
+    # LONG'a düşüyordu. Çelişen olay bilgi değildir → WAIT. Ölçüldü: 600 sembol, 11,1 M saatlik bar, 1,41 M
+    # olay içinde çakışma 0 → mevcut veride BİT-DENK, yalnız latent yanlılık kapanır.
+    bull, bear = cross_up or breakout_up, cross_dn or breakout_dn
+    if bull and bear:
+        return SignalAction.WAIT, [*reasons, "CONFLICTING_EVENTS"]
+    if bull:
         return SignalAction.LONG, reasons
-    if cross_dn or breakout_dn:
+    if bear:
         return SignalAction.SHORT, reasons
     return SignalAction.WAIT, ["NO_EVENT"]
 
@@ -545,20 +568,24 @@ def detect_mean_reversion(df: pd.DataFrame, shared=None) -> tuple[SignalAction, 
     if not np.isnan(a) and a > 25:
         return SignalAction.WAIT, [f"ADX_{a:.0f}_STRONG_TREND_NO_MR"]
 
-    if np.isnan(r):
+    if not math.isfinite(float(r)):
         return SignalAction.WAIT, ["RSI_NA"]
+    lo_val = float(lower[-1])
+    hi_val = float(upper[-1])
+    if not (math.isfinite(float(price)) and math.isfinite(lo_val) and math.isfinite(hi_val)):
+        return SignalAction.WAIT, ["BB_NA"]
 
     # Bullish reversal: aşırı satım + lower BB dokunuş/altı
-    if r < 30 and price <= lower[-1] * 1.002:
+    if r < 30 and price <= lo_val * 1.002:
         return SignalAction.LONG, [
-            f"MR_BULL_RSI_{r:.0f}", f"BB_LOWER_{lower[-1]:.2f}",
-            f"ADX_{a:.0f}" if not np.isnan(a) else "ADX_NA",
+            f"MR_BULL_RSI_{r:.0f}", f"BB_LOWER_{lo_val:.2f}",
+            f"ADX_{a:.0f}" if np.isfinite(a) else "ADX_NA",
         ]
     # Bearish reversal: aşırı alım + upper BB dokunuş/üstü
-    if r > 70 and price >= upper[-1] * 0.998:
+    if r > 70 and price >= hi_val * 0.998:
         return SignalAction.SHORT, [
-            f"MR_BEAR_RSI_{r:.0f}", f"BB_UPPER_{upper[-1]:.2f}",
-            f"ADX_{a:.0f}" if not np.isnan(a) else "ADX_NA",
+            f"MR_BEAR_RSI_{r:.0f}", f"BB_UPPER_{hi_val:.2f}",
+            f"ADX_{a:.0f}" if np.isfinite(a) else "ADX_NA",
         ]
     return SignalAction.WAIT, ["NO_MR_SETUP"]
 
@@ -575,7 +602,7 @@ def detect_rsi_divergence(df: pd.DataFrame, lookback: int = 30,
     Pencerede iki yarıdaki ekstremler karşılaştırılır.
     shared: opsiyonel paylaşımlı gösterge önbelleği (Tur-7) — değerler birebir aynı.
     """
-    if len(df) < lookback + 5:
+    if isinstance(lookback, bool) or lookback < 2 or len(df) < lookback + 5:
         return SignalAction.WAIT, ["INSUFFICIENT_BARS"]
 
     # Tur-49: gövde bar başına ~12 pandas dilim/etiket-arama yapıyordu (iki `.iloc[-30:]`
@@ -587,17 +614,13 @@ def detect_rsi_divergence(df: pd.DataFrame, lookback: int = 30,
         shared = _SharedIndicators(df)
     c = shared.closes()[-lookback:]
     r = shared.rsi14_np()[-lookback:]
-    if np.isnan(r).any():
+    if not np.all(np.isfinite(r)):
         return SignalAction.WAIT, ["RSI_NA"]
 
+    c_fin = np.where(np.isfinite(c), c, np.nan)
     half = lookback // 2
-    c_a, c_b = c[:half], c[half:]
-    # nan* aileleri pandas'ın skipna=True varsayılanını BİREBİR karşılar; RSI kapanış
-    # NaN'ını YAYMAZ (up/dn orada 0'a düşer), yani c'de r'de olmayan NaN bulunabilir.
-    # Yarı-pencerenin TAMAMI NaN ise pandas `.idxmin()` ValueError fırlatırdı — detektörün
-    # barı çökertmesi yerine WAIT. Ölçüldü: 2.285.455 gerçek 1h barında NaN kapanış 0 →
-    # mevcut veride BİT-DENK, yalnız latent çökme yolu kapanıyor.
-    if np.isnan(c_a).all() or np.isnan(c_b).all():
+    c_a, c_b = c_fin[:half], c_fin[half:]
+    if half < 1 or np.isnan(c_a).all() or np.isnan(c_b).all():
         return SignalAction.WAIT, ["CLOSE_NA"]
 
     # Lows
@@ -607,7 +630,8 @@ def detect_rsi_divergence(df: pd.DataFrame, lookback: int = 30,
     r_low_1 = float(np.nanmin(r[:half]))
     r_low_2 = float(r[half + j_low_2])        # aynı bar'daki RSI
 
-    if (p_low_2 < p_low_1 and r_low_2 > r_low_1 + 2 and r_low_2 < 45):
+    if (math.isfinite(p_low_1) and math.isfinite(p_low_2)
+            and p_low_2 < p_low_1 and r_low_2 > r_low_1 + 2 and r_low_2 < 45):
         return SignalAction.LONG, [
             "RSI_BULL_DIVERGENCE",
             f"price_LL_{p_low_1:.2f}->{p_low_2:.2f}",
@@ -621,7 +645,8 @@ def detect_rsi_divergence(df: pd.DataFrame, lookback: int = 30,
     r_hi_1 = float(np.nanmax(r[:half]))
     r_hi_2 = float(r[half + j_hi_2])
 
-    if (p_hi_2 > p_hi_1 and r_hi_2 < r_hi_1 - 2 and r_hi_2 > 55):
+    if (math.isfinite(p_hi_1) and math.isfinite(p_hi_2)
+            and p_hi_2 > p_hi_1 and r_hi_2 < r_hi_1 - 2 and r_hi_2 > 55):
         return SignalAction.SHORT, [
             "RSI_BEAR_DIVERGENCE",
             f"price_HH_{p_hi_1:.2f}->{p_hi_2:.2f}",
@@ -650,15 +675,16 @@ def detect_macd(df: pd.DataFrame, shared=None) -> tuple[SignalAction, list[str]]
     if shared is None:
         shared = _SharedIndicators(df)
     m, _, hist = shared.macd_np()          # Tur-49: üç sayı için üç Series kırpma YOK
-    h_prev, h_cur = hist[-2], hist[-1]
-    if np.isnan(h_prev) or np.isnan(h_cur):
+    h_prev, h_cur = float(hist[-2]), float(hist[-1])
+    m_cur = float(m[-1])
+    if not (math.isfinite(h_prev) and math.isfinite(h_cur) and math.isfinite(m_cur)):
         return SignalAction.WAIT, ["MACD_NA"]
     if h_prev <= 0 and h_cur > 0:
         return SignalAction.LONG, ["MACD_BULL_CROSS", f"hist_{h_cur:+.3f}",
-                                   f"macd_{m[-1]:+.3f}"]
+                                   f"macd_{m_cur:+.3f}"]
     if h_prev >= 0 and h_cur < 0:
         return SignalAction.SHORT, ["MACD_BEAR_CROSS", f"hist_{h_cur:+.3f}",
-                                    f"macd_{m[-1]:+.3f}"]
+                                    f"macd_{m_cur:+.3f}"]
     return SignalAction.WAIT, ["NO_MACD_CROSS"]
 
 
@@ -680,10 +706,13 @@ def detect_donchian(df: pd.DataFrame, period: int = 20, shared=None) -> tuple[Si
         shared = _SharedIndicators(df)
     upper, lower = shared.breakout_at(-1, period)
     price = shared.close_at(-1)
+    if not (math.isfinite(float(price)) and price > 0
+            and math.isfinite(float(upper)) and math.isfinite(float(lower))):
+        return SignalAction.WAIT, ["NO_DONCHIAN_BREAK"]
     a = shared.adx_last()
-    if not np.isnan(a) and a < CONFIG.strategy.adx_trend_threshold:
+    if np.isfinite(a) and a < CONFIG.strategy.adx_trend_threshold:
         return SignalAction.WAIT, [f"ADX_{a:.0f}_WEAK_NO_DONCHIAN"]
-    a_str = f"ADX_{a:.0f}" if not np.isnan(a) else "ADX_NA"
+    a_str = f"ADX_{a:.0f}" if np.isfinite(a) else "ADX_NA"
     if price > upper:
         return SignalAction.LONG, [f"DONCHIAN_BREAK_HIGH_{upper:.2f}", a_str]
     if price < lower:
@@ -706,7 +735,10 @@ def detect_squeeze(df: pd.DataFrame, period: int = 20, lookback: int = 50,
     shared: opsiyonel paylaşımlı gösterge önbelleği (Tur-7; yalnız period=20 varsayılanında
     kullanılır — farklı period isteyen çağıran kendi bandını hesaplar, davranış aynı).
     """
-    if len(df) < lookback + period:
+    if (isinstance(period, bool) or isinstance(lookback, bool) or isinstance(calm_bars, bool)
+            or period < 2 or lookback < 1 or calm_bars < 1):
+        return SignalAction.WAIT, ["INVALID_PARAMS"]
+    if len(df) < lookback + period or len(df) < calm_bars + 1:
         return SignalAction.WAIT, ["INSUFFICIENT_BARS"]
     if shared is None:
         shared = _SharedIndicators(df)
@@ -716,14 +748,17 @@ def detect_squeeze(df: pd.DataFrame, period: int = 20, lookback: int = 50,
         ma, upper, lower = bollinger_bands(df["close"], period)
         width = ((upper - lower) / ma.replace(0, np.nan)).to_numpy(dtype=float)
     recent = width[-(calm_bars + 1):-1]                 # son calm_bars bar, mevcut hariç
-    if np.isnan(recent).any():
+    if not np.isfinite(recent).all():
         return SignalAction.WAIT, ["BB_NA"]
     baseline = float(np.nanmedian(width[-lookback:]))   # pandas .median() = skipna
     recent_max = float(np.max(recent))                  # recent'te NaN YOK (üstteki kapı)
-    if not (baseline > 0 and recent_max < squeeze_ratio * baseline):
+    if not (math.isfinite(baseline) and baseline > 0 and recent_max < squeeze_ratio * baseline):
         return SignalAction.WAIT, ["NO_SQUEEZE"]
     prior_high, prior_low = shared.breakout_at(-1, period)   # Tur-49: paylaşılan önbellek
     price = shared.close_at(-1)
+    if not (math.isfinite(float(price)) and price > 0
+            and math.isfinite(float(prior_high)) and math.isfinite(float(prior_low))):
+        return SignalAction.WAIT, ["SQUEEZE_NO_BREAK"]
     ratio = recent_max / baseline
     if price > prior_high:
         return SignalAction.LONG, [f"SQUEEZE_BREAK_UP_{prior_high:.2f}", f"vol_{ratio:.2f}x_baseline"]
@@ -749,6 +784,10 @@ def detect_trend_pullback(df: pd.DataFrame, fast: int = 20,
     e_reg = shared.ema(regime) if shared is not None else ema(c, regime)
     price = float(c.iloc[-1])
     prev = float(c.iloc[-2])
+    if (not all(math.isfinite(float(x)) for x in (
+            price, prev, e_fast.iloc[-1], e_fast.iloc[-2], e_reg.iloc[-1]))
+            or price <= 0 or prev <= 0):
+        return SignalAction.WAIT, ["NO_PULLBACK"]
     # Trend rejimi: fiyat VE hızlı-EMA, rejim-EMA'sının aynı tarafında.
     up = price > e_reg.iloc[-1] and e_fast.iloc[-1] > e_reg.iloc[-1]
     dn = price < e_reg.iloc[-1] and e_fast.iloc[-1] < e_reg.iloc[-1]
@@ -783,20 +822,31 @@ def detect_vol_breakout(df: pd.DataFrame, lookback: int = 20,
                         rvol_mult: float = 1.5, shared=None) -> tuple[SignalAction, list[str]]:
     # shared: imza tekdüzeliği için kabul edilir (Tur-7); bu detektör yalnız hacim +
     # kuyruk high/low kullanır, paylaşılabilir gösterge yok — davranış değişmez.
-    if len(df) < lookback + 5:
+    if isinstance(lookback, bool) or lookback < 1 or len(df) < lookback + 5:
         return SignalAction.WAIT, ["INSUFFICIENT_BARS"]
+    if isinstance(rvol_mult, bool) or not math.isfinite(float(rvol_mult)) or float(rvol_mult) <= 0:
+        return SignalAction.WAIT, ["VOLUME_NA"]
     if "volume" not in df.columns:
         return SignalAction.WAIT, ["NO_VOLUME_DATA"]
     c, v = df["close"], df["volume"]
-    avg_v = float(v.iloc[-lookback - 1:-1].mean())     # önceki ortalama, mevcut bar hariç
-    if avg_v <= 0:
+    v_win = v.iloc[-lookback - 1:-1]
+    v_clean = v_win.where(np.isfinite(v_win) & (v_win >= 0))
+    avg_v = float(v_clean.mean()) if v_clean.notna().any() else float("nan")
+    last_v = float(v.iloc[-1])
+    if not (math.isfinite(avg_v) and avg_v > 0 and math.isfinite(last_v) and last_v >= 0):
         return SignalAction.WAIT, ["VOLUME_NA"]
-    rvol = float(v.iloc[-1]) / avg_v
+    rvol = last_v / avg_v
+    if not math.isfinite(rvol):
+        return SignalAction.WAIT, ["VOLUME_NA"]
     if rvol < rvol_mult:                                # konvansiyon yok → pas
         return SignalAction.WAIT, [f"RVOL_{rvol:.2f}_NO_CONVICTION"]
-    upper = float(df["high"].iloc[-lookback - 1:-1].max())
-    lower = float(df["low"].iloc[-lookback - 1:-1].min())
+    h_win = df["high"].iloc[-lookback - 1:-1]
+    l_win = df["low"].iloc[-lookback - 1:-1]
+    upper = float(h_win.where(np.isfinite(h_win)).max())
+    lower = float(l_win.where(np.isfinite(l_win)).min())
     price = float(c.iloc[-1])
+    if not (math.isfinite(upper) and math.isfinite(lower) and math.isfinite(price)) or upper < lower:
+        return SignalAction.WAIT, ["NO_VOL_BREAKOUT"]
     if price > upper:
         return SignalAction.LONG, [f"VOL_BREAKOUT_HIGH_{upper:.2f}", f"RVOL_{rvol:.2f}x"]
     if price < lower:
@@ -848,6 +898,11 @@ def detect_pead(df: pd.DataFrame, symbol: str | None,
         return SignalAction.WAIT, ["PEAD_NO_SYMBOL"]
     if len(df) < 30:
         return SignalAction.WAIT, ["INSUFFICIENT_BARS"]
+    if not _quant.gunluk_mu(df.index):
+        # Tur-128 (BULGU-128-14, Gemini 3. tur): olay ailesi YALNIZ günlük barda anlamlı (bilgi gün düzeyinde,
+        # "ertesi bar" = ertesi gün). 1h barda `df.index[-2]` olay gününün 2.-7. barında BUGÜNdür → kapanış sonrası
+        # (AMC) açıklanan bilanço/dosyalama aynı gün 10:30'da, açıklamadan saatler ÖNCE ateşleniyordu (×6 tekrar).
+        return SignalAction.WAIT, ["DAILY_BAR_REQUIRED"]
     e = _pead_earnings(symbol)
     if e is None or e.empty:
         return SignalAction.WAIT, ["NO_EARNINGS_DATA"]
@@ -879,6 +934,11 @@ def detect_insider(df: pd.DataFrame, symbol: str | None,
         return SignalAction.WAIT, ["INSIDER_NO_SYMBOL"]
     if len(df) < 30:
         return SignalAction.WAIT, ["INSUFFICIENT_BARS"]
+    if not _quant.gunluk_mu(df.index):
+        # Tur-128 (BULGU-128-14, Gemini 3. tur): olay ailesi YALNIZ günlük barda anlamlı (bilgi gün düzeyinde,
+        # "ertesi bar" = ertesi gün). 1h barda `df.index[-2]` olay gününün 2.-7. barında BUGÜNdür → kapanış sonrası
+        # (AMC) açıklanan bilanço/dosyalama aynı gün 10:30'da, açıklamadan saatler ÖNCE ateşleniyordu (×6 tekrar).
+        return SignalAction.WAIT, ["DAILY_BAR_REQUIRED"]
     try:
         from nihai.data.insider import insider_events, insider_signal
     except Exception:
@@ -902,6 +962,11 @@ def detect_sentiment(df: pd.DataFrame, symbol: str | None) -> tuple[SignalAction
         return SignalAction.WAIT, ["SENTIMENT_NO_SYMBOL"]
     if len(df) < 30:
         return SignalAction.WAIT, ["INSUFFICIENT_BARS"]
+    if not _quant.gunluk_mu(df.index):
+        # Tur-128 (BULGU-128-14, Gemini 3. tur): olay ailesi YALNIZ günlük barda anlamlı (bilgi gün düzeyinde,
+        # "ertesi bar" = ertesi gün). 1h barda `df.index[-2]` olay gününün 2.-7. barında BUGÜNdür → kapanış sonrası
+        # (AMC) açıklanan bilanço/dosyalama aynı gün 10:30'da, açıklamadan saatler ÖNCE ateşleniyordu (×6 tekrar).
+        return SignalAction.WAIT, ["DAILY_BAR_REQUIRED"]
     try:
         from nihai.data.sentiment import load_history, sentiment_signal
     except Exception:
@@ -926,6 +991,11 @@ def detect_llm_event(df: pd.DataFrame, symbol: str | None) -> tuple[SignalAction
         return SignalAction.WAIT, ["LLM_EVENT_NO_SYMBOL"]
     if len(df) < 30:
         return SignalAction.WAIT, ["INSUFFICIENT_BARS"]
+    if not _quant.gunluk_mu(df.index):
+        # Tur-128 (BULGU-128-14, Gemini 3. tur): olay ailesi YALNIZ günlük barda anlamlı (bilgi gün düzeyinde,
+        # "ertesi bar" = ertesi gün). 1h barda `df.index[-2]` olay gününün 2.-7. barında BUGÜNdür → kapanış sonrası
+        # (AMC) açıklanan bilanço/dosyalama aynı gün 10:30'da, açıklamadan saatler ÖNCE ateşleniyordu (×6 tekrar).
+        return SignalAction.WAIT, ["DAILY_BAR_REQUIRED"]
     try:
         from nihai.data.llm_event import llm_event_signal, llm_events
     except Exception:
@@ -1162,6 +1232,20 @@ def regime_filter(df: pd.DataFrame, adx_val: float | None = None) -> tuple[bool,
     return True, f"ADX_{a:.0f}_OK", 1.0
 
 
+def regime_size_mult(sig: Signal) -> float:
+    """Madde 16 boyut çarpanı — `generate_signal`in yazdığı `metadata['regime_mult']`in TEK okuyucusu (Tur-127).
+
+    `enable_adx_regime_sizing` kapalıyken 1,0 (bit-denk). Açıkken [0, 1]'e kırpılır: prob_sizing/ai_advisor ile
+    aynı sözleşme — pozisyonu asla BÜYÜTMEZ. Canlı (`main`) ve backtest aynı fonksiyonu çağırır."""
+    if not CONFIG.strategy.enable_adx_regime_sizing:
+        return 1.0
+    try:
+        m = float((sig.metadata or {}).get("regime_mult", 1.0))
+    except (TypeError, ValueError, AttributeError):
+        return 1.0
+    return min(max(m, 0.0), 1.0) if math.isfinite(m) else 1.0
+
+
 def volatility_explosion_filter(df: pd.DataFrame,
                                 atr_series: pd.Series | None = None) -> tuple[bool, str]:
     """Madde 17 — anlık ATR > X * ortalama → giriş yok.
@@ -1181,6 +1265,10 @@ def volatility_explosion_filter(df: pd.DataFrame,
     # kurulu olmasına rağmen. Tam-NaN kuyrukta nanmean UYARI basar → dal ayrıldı.
     tail = v[-20:]
     avg = float("nan") if bool(np.isnan(tail).all()) else float(np.nanmean(tail))
+    if not (math.isfinite(cur) and cur >= 0.0 and math.isfinite(avg) and avg >= 0.0):
+        return False, "ATR_INVALID"
+    if avg == 0.0:
+        return (True, "ATR_NORMAL") if cur == 0.0 else (False, "ATR_INVALID")
     if cur > CONFIG.strategy.atr_explosion_multiplier * avg:
         return False, f"ATR_EXPLOSION_{cur/avg:.2f}x"
     return True, "ATR_NORMAL"
@@ -1270,7 +1358,13 @@ def compute_rr(entry: float, stop: float, target: float, action: SignalAction) -
     else:
         risk = stop - entry
         reward = entry - target
-    if risk <= 0:
+    # Tur-131 (BULGU-131-H5): yüksek ATR'li ucuz hissede LONG stop / SHORT hedef NEGATİF çıkabiliyordu ve RR 2,0
+    # ile geçiyordu; `check_exit` `> 0` aradığı için pozisyon stopsuz/hedefsiz kalırdı. Pozitif olmayan seviye = RR 0.
+    if not (stop > 0 and target > 0):
+        return 0.0
+    if not (math.isfinite(risk) and math.isfinite(reward)) or risk <= 0:
+        # Tur-128 (BULGU-128-15): NaN stop/hedef (son 20 barda tek NaN kapanış → MA20 NaN) eskiden `NaN` RR
+        # döndürüyordu; `NaN < min_rr` False olduğundan RR kapısı sessizce geçiliyor, hedefsiz canlı sinyal doğuyordu.
         return 0.0
     return reward / risk
 
@@ -1308,8 +1402,22 @@ def _load_vix() -> None:
 
 def _vix_close_before(d) -> float | None:
     """Karar gününden STRICT önce en son VIX kapanışı (look-ahead-güvenli)."""
+    from datetime import date as _date
+    from datetime import datetime as _dt
+
+    import pandas as _pd
+
     _load_vix()
     if not _VIX_DATES or _VIX_CLOSES is None or d is None:
+        return None
+    try:
+        if bool(_pd.isna(d)):
+            return None
+    except (TypeError, ValueError):
+        return None
+    if isinstance(d, _dt):
+        d = d.date()
+    elif not isinstance(d, _date):
         return None
     import bisect
     lo = bisect.bisect_left(_VIX_DATES, d)   # ilk tarih >= d
@@ -1336,6 +1444,8 @@ def quant_capala(sig: Signal, fiyat: float) -> Signal:
         return sig
     d = float(fiyat) - float(sig.price)
     return dc_replace(sig, stop=sig.stop + d, target=sig.target + d)
+    # Not (Tur-131, BULGU-131-H4): kaydırma `stop_hedef`in %1 tabanını delebilir (aşağı boşlukta negatif stop);
+    # pozitif olmayan seviyeyi `reanchor_to_live` REDDEDER (sessizce tabana çekmek riski uydururdu).
 
 
 def reanchor_to_live(sig: Signal, live_price: float, *, min_rr: float) -> tuple[Signal | None, str]:
@@ -1347,9 +1457,9 @@ def reanchor_to_live(sig: Signal, live_price: float, *, min_rr: float) -> tuple[
     (510 sanal işlem, 2026-07-06→08-20):
       · işlemlerin **%46'sında MFE tam 0,00** — pozisyon giriş fiyatının lehine BİR KEZ
         bile geçmemiş, yani girilen fiyat piyasada YOKTU;
-      · `GAP_STOP` 68 işlemde **68/68 aleyhte**, ortalama **−%2,45** ve **−1,497R**,
-        toplam **−299.438 $** (sistemin TÜM net zararından büyük; bu sınıf olmadan kalan
-        442 işlem +41.804 $ / PF 1,178);
+      · `GAP_STOP` 68 işlemde **68/68 aleyhte**, ortalama **[gizli]** ve **[gizli]**,
+        toplam **[gizli]** (sistemin TÜM net zararından büyük; bu sınıf olmadan kalan
+        442 işlem [gizli] / [gizli]);
       · 27'si girişten sonra **2 dakika içinde** tetiklenmiş.
     Gerçek bir "gap" dağılımı simetriktir; 68/68 aleyhte olması piyasa değil ÖLÇÜM
     kusurudur (Tur-37'nin uydurma-Greek dersiyle aynı sınıf: karar yolunda bir sayı,
@@ -1365,11 +1475,13 @@ def reanchor_to_live(sig: Signal, live_price: float, *, min_rr: float) -> tuple[
     RED gerekçesi değildir (ölçüm yokluğu ölçüm gibi kullanılamaz)."""
     if sig.action not in (SignalAction.LONG, SignalAction.SHORT):
         return sig, ""
+    if isinstance(live_price, bool):
+        return sig, ""
     try:
         px = float(live_price)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return sig, ""
-    if not (px > 0) or px != px:          # <=0 veya NaN → çapa yok, davranış eskisi gibi
+    if not (math.isfinite(px) and px > 0.0):   # <=0, NaN veya ±inf → çapa yok, davranış eskisi gibi
         return sig, ""
     sig = quant_capala(sig, px)           # Tur-97: quant σ-mesafesi canlı fiyata taşınır (TA'da no-op)
 
@@ -1379,11 +1491,14 @@ def reanchor_to_live(sig: Signal, live_price: float, *, min_rr: float) -> tuple[
         risk, reward = sig.stop - px, px - sig.target
     drift_bps = (px - sig.price) / sig.price * 1e4 if sig.price else 0.0
 
+    if not (sig.stop > 0 and sig.target > 0):     # Tur-131 (BULGU-131-H4): negatif stop/hedef onaylanıyordu
+        return None, (f"INVALID_LEVELS: stop {sig.stop:.4f} / hedef {sig.target:.4f} pozitif değil "
+                      f"(canlı {px:.4f}, sinyal fiyatı {sig.price:.4f})")
     if risk <= 0:
         return None, (f"STALE_PRICE_THROUGH_STOP: canlı {px:.4f} stop'un ({sig.stop:.4f}) "
                       f"ötesinde (sinyal fiyatı {sig.price:.4f}, sapma {drift_bps:+.0f}bps)")
     rr = reward / risk
-    if rr < min_rr:
+    if not math.isfinite(rr) or rr < min_rr:     # Tur-128 (BULGU-128-15): NaN RR kapıyı geçemez
         return None, (f"STALE_RR: canlı fiyatta RR={rr:.2f} < {min_rr:.2f} "
                       f"(sinyal RR={sig.rr_ratio:.2f}, sapma {drift_bps:+.0f}bps)")
     return dc_replace(sig, price=px, rr_ratio=round(rr, 2),
@@ -1416,7 +1531,17 @@ def generate_signal(
     if strategy_mode is None:
         from nihai.runtime_strategy import apply
         strategy_mode = apply()
-    if len(df_htf) < 60:
+    # Tur-127 (BULGU-127-15): canlı quant_trend kararı GÜNLÜK barlardan verilir (df_daily) ama bar sayısı,
+    # ATR patlama filtresi ve ATR_NA kapıları SAATLİK df_htf'e soruluyordu. Ölçülen strateji (backtest 1d'de
+    # df_htf = günlük) bu kapıları GÜNLÜK ATR'ye uygular → canlı ≠ ölçülen (Tur-101 ilkesi). Quant + df_daily
+    # verildiğinde kapılar günlük barlara sorulur; bar sayısı yeterliliğini detektörün kendi kapısı söyler
+    # (QUANT_YETERSIZ_GECMIS_n — BULGU-109-3'ün okunabilir sebebi korunur). Diğer kiplerde bit-denk.
+    # Gemini 2. tur (BULGU-127-40): boş/sütunsuz df_daily (sağlayıcı boş çerçeve döndürdüğünde `kapanmis_gunluk` onu
+    # aynen geçirir) `atr()`'de KeyError veriyordu → kullanılamayan günlük çerçevede eski yol: detektör kendi
+    # QUANT_YETERSIZ_GECMIS sebebiyle bekler.
+    quant_gunluk = (df_daily is not None and str(strategy_mode).lower() == "quant_trend" and len(df_daily) > 0
+                    and {"high", "low", "close"} <= set(df_daily.columns))
+    if len(df_htf) < (1 if quant_gunluk else 60):
         return Signal(SignalAction.WAIT, symbol, 0, 0, 0, reasons=["INSUFFICIENT_HTF_BARS"])
 
     if shared is None:
@@ -1427,8 +1552,14 @@ def generate_signal(
     # hesabı elenmiştir — değerler birebir aynı, yalnız tekrar-hesap yok).
     # Tur-45: `shared.atr14()` bar başına O(n) kırpma kuruyordu; filtre ve stop/target
     # yalnız SON değeri ve son-20 ortalamasını okuyor → kırpmasız numpy görünümü yeter.
-    atr_np = shared.atr14_np()
-    vol_ok, vol_reason = volatility_explosion_filter(df_htf, atr_series=atr_np)
+    if quant_gunluk:
+        assert df_daily is not None
+        # `shared` df_htf'in önbelleğidir → günlük ATR doğrudan kurulur (canlıda ~300 bar, ihmal edilir).
+        atr_np = atr(df_daily, 14).to_numpy(dtype=float)
+        vol_ok, vol_reason = volatility_explosion_filter(df_daily, atr_series=atr_np)
+    else:
+        atr_np = shared.atr14_np()
+        vol_ok, vol_reason = volatility_explosion_filter(df_htf, atr_series=atr_np)
     if not vol_ok:
         return Signal(SignalAction.WAIT, symbol, df_htf["close"].iloc[-1], 0, 0, reasons=[vol_reason])
 
@@ -1482,9 +1613,10 @@ def generate_signal(
             return Signal(SignalAction.WAIT, symbol, price, 0, 0,
                           reasons=event_reasons + [f"ADX_{adx_v:.0f}_BELOW_FLOOR"],
                           metadata={"strategy": strat_label})
-        # (3) RSI aşırı-uzama freni: hareketin sonunu kovalama.
+        # (3) RSI aşırı-uzama freni: hareketin sonunu kovalama. Tur-127: config yorumu "(gate açıksa)"
+        # diyordu ama bayrak YOKTU — kapı koşulsuz çalışıyordu. Bayrak varsayılan AÇIK (bit-denk).
         rsi_v = shared.rsi14().iloc[-1]
-        if not np.isnan(rsi_v):
+        if CONFIG.strategy.enable_rsi_chase_gate and not np.isnan(rsi_v):
             if action == SignalAction.LONG and rsi_v > CONFIG.strategy.rsi_chase_long:
                 return Signal(SignalAction.WAIT, symbol, price, 0, 0,
                               reasons=event_reasons + [f"RSI_{rsi_v:.0f}_OVEREXTENDED"],
@@ -1553,10 +1685,17 @@ def generate_signal(
         return Signal(SignalAction.WAIT, symbol, price, stop, target,
                       reasons=reasons + ["QUALITY_BELOW_THRESHOLD"],
                       quality_score=score, rr_ratio=rr,
-                      metadata={"breakdown": breakdown})
+                      # Tur-127: diğer tüm WAIT dönüşleri `strategy`yi taşır; bu dal düşürüyordu → kalite
+                      # reddi strateji kırılımlı sayımlarda "bilinmeyen" görünüyordu.
+                      metadata={"breakdown": breakdown, "strategy": strat_label})
 
-    # Madde 16 — rejim çarpanı (risk modülüne iletilir; ADX paylaşımlı önbellekten)
+    # Madde 16 — rejim çarpanı (ADX paylaşımlı önbellekten). Tur-127 (BULGU-127-16): değer metadata'ya
+    # yazılıyor ama HİÇBİR tüketici okumuyordu (ölü kod). Artık `enable_adx_regime_sizing` açıkken canlı ve
+    # backtest boyutlamasına girer (varsayılan KAPALI → bit-denk). Quant kipi 1,0: kendi günlük σ hedeflemesini
+    # yapar, saatlik ADX ölçeği onunla çakışmamalı (yukarıdaki TA kapılarından muaf olmasıyla aynı gerekçe).
     _, regime_reason, regime_mult = regime_filter(df_htf, adx_val=shared.adx_last())
+    if is_quant:
+        regime_mult = 1.0
     reasons.append(regime_reason)
 
     final = Signal(
@@ -1567,6 +1706,14 @@ def generate_signal(
     )
     if is_quant:
         final.metadata["quant"] = {"skor": round(q_skor, 4), "sigma_gunluk": round(q_sig, 6)}
+        # Tur-122: quant sinyal ailelerinin GÖLGE ölçüsü (kararı DEĞİŞTİRMEZ; yalnız metadata → karar zinciri + pano).
+        # Yalnız canlı yol (df_daily verilir: tarama + /api/analyze); backtest'te bar başı maliyet eklenmez.
+        if df_daily is not None and _quant_aileler.golge_kipi() == "on":
+            try:
+                final.metadata["quant"]["aileler"] = _quant_aileler.canli_ozet(
+                    df_daily["close"].to_numpy(dtype=float))
+            except Exception:  # noqa: BLE001 — gölge ölçü sinyali düşüremez
+                final.metadata["quant"]["aileler"] = None
 
     # Meta-labeling kapısı (opt-in) — ikincil model kazanma olasılığını tahmin eder.
     # KİP: "off" (hiç çağrılmaz) | "shadow" (skorla + logla, ASLA bastırma) | "enforce"
@@ -1597,12 +1744,40 @@ def generate_signal(
             # Tur-43: paylaşımlı gösterge önbelleği kapıya da geçer — kapı EMA/ATR/BB/
             # RSI/ADX'i sıfırdan hesaplıyordu (bkz. meta_features BULGU-43-1).
             p_win = gate.probability(df_htf, final, shared=shared)
+            if p_win is not None and not math.isfinite(p_win):
+                # Tur-128 (BULGU-128-20): NaN p_win `p_win < thr` ile False döner → enforce kapısı sessizce
+                # geçiliyordu. Ölçülemeyen olasılık kapıyı açamaz: enforce'ta sinyal bekler, gölgede yalnız işaretlenir.
+                final.reasons.append("META_PWIN_TANIMSIZ")
+                if gate_mode == "enforce":
+                    final.metadata["meta_gated"] = action.value
+                    return Signal(SignalAction.WAIT, symbol, price, stop, target,
+                                  reasons=reasons + ["META_GATE_PWIN_TANIMSIZ"],
+                                  quality_score=score, rr_ratio=rr, metadata=final.metadata)
+                p_win = None
             if p_win is not None:
-                thr = live_threshold if live_threshold is not None else (_sc.meta_gate_threshold or gate.threshold)
+                thr_raw = live_threshold if live_threshold is not None else (_sc.meta_gate_threshold or gate.threshold)
                 final.metadata["meta_p_win"] = round(p_win, 3)
                 final.metadata["meta_model_id"] = getattr(gate, "model_id", None)
                 final.metadata["meta_strategy"] = strategy_mode
-                if p_win < thr:
+                # Tur-166 (12Y-15): eşik doğrulanmıyordu — NaN eşikte `p_win < NaN` hep False (enforce kapısı
+                # HİÇBİR sinyali elemiyordu), bool True 1.0 sayılıp her sinyali eliyordu, metin eşik TypeError ile
+                # META_GATE_ERROR'a düşüyordu. Tanımsız eşik kapıyı açamaz: enforce'ta sinyal bekler, gölgede işaretlenir.
+                thr: float | None = None
+                if not isinstance(thr_raw, bool):
+                    try:
+                        thr = float(thr_raw)
+                    except (TypeError, ValueError):
+                        thr = None
+                    if thr is not None and not math.isfinite(thr):
+                        thr = None
+                if thr is None:
+                    final.reasons.append("META_THR_TANIMSIZ")
+                    if gate_mode == "enforce":
+                        final.metadata["meta_gated"] = action.value
+                        return Signal(SignalAction.WAIT, symbol, price, stop, target,
+                                      reasons=reasons + ["META_GATE_THR_TANIMSIZ"],
+                                      quality_score=score, rr_ratio=rr, metadata=final.metadata)
+                elif p_win < thr:
                     if gate_mode == "enforce":
                         # Elenen YÖN metadata'da saklanır (meta_gated): prediction_tracker
                         # kapı-engelli adayın p_win + tarafını da kaydedebilsin. Bu olmadan

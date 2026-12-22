@@ -99,17 +99,14 @@ def test_stop_hedef_uc_sigma_ve_uc_r():
     assert (s, h) == pytest.approx((106.0, 82.0))
 
 
-def test_kalite_ta_olceginde_ve_hedef_agirlik_tavanli():
+def test_kalite_ta_olceginde():
     assert Q.kalite(1.0)[0] == 6.5 and Q.kalite(-1 / 3)[0] == pytest.approx(2.17)
-    assert Q.hedef_agirlik(1.0, 0.01, 0.02) == 2.0          # tavan 2
-    assert Q.hedef_agirlik(-1 / 3, 0.02, 0.01) == pytest.approx(-1 / 6)
-    assert Q.hedef_agirlik(1.0, 0.0, 0.01) == 0.0
 
 
-def test_durum_ozeti():
-    d = Q.durum(_gunluk(np.linspace(100, 150, 300)))
-    assert d["hazir"] and d["yon"] == "LONG" and d["skor"] == 1.0 and set(d["ufuk_getiri"]) == {"21", "63", "252"}
-    assert Q.durum(_gunluk(np.linspace(100, 150, 100)))["neden"] == "YETERSIZ_GECMIS"
+def test_cagiransiz_yardimcilar_silindi():
+    """Tur-123: `hedef_agirlik` (skaler) ve `durum` üretimde hiç çağrılmadı; yerlerini Tur-121'in
+    `quant_portfoy.hedef_agirlik` (portföy) ve Tur-122'nin `quant_aileler.canli_ozet` (pano/gölge) aldı."""
+    assert not hasattr(Q, "hedef_agirlik") and not hasattr(Q, "durum")
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -278,7 +275,8 @@ def test_quant_capala_mesafeyi_dolum_fiyatina_tasir_ta_dokunulmaz():
     assert why == "" and s.stop == pytest.approx(86.0) and s.rr_ratio == pytest.approx(3.0) and s.price == 92.0
     from nihai.execution import backtest as B
     assert inspect.getsource(B.backtest_symbol).count("quant_capala(sig, float(_o[i + 1]))") == 1
-    assert inspect.getsource(B.backtest_portfolio).count("quant_capala(sig, float(o_a[i + 1]))") == 1
+    # Tur-130: iki fazlı (varsayılan) + eski sıra yolu — ikisi de dolum fiyatına çapalar.
+    assert inspect.getsource(B.backtest_portfolio).count("quant_capala(sig, float(o_a[i + 1]))") == 2
 
 
 def test_ta_pozisyonu_eski_davranista():
@@ -302,7 +300,8 @@ def test_quant_pozisyonu_seans_sonu_ve_zaman_stopundan_muaf():
 def test_backtest_pozisyona_strateji_etiketini_yazar():
     from nihai.execution import backtest as B
     src = inspect.getsource(B.backtest_symbol) + inspect.getsource(B.backtest_portfolio)
-    assert src.count("strategy_name=f\"{sig.metadata.get('strategy', 'EventBreakout')} V1\"") == 2
+    # Tur-130: portföy motorunda iki fazlı (varsayılan) + eski sıra yolu → 3 giriş noktası.
+    assert src.count("strategy_name=f\"{sig.metadata.get('strategy', 'EventBreakout')} V1\"") == 3
 
 
 def test_backtest_quant_kipi_hedefle_cikmaz():
@@ -353,10 +352,12 @@ def test_canli_quant_sembol_basina_tek_pozisyon_ve_agdan_once():
     """BULGU-97-8: durum sinyali her taramada yeniden ateşler; küme sınırı (2) TA için kuruldu. Replay
     (2026-09-25, AAPL+MSFT) muhafızsız 3 pozisyon açtı. Muhafız bar çekiminden ÖNCE durmalı."""
     import nihai.execution.main as M
+    # Tur-198 (K3): muhafızlar `_quant_on_muhafiz`a taşındı; çağrısı bar çekiminden ÖNCE durur, gövdesi davranışla
+    # (aşağıdaki test: muhafız tetiklenince `get_bars` HİÇ çağrılmaz) sınanır.
     src = inspect.getsource(M.scan_symbol)
-    i = src.index('if strategy_mode == "quant_trend" and any(p.symbol == symbol')
-    assert 'log_block("QUANT_POZISYON_VAR"' in src[i:i + 300]
+    i = src.index('if strategy_mode == "quant_trend" and _quant_on_muhafiz(symbol, state_store, pmgr)')
     assert i < src.index("provider.get_bars(symbol, HTF_INTERVAL")
+    assert 'log_block("QUANT_POZISYON_VAR"' in inspect.getsource(M._quant_on_muhafiz)
 
 
 def test_quant_muhafizi_davranista_ikinci_pozisyonu_engeller(monkeypatch):
@@ -435,12 +436,16 @@ def test_modul_ve_kip_siniflandirildi():
 
 def test_test_paketi_operatorun_stratejisini_izlemez():
     """Canlı `.env` quant_trend'e geçince stratejisiz `generate_signal` çağıran üç Tur-44 testi kırmızıya düştü:
-    paket operatörün `.env`'ini okuyordu. conftest kod varsayılanını sabitler."""
+    paket operatörün `.env`'ini okuyordu. conftest testlerin stratejisini sabitler.
+
+    2026-12-16: kod varsayılanı canlıyla aynı (`quant_trend`); `.env` satırı kaybolursa canlı süreç zarar
+    üreten eski stratejiye dönmesin. Testlerin pini (event_breakout) bundan bağımsızdır."""
     import os
 
     from nihai import config
     assert os.environ["ACTIVE_STRATEGY"] == "event_breakout" == config.ACTIVE_STRATEGY
     assert 'os.environ["ACTIVE_STRATEGY"] = "event_breakout"' in (ROOT / "conftest.py").read_text(encoding="utf-8")
+    assert 'os.getenv("ACTIVE_STRATEGY", "quant_trend")' in (ROOT / "nihai" / "config.py").read_text(encoding="utf-8")
 
 
 def test_env_ornegi_beyanli():

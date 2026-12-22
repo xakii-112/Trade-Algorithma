@@ -28,8 +28,19 @@ $wrapper   = Join-Path $scriptDir "deadman.ps1"
 $taskName  = "NihaiAlgo-Deadman-15dk"
 
 if ($Unregister) {
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Host "GOREV KALDIRILDI: $taskName"
+    # Tur-134 (BULGU-134-Y32, Gemini 7. denetim): SilentlyContinue + kosulsuz "KALDIRILDI" basiliyordu; yetki hatasinda
+    # (0x80070005) gorev yerinde kalirken operator "kaldirildi" okuyordu (register-watchdog-system.ps1 BULGU 2026-07-26).
+    if (-not (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
+        Write-Host "GOREV ZATEN YOK: $taskName"
+        return
+    }
+    try {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+        Write-Host "GOREV KALDIRILDI: $taskName"
+    } catch {
+        Write-Host "GOREV KALDIRILAMADI: $taskName - $($_.Exception.Message)"
+        exit 1
+    }
     return
 }
 

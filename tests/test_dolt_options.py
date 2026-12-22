@@ -44,7 +44,11 @@ def test_as_of_sorguya_gercekten_giriyor(monkeypatch):
 
 
 def test_sembol_tirnak_enjeksiyonu_kirpilir():
-    assert do._quote_sym("aa'pl") == "'AAPL'"
+    # Tur-132 (BULGU-132-2): tırnağı SESSİZCE kırpmak iki farklı girdiyi aynı sorguya düşürür (yol_guvenligi sözleşmesi)
+    # → geçersiz sembol artık ValueError; geçerli sembol yine büyük harfli literal.
+    assert do._quote_sym("aapl") == "'AAPL'"
+    with pytest.raises(ValueError):
+        do._quote_sym("aa'pl")
 
 
 # --- Sessiz kırpma: bu projenin en pahalı hata sınıfı ------------------------

@@ -24,6 +24,7 @@ import os
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 if sys.platform == "win32":
@@ -32,7 +33,9 @@ if sys.platform == "win32":
     except Exception:
         pass
 
+from nihai.atomic_io import DosyaKilitZamanAsimi
 from nihai.atomic_io import atomic_replace as _atomic_replace
+from nihai.atomic_io import dosya_kilidi as _dosya_kilidi
 from nihai.atomic_io import tmp_path as _tmp_path
 from nihai.config import DATA_DIR, INTERVAL_MINUTES
 from nihai.signals.breadth import CONTEXT_FIELDS, COUNT_FIELDS
@@ -51,7 +54,12 @@ FIELDS = [
     "meta_model_id", "meta_strategy",
     "dir_live", "conf_live",
     "atr_pct",
+    "cozum_kaynagi",
 ]
+# cozum_kaynagi (Tur-198, N4) — satırı ÇÖZEN barları hangi sağlayıcının verdiği (`FailoverProvider` çerçeveye `attrs`
+#   ile iliştirir: hub / yfinance / alpaca …). Gece görevi hub kapalıyken yedeğe düşüyordu (16.12: 30/30 sembol
+#   yfinance) ve tahmin IEX barıyla yazılıp yedekte konsolide barla çözülse de sonradan AYRILAMIYORDU. Eski satırlarda
+#   ve kaynağını bildirmeyen sağlayıcıda boş kalır ("bilinmiyor", hub sanılmaz).
 # atr_pct (Tur-84) — YAYINLANAN aralığın ÖLÇEĞİ: karar barındaki ATR14, o barın KAPANIŞININ
 #   (`bar_close`, aralığın çapası — kotasyon değil, BULGU-84-4) %'si.
 #   Pano "Öngörü" sütununda `fiyat ± ATR`yi yön renginde gösteriyordu; yön yazı-tura olduğu için bu
@@ -267,6 +275,27 @@ def _is_fresh(path) -> bool:
         return True
 
 
+def _satir_sonu_garantile(path: Path) -> None:
+    """Dosya satır sonuyla bitmiyorsa (çökme/kesintide yarım kalmış son satır) bir `\\n` ekle.
+
+    Tur-200 (17Y-9): yarım kalan son satırın ARKASINA yapılan ekleme, yeni satırın ilk hücresini eski satırın son
+    hücresine yapıştırıyordu → iki satır birden bozuk (yanlış sütun sayısı) okunuyordu. Yarım satır yine bozuk kalır
+    ama yeni satırlar sağlam başlar. Çağıran dosya kilidini tutar; boş/olmayan dosyaya dokunulmaz."""
+    try:
+        boyut = path.stat().st_size
+    except OSError:
+        return
+    if boyut <= 0:
+        return
+    with path.open("rb") as f:
+        f.seek(boyut - 1)
+        son = f.read(1)
+    if son not in (b"\n", b"\r"):
+        with path.open("ab") as f:
+            f.write(b"\n")
+            f.flush()
+
+
 def _ensure_schema() -> None:
     """predictions_log başlığını güncel FIELDS'e yükselt (yeni sütun, örn. pwin, eklenince).
 
@@ -301,7 +330,7 @@ def _ctx_cell(name: str, v) -> str | float | int:
         f = float(v)
     except (TypeError, ValueError):
         return ""
-    if f != f:                       # NaN — ölçüm yokluğunun ikinci biçimi
+    if not math.isfinite(f):           # Tur-161 (11O-7): NaN kadar ±Inf de ölçüm yokluğudur
         return ""
     return int(f) if name in COUNT_FIELDS else round(f, 6)
 
@@ -340,6 +369,8 @@ def _write_features(new_rows: list[dict], interval: str, now: str) -> int:
                 w.writerows(old)   # eksik yeni özellik → '' (restval); eski fazlalık → düşer
             _atomic_replace(tmp, FEATS_LOG)
     fresh = _is_fresh(FEATS_LOG)   # C5: yok VEYA boş → başlık yaz (başlıksız append önle)
+    if not fresh:
+        _satir_sonu_garantile(FEATS_LOG)   # Tur-200 (17Y-9): yarım son satıra yapışık ekleme önlenir
     with FEATS_LOG.open("a", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=FEAT_FIELDS, extrasaction="ignore")
         if fresh:
@@ -465,15 +496,60 @@ def _obs_cells(row: dict) -> dict[str, str]:
     return cells
 
 
+# Tur-188 (BULGU-188-5, N19): `record` defter kilidini 10 sn'de alamazsa (gece görevi / pano `resolve` 68 MB'lık
+# defteri yeniden yazarken) turun 30 sembollük satırları `DosyaKilitZamanAsimi` ile düşüyor, canlı servis bunu
+# yalnız DEBUG yazıyordu (14.12'de 3 kez). Artık satırlar (sığ kopya) bellekte bekler ve sonraki çağrıda — aynı
+# (sembol, bar) için İLK gözlem korunarak — yazılır; kayıp yok, sayaç `kayit_kilit_durumu()`.
+_BEKLEYEN: dict[tuple[str, int], dict[tuple[str, str], dict]] = {}
+_BEKLEYEN_LOCK = threading.Lock()
+_BEKLEYEN_TAVAN = 5000
+_KILIT_ERTELEME = 0
+
+
+def kayit_kilit_durumu() -> dict[str, int]:
+    """Kilit yüzünden ertelenen `record` turu sayısı ve bellekte bekleyen satır sayısı (sağlık/test için)."""
+    with _BEKLEYEN_LOCK:
+        return {"ertelenen_tur": _KILIT_ERTELEME, "bekleyen": sum(len(v) for v in _BEKLEYEN.values())}
+
+
 def record(rows: list[dict], interval: str, horizon: int = HORIZON_BARS) -> int:
     """Yönlü tahminleri predictions_log.csv'ye ekle (bar başına tek, dedup). Eklenen sayı.
 
     `rows` predict servisi satırları (symbol/action/direction/confidence/prob_cal/price/bar_ts).
-    Thread-safe; servis döngüsünden her bar çağrılabilir, yalnız YENİ barlar yazılır."""
-    cand = [r for r in rows if _is_directional(r)]
-    if not cand:
+    Thread-safe; servis döngüsünden her bar çağrılabilir, yalnız YENİ barlar yazılır.
+    Defter kilidi alınamazsa satırlar bellekte bekletilir (0 döner) ve sonraki çağrıda yazılır (Tur-188)."""
+    global _KILIT_ERTELEME
+    sira: dict[tuple[str, str], dict] = {}
+    with _BEKLEYEN_LOCK:
+        sira.update(_BEKLEYEN.pop((interval, horizon), {}))
+    for r in rows:
+        if _is_directional(r):
+            # sığ kopya: servis `record` döndükten sonra `_feats`/`_neural`… anahtarlarını satırdan SİLER
+            sira.setdefault((r["symbol"], _canon_ts(r["bar_ts"])), dict(r))
+    if not sira:
         return 0
-    with _WRITE_LOCK:
+    try:
+        return _record_yaz(list(sira.values()), interval, horizon)
+    except (DosyaKilitZamanAsimi, OSError) as e:   # Tur-203: OSError'da da (OneDrive) satır kaybolmaz; dedup yinelemeyi önler
+        with _BEKLEYEN_LOCK:
+            hedef = _BEKLEYEN.setdefault((interval, horizon), {})
+            for k, r in sira.items():
+                hedef.setdefault(k, r)
+            while len(hedef) > _BEKLEYEN_TAVAN:
+                hedef.pop(next(iter(hedef)))
+            _KILIT_ERTELEME += 1
+            n = len(hedef)
+        print(f"[tracker] predictions_log yazılamadı ({type(e).__name__}) — {n} tahmin satırı bellekte bekliyor, "
+              "sonraki turda yazılacak", file=sys.stderr)
+        return 0
+
+
+class _DefterOkunamadi(OSError):
+    """Dedup anahtarları okunamadı: yazmak çift kayıt üretebilir, satırlar bekletilir (Tur-203)."""
+
+
+def _record_yaz(cand: list[dict], interval: str, horizon: int) -> int:
+    with _dosya_kilidi(PRED_LOG), _WRITE_LOCK:
         _ensure_schema()  # eski başlıklı dosyayı pwin'li şemaya yükselt (append kayması önle)
         global _SEEN_KEYS, _SEEN_SIG
         # D1: dedup anahtarlarını modül-cache'ten oku; dosya imzası beklenmedik değiştiyse
@@ -481,8 +557,9 @@ def record(rows: list[dict], interval: str, horizon: int = HORIZON_BARS) -> int:
         if _SEEN_KEYS is None or _SEEN_SIG is None or _file_sig() != _SEEN_SIG:
             seeded = _existing_keys()
             if seeded is None:
-                return 0  # Tur-12: okuma hatası → kısmi dedup kümesiyle YAZMA (çift-kayıt
-                          # guard); imza hâlâ uyuşmadığından sonraki döngü yeniden tohumlar.
+                # Tur-12: okuma hatası → kısmi dedup kümesiyle YAZMA (çift-kayıt guard); imza hâlâ uyuşmadığından
+                # sonraki döngü yeniden tohumlar. Tur-203 (BULGU-203-17): satırlar atılmaz, `record` bekletir.
+                raise _DefterOkunamadi("predictions_log dedup anahtarları okunamadı")
             _SEEN_KEYS, _SEEN_SIG = seeded, _file_sig()
         seen = _SEEN_KEYS
         assert seen is not None  # yukarıdaki blok None bırakmaz (mypy daraltması)
@@ -490,6 +567,8 @@ def record(rows: list[dict], interval: str, horizon: int = HORIZON_BARS) -> int:
         if not new:
             return 0
         fresh_file = _is_fresh(PRED_LOG)   # C5: yok VEYA boş → başlık yaz
+        if not fresh_file:
+            _satir_sonu_garantile(PRED_LOG)   # Tur-200 (17Y-9): yarım son satıra yapışık ekleme önlenir
         now = datetime.now().isoformat(timespec="seconds")
         with PRED_LOG.open("a", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=FIELDS)
@@ -584,6 +663,8 @@ def _forward_price(df, pos_map: dict[str, int], bar_ts: str, horizon: int,
     bir bar oluşmuşsa (an geçmiştir; seans sonuna 5 dk'dan az kala verilen tahmin kapanış
     fiyatıyla, ertesi seansın ilk barı gelince çözülür). "1d"/bilinmeyen aralıkta seri işlem
     günü başına düzenlidir → eski konum kuralı."""
+    if isinstance(horizon, bool) or horizon <= 0:
+        return None
     pos = pos_map.get(_canon_ts(bar_ts))
     if pos is None:
         return None
@@ -593,15 +674,43 @@ def _forward_price(df, pos_map: dict[str, int], bar_ts: str, horizon: int,
             tgt = pos + horizon
             if tgt >= len(df):
                 return None
-            return float(df["close"].iloc[tgt])
+            v = float(df["close"].iloc[tgt])
+            return v if (math.isfinite(v) and v > 0) else None
         idx = df.index
         hedef = idx[pos] + timedelta(minutes=horizon * dk)
         j = int(idx.searchsorted(hedef, side="right")) - 1
         if not (idx[j] == hedef or j + 1 < len(idx)):
             return None                       # hedef an henüz geçmedi (arkasında bar yok)
-        return float(df["close"].iloc[j])
+        if j <= pos:
+            # Tur-128 (BULGU-128-61, Gemini 3. tur): bar ile hedef arasında HİÇ bar yok (seansın son dakikası, ufku aşan
+            # IEX boşluğu) → eskiden satır KENDİ kapanışıyla (0 dk ufuk) çözülüp beraberlik/ıska yazılıyordu. Ufuk içinde
+            # gerçekleşmiş fiyat yok = ölçüm yok (uydurulmaz; çözümsüz kalır).
+            return None
+        v = float(df["close"].iloc[j])
+        return v if (math.isfinite(v) and v > 0) else None
     except Exception:
         return None
+
+
+BOLUNME_ESIGI = 1.25     # en küçük yaygın bölünme 5:4; kaynaklar arası kapanış farkı bunun çok altındadır
+
+
+def _bolunme_tabani(df, pos_map: dict[str, int], r: dict) -> float:
+    """Bugünkü bar tabanı / kayıt anındaki taban (bölünme yoksa TAM 1,0).
+
+    Tur-201 (BULGU-201-3): sağlayıcı gün içi barları her çekimde GÜNCEL bölünme tabanına düzeltir; satırın `price` ve
+    `bar_close`u ise kayıt gününün tabanındadır. Tahminle çözüm arasında bölünme olursa (kesinti sonrası derin pencere,
+    gece aşan ufuk) 8:1'de +%0,1'lik hareket −%87,5 diye yazılıyordu. Aynı barın kapanışı iki tabanda da bilindiği için
+    oran ölçülür; %25'ten küçük fark kaynak farkıdır, dokunulmaz (bit-denk)."""
+    try:
+        eski = float(r.get("bar_close") or r.get("price") or 0.0)
+        yeni = float(df["close"].iloc[pos_map[_canon_ts(r["bar_ts"])]])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 1.0
+    if not (math.isfinite(eski) and math.isfinite(yeni) and eski > 0 and yeni > 0):
+        return 1.0
+    oran = yeni / eski
+    return oran if oran >= BOLUNME_ESIGI * 0.99 or oran <= 1.01 / BOLUNME_ESIGI else 1.0
 
 
 def _cozulebilir(bar_ts, horizon: int, interval, simdi: datetime) -> bool:
@@ -621,6 +730,11 @@ def _cozulebilir(bar_ts, horizon: int, interval, simdi: datetime) -> bool:
         return True
 
 
+# Tur-188 (BULGU-188-6): 400 barlık pencereden taşan satır için tek seferlik derin çekim (1m'de ~13 seans;
+# hub üst sınırı HUB_LOOKBACK_MAX=10.000).
+DERIN_GERI_BAR = 5000
+
+
 def _is_aged_out(df, bar_ts) -> bool:
     """bar_ts, çekilen pencerenin (lookback_bars) EN ESKİ barından daha ESKİ mi? Öyleyse bu
     tasarımla artık ASLA çözülemez (uzun kesinti / delist) → resolve() UNRESOLVABLE işaretler.
@@ -632,20 +746,23 @@ def _is_aged_out(df, bar_ts) -> bool:
         return False
 
 
+def cozum_kaynagi(df, provider) -> str:
+    """Tur-198 (N4): çözümün bar kaynağı — çerçevenin `attrs['kaynak']`ı (failover iliştirir), yoksa sağlayıcı tek
+    kaynaklıysa onun adı; failover sarmalayıcısı etiketsiz çerçeve döndürdüyse BOŞ (tahmin edilmez)."""
+    k = getattr(df, "attrs", {}).get("kaynak") if df is not None else None
+    if k:
+        return str(k)
+    ad = str(getattr(provider, "name", "") or "")
+    return "" if (not ad or "failover" in ad) else ad
+
+
 def resolve(provider=None) -> dict:
     """Vadesi gelen (resolved_at boş, horizon bar geçmiş) tahminleri gerçekleşenle etiketle.
-    Döner: {'checked', 'resolved', 'pending'}.
+    Döner: {'checked', 'resolved', 'pending', 'unresolvable'}.
 
-    ⚠️ BİLİNEN SINIR (Tur-11 denetimi, PLAUSIBLE, düzeltilMEDİ — bilinçli erteleme):
-    `lookback_bars=400` sabittir; uzun servis kesintisi (>400 bar) veya delist edilmiş
-    sembolde bar_ts artık dönen pencerede yoksa `_forward_price` sürekli None döner →
-    satır SONSUZA dek 'pending' kalır (asla UNRESOLVABLE diye ayrılmaz). Bu, canlı eğitim
-    setinin (build_live_dataset) "yapısı gereği survivorship-temiz" iddiasını hafifçe
-    aşındırır: tam delist-öncesi sonuçlar sessizce dışlanabilir. Doğru fix (schema
-    değişikliği + report()/gate_sim()/coverage()/forward_harness/dashboard'ın 'pending'
-    sayımını güncellemesi gerektirir — canlı 2M+ satırlık predictions_log.csv'ye dokunan
-    orta-büyük bir değişiklik) BİLİNÇLİ ERTELENDİ; ayrı bir oturumda ele alınmalı. Bkz.
-    DENETIM_BULGULARI_2026-07-09.md Tur-11 eki."""
+    400 barlık pencereden eski satır önce derin pencereyle denenir (Tur-188), orada da yoksa terminal `UNRESOLVABLE`
+    olur (Tur-12). Kalan sınır: barı artık hiç bulunmayan (delist) sembolün son tahminleri sonuçsuz kalır; sayıları
+    `unresolvable` ile raporlanır, canlı eğitim setinden bu kadar satır eksiktir."""
     if not PRED_LOG.exists():
         return {"checked": 0, "resolved": 0, "pending": 0}
     if provider is None:
@@ -710,6 +827,9 @@ def resolve(provider=None) -> dict:
             _gorulen.add(k)
             fetch_keys.append(k)
 
+    derin_denendi: set[tuple[str, str]] = set()   # Tur-188 (BULGU-188-6): anahtar başına tek derin çekim
+    derin_dusen: set[tuple[str, str]] = set()     # Tur-203 (BULGU-203-16): derin çekim HATA verdi → hüküm yok
+
     def _cek(key: tuple[str, str]) -> tuple[tuple[str, str], Any, dict[str, int]]:
         sym0, iv0 = key
         try:
@@ -756,12 +876,29 @@ def resolve(provider=None) -> dict:
             pending += 1
             continue
         fwd = _forward_price(df, posmap_cache[key], r["bar_ts"], horizon, iv)
+        if fwd is None and _is_aged_out(df, r["bar_ts"]) and key not in derin_denendi:
+            # Tur-188 (BULGU-188-6, N25): 400 barlık pencereden eski satır ÖNCE derin pencereyle denenir. Eskiden
+            # doğrudan UNRESOLVABLE oluyordu: 3.428 satırın (%1) sonucu kesinti GÜNLERİNE yığılı biçimde kalıcı
+            # kayboluyordu (24.07 tek günde 1.456) — veri sağlayıcıda o barlar duruyordu. Anahtar başına tek çağrı.
+            derin_denendi.add(key)
+            try:
+                df_derin = provider.get_bars(sym, iv, lookback_bars=DERIN_GERI_BAR)
+            except Exception:
+                df_derin = None
+            if df_derin is not None and not getattr(df_derin, "empty", True) and len(df_derin) > int(getattr(df, "shape", (0,))[0]):
+                bars_cache[key] = df = df_derin
+                posmap_cache[key] = _pos_map(df_derin)
+            elif df_derin is None or getattr(df_derin, "empty", True):
+                derin_dusen.add(key)
+            if df_derin is not None and not getattr(df_derin, "empty", True):
+                fwd = _forward_price(df, posmap_cache[key], r["bar_ts"], horizon, iv)
         if fwd is None:
             # Tur-12: bar_ts, çekilen 400-bar penceresinin EN ESKİ barından daha eskiyse artık
             # ASLA çözülemez (uzun kesinti / delist) → UNRESOLVABLE terminal durumu; aksi halde
             # SONSUZA 'pending' kalıp kanıt döngüsünü sessizce aşındırır (ACI DERS #5). Çok-YENİ
             # (horizon dolmamış) satır hâlâ pending.
-            if _is_aged_out(df, r["bar_ts"]):
+            # Tur-203: derin çekim ağ/hız sınırı yüzünden boş geldiyse kalıcı UNRESOLVABLE yazılmaz (sonraki koşu dener).
+            if key not in derin_dusen and _is_aged_out(df, r["bar_ts"]):
                 resolutions[(sym, iv, str(r["bar_ts"]))] = {
                     "resolved_at": "UNRESOLVABLE", "fwd_price": "", "hit": "", "fwd_ret_pct": "",
                 }
@@ -773,15 +910,17 @@ def resolve(provider=None) -> dict:
             price = float(r["price"])
         except (TypeError, ValueError):
             price = 0.0            # BULGU-80-1: sayı olmayan fiyat → aşağıdaki 'çözülmedi' dalı
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             pending += 1   # Tur-12: bozuk/yönsüz fiyat da 'çözülmedi' say (sessiz düşme yok)
             continue
+        fwd /= _bolunme_tabani(df, posmap_cache[key], r)      # Tur-201: satırın kendi bölünme tabanına
         ret_pct = (fwd - price) / price * 100.0
         signed = ret_pct if r["direction"] == "+" else -ret_pct  # yön-ayarlı getiri
         res_upd = {
             "resolved_at": datetime.now().isoformat(timespec="seconds"),
             "fwd_price": f"{fwd:.4f}", "hit": "1" if signed > 0 else "0",
             "fwd_ret_pct": f"{signed:.4f}",
+            "cozum_kaynagi": cozum_kaynagi(df, provider),
         }
         # Saf yön becerisi (aynı fiyat kaynağı: bar kapanışı → bar kapanışı) + kovalama
         # maliyeti. `bar_close` yoksa (eski satır/eksik alan) sessizce atlanır.
@@ -789,7 +928,7 @@ def resolve(provider=None) -> dict:
             bc = float(r.get("bar_close") or 0.0)
         except (TypeError, ValueError):
             bc = 0.0
-        if bc > 0:
+        if math.isfinite(bc) and bc > 0:
             sgn = 1.0 if r["direction"] == "+" else -1.0
             res_upd["hit_bar"] = "1" if (fwd - bc) * sgn > 0 else "0"
             res_upd["slip_bps"] = f"{(price / bc - 1.0) * 1e4 * sgn:.2f}"
@@ -799,7 +938,7 @@ def resolve(provider=None) -> dict:
                          if v.get("resolved_at") != "UNRESOLVABLE")
     if resolutions:
         global _ROWS_HANDOFF
-        with _WRITE_LOCK:
+        with _dosya_kilidi(PRED_LOG), _WRITE_LOCK:
             tmp = _tmp_path(PRED_LOG)
             # Sona kadar dosya değişmiş olabilir → güncel halini oku, çözümleri uygula.
             yazilan = _rewrite_resolved_fast(tmp, resolutions)
@@ -885,6 +1024,14 @@ def _rewrite_resolved_fast(tmp, resolutions: dict[tuple[str, str, str], dict[str
 GATE_SIM_MIN_SIDE = int(os.getenv("GATE_SIM_MIN_SIDE", "30"))
 
 
+def _sonlu_sayi(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _side_return(row: dict, side: str | None = None) -> float | None:
     """Çözülmüş satırın İŞLEM TARAFINA göre işaretli getirisi (%). Taraf verilmezse
     `pwin_side` okunur (eski davranış birebir).
@@ -900,15 +1047,49 @@ def _side_return(row: dict, side: str | None = None) -> float | None:
         fwd = float(row["fwd_ret_pct"])
     except (TypeError, ValueError, KeyError):
         return None
+    if not math.isfinite(fwd):
+        return None          # Tur-130 (BULGU-130-51): tek NaN/inf getiri ortalamaları ve JSON yanıtını zehirliyordu
     raw = fwd if row.get("direction") == "+" else -fwd
     return raw if side == "LONG" else -raw
 
 
-def _pwin_pairs(rows: list[dict]) -> list[tuple[float, float]]:
-    """Çözülmüş+pwin'li satırlardan (p, taraf-işaretli getiri %) çiftleri (gate_sim/sweep
-    /pwin-kalibrasyon TEK kaynağı)."""
-    pairs: list[tuple[float, float]] = []
+def _seans_anahtari(r: dict, i: int) -> str:
+    """Satırın seansı (Tur-113 küme anahtarı): `bar_ts` tarihi (1m barlar naive UTC — ABD seansı UTC'de gece yarısını
+    geçmez), yoksa `logged_at` tarihi; ikisi de yoksa satırın kendisi (tekil küme = bağımsız varsayımı)."""
+    for alan in ("bar_ts", "logged_at"):
+        v = str(r.get(alan) or "").strip()
+        if len(v) >= 10:
+            return v[:10]
+    return f"#{i}"
+
+
+def _son_pwin_gunu(rows: list[dict]) -> str | None:
+    """Geçerli (sonlu, [0,1]) pwin taşıyan son satırın kayıt günü (YYYY-MM-DD) — yoksa None."""
+    son = ""
     for r in rows:
+        pw = str(r.get("pwin") or "").strip()
+        if pw in ("", "None"):
+            continue
+        try:
+            p = float(pw)
+        except ValueError:
+            continue
+        if math.isfinite(p) and 0.0 <= p <= 1.0:
+            gun = str(r.get("logged_at") or "")[:10]
+            # Tur-157 (BULGU-157-Y10, Gemini 9. nesil): yalnız geçerli ISO gün (tek "None" satırı 'N' > '2' ile kazanıyordu).
+            try:
+                if len(gun) == 10 and datetime.fromisoformat(gun).date().isoformat() == gun:
+                    son = max(son, gun)
+            except ValueError:
+                pass
+    return son or None
+
+
+def _pwin_pairs(rows: list[dict], gunler: list[str] | None = None) -> list[tuple[float, float]]:
+    """Çözülmüş+pwin'li satırlardan (p, taraf-işaretli getiri %) çiftleri (gate_sim/sweep
+    /pwin-kalibrasyon TEK kaynağı). `gunler` verilirse her çiftin seans anahtarı AYNI sırayla eklenir."""
+    pairs: list[tuple[float, float]] = []
+    for i, r in enumerate(rows):
         pw = r.get("pwin")
         if pw is None or pw in ("", "None"):
             continue
@@ -916,9 +1097,17 @@ def _pwin_pairs(rows: list[dict]) -> list[tuple[float, float]]:
         if ret is None:
             continue
         try:
-            pairs.append((float(pw), ret))
+            p = float(pw)
         except (TypeError, ValueError):
             continue
+        # Tur-130 (BULGU-130-51, Gemini 3. denetim): Tur-128 sonluluk süzgecini yalnız pw_buckets döngüsüne koymuştu;
+        # tek `pwin="nan"` satırı buradan geçip `_calibration_verdict`te brier = NaN üretiyor, /api/predictions/accuracy
+        # JSON kodlamasında HTTP 500 ile çöküyordu (sweep tabanı da onu içerirken gate_sim dışlıyordu → tutarsız).
+        if not (math.isfinite(p) and 0.0 <= p <= 1.0):
+            continue
+        pairs.append((p, ret))
+        if gunler is not None:
+            gunler.append(_seans_anahtari(r, i))
     return pairs
 
 
@@ -945,6 +1134,60 @@ def _threshold_sweep(pairs: list[tuple[float, float]], *, min_side: int) -> list
     return out
 
 
+GATE_SIM_MIN_KUME = 5       # seans-kümeli t için en az küme (altında hüküm yok)
+GATE_SIM_ALFA = 0.05        # iki yönlü
+
+
+def _kume_fark_t(tut: list[float], tut_k: list[str], ele: list[float], ele_k: list[str]
+                 ) -> tuple[float | None, int]:
+    """Tutulan − elenen ortalama farkının küme-sağlam (CR1, seans kümesi) t'si ve küme sayısı.
+
+    Tur-113 (BULGU-113-3): fark = indikatör regresyonunun eğimi; sandviç varyansı küme skorlarından
+    Σ_g(Σ_i (x_i − x̄)·e_i)² / Sxx² × G/(G−1). Aynı seansın adayları aynı piyasa gününü paylaşır (canlı günlük isabet
+    varyansı binomun 6,7 katı) → satırı bağımsız sayan t aşırı özgüvenlidir. Varyans 0 → t None."""
+    n_t, n_e = len(tut), len(ele)
+    n = n_t + n_e
+    if n_t == 0 or n_e == 0:
+        return None, 0
+    mt, me = sum(tut) / n_t, sum(ele) / n_e
+    xbar = n_t / n
+    skor: dict[str, float] = {}
+    for v, k in zip(tut, tut_k, strict=True):
+        skor[k] = skor.get(k, 0.0) + (1.0 - xbar) * (v - mt)
+    for v, k in zip(ele, ele_k, strict=True):
+        skor[k] = skor.get(k, 0.0) + (0.0 - xbar) * (v - me)
+    g = len(skor)
+    sxx = n * xbar * (1.0 - xbar)
+    if g < 2 or sxx <= 0.0:
+        return None, g
+    var = (g / (g - 1)) * sum(s * s for s in skor.values()) / (sxx * sxx)
+    return ((mt - me) / math.sqrt(var) if var > 0.0 else None), g
+
+
+def _t_esigi(g: int) -> float:
+    try:
+        from scipy.stats import t as t_dagilimi
+        return float(t_dagilimi.ppf(1.0 - GATE_SIM_ALFA / 2.0, max(g - 1, 1)))
+    except Exception:  # noqa: BLE001 — scipy yoksa normal yaklaşım
+        return 1.96
+
+
+def _kapi_anlamliligi(out: dict, tut: list[float], tut_k: list[str], ele: list[float], ele_k: list[str]
+                      ) -> tuple[bool, str] | None:
+    """`out`a `t_kume`/`n_kume`/`t_esik` yazar; (anlamlı mı, metin eki) döner. Küme < GATE_SIM_MIN_KUME → None."""
+    t_ist, g = _kume_fark_t(tut, tut_k, ele, ele_k)
+    out["n_kume"] = g
+    if g < GATE_SIM_MIN_KUME:
+        return None
+    esik = _t_esigi(g)
+    out["t_kume"] = None if t_ist is None else round(t_ist, 3)
+    out["t_esik"] = round(esik, 3)
+    fark = (sum(tut) / len(tut)) - (sum(ele) / len(ele))
+    anlamli = (fark != 0.0) if t_ist is None else abs(t_ist) >= esik
+    ek = ("varyans 0" if t_ist is None else f"seans-kümeli t={t_ist:+.2f}, eşik ±{esik:.2f}, {g} seans")
+    return anlamli, ek
+
+
 def _bucket_stats(vals: list[float]) -> dict:
     n = len(vals)
     if n == 0:
@@ -956,7 +1199,8 @@ def _bucket_stats(vals: list[float]) -> dict:
 
 def gate_sim(rows: list[dict], threshold: float | None = None,
              *, min_side: int = GATE_SIM_MIN_SIDE,
-             pairs: list[tuple[float, float]] | None = None) -> dict:
+             pairs: list[tuple[float, float]] | None = None,
+             gunler: list[str] | None = None) -> dict:
     """CANLI kapı simülasyonu — ACI DERS #3: 'AUC değil, KAPI SİMÜLASYONU karar verir'.
 
     Çözülmüş + pwin'li satırlarda (sinyal adayları: eşiği GEÇEN LONG/SHORT + kapı-engelli
@@ -981,9 +1225,14 @@ def gate_sim(rows: list[dict], threshold: float | None = None,
     # pwin kalibrasyonu için ZATEN kuruyordu ve buraya `rows` geçince AYNI 63k satır
     # ikinci kez taranıyordu (profilin %24'ü). Verilmezse eski davranış BİREBİR.
     if pairs is None:
-        pairs = _pwin_pairs(rows)      # [(p, taraf-işaretli getiri %), ...]
+        gunler = []
+        pairs = _pwin_pairs(rows, gunler)      # [(p, taraf-işaretli getiri %), ...]
+    if gunler is None or len(gunler) != len(pairs):
+        gunler = [f"#{i}" for i in range(len(pairs))]   # seans bilinmiyor → satır kümesi (bağımsız varsayımı)
     kept = [ret for p, ret in pairs if p >= threshold]
     cut = [ret for p, ret in pairs if p < threshold]
+    kept_k = [g for (p, _), g in zip(pairs, gunler, strict=True) if p >= threshold]
+    cut_k = [g for (p, _), g in zip(pairs, gunler, strict=True) if p < threshold]
 
     base = _bucket_stats(kept + cut)
     out = {"threshold": round(float(threshold), 3), "min_side": min_side,
@@ -1000,29 +1249,39 @@ def gate_sim(rows: list[dict], threshold: float | None = None,
         return out
     uplift = out["kept"]["avg_ret_pct"] - base["avg_ret_pct"]
     out["uplift_pp"] = round(uplift, 4)
-    if uplift > 0 and out["kept"]["avg_ret_pct"] > out["cut"]["avg_ret_pct"]:
+    # Tur-113 (BULGU-113-3): hüküm yalnız farkın İŞARETİNE bakıyordu → pwin getiriden bağımsızken (H0 permütasyonu,
+    # 200 koşu) 104 "AYIRIYOR" / 95 "zarar veriyor" / 1 nötr: etiket yazı-turaydı. Artık seans-kümeli t kapısı.
+    anlam = _kapi_anlamliligi(out, kept, kept_k, cut, cut_k)
+    if anlam is None:
+        out["label"] = "INSUFFICIENT"
+        out["text"] = (f"Adaylar {out['n_kume']} seansa yayılı (kapı ≥{GATE_SIM_MIN_KUME}): seans-kümeli fark testi "
+                       "kurulamaz → kapı hakkında canlı hüküm YOK.")
+        return out
+    anlamli, ek = anlam
+    if anlamli and uplift > 0 and out["kept"]["avg_ret_pct"] > out["cut"]["avg_ret_pct"]:
         out["label"] = "GATE_HELPS"
-        out["text"] = (f"Tutulanlar tabandan +{uplift:.3f}pp iyi → kapı canlıda AYIRIYOR "
+        out["text"] = (f"Tutulanlar tabandan +{uplift:.3f}pp iyi ({ek}) → kapı canlıda AYIRIYOR "
                        "(örneklemi büyütüp doğrula; offline PIT bulgusuyla birlikte oku).")
-    elif uplift < 0:
+    elif anlamli and uplift < 0:
         out["label"] = "GATE_HURTS"
         # Tur-106: eski öneri "META_GATE'i kapatmayı değerlendir" idi; bu hükmün belgelenmiş cevabı `shadow`
         # kipidir — kapıyı tamamen kapatmak (`false`) bu ölçümün kendisini (pwin kanıt döngüsünü) öldürür.
-        out["text"] = (f"Tutulanlar tabandan {uplift:.3f}pp KÖTÜ → kapı canlıda değer "
+        out["text"] = (f"Tutulanlar tabandan {uplift:.3f}pp KÖTÜ ({ek}) → kapı canlıda değer "
                        "katmıyor/zarar veriyor (enforce AÇILMAMALI; META_GATE=shadow kanıt döngüsünü yaşatır).")
     else:
         out["label"] = "NEUTRAL"
-        out["text"] = "Tutulan ≈ taban → kapı canlıda fark yaratmıyor (gürültü)."
+        out["text"] = (f"Tutulan {uplift:+.3f}pp ↔ taban: fark gürültü düzeyinde ({ek}) → kapı canlıda ayırmıyor; "
+                       "enforce için gerekçe YOK (META_GATE=shadow kanıt döngüsünü yaşatır).")
     return out
 
 
-def _ai_pairs(rows: list[dict]) -> list[tuple[int, float]]:
+def _ai_pairs(rows: list[dict], gunler: list[str] | None = None) -> list[tuple[int, float]]:
     """Çözülmüş + AI-verdiktli satırlardan (veto 0/1, taraf-işaretli getiri %) çiftleri.
 
     Taraf `ai_side`ten okunur (`pwin_side` DEĞİL): META_GATE kapalıyken ikincisi boştur
     ve tarafı oradan okuyan bir analiz sıfır satır bulurdu."""
     pairs: list[tuple[int, float]] = []
-    for r in rows:
+    for i, r in enumerate(rows):
         v: Any = r.get("ai_veto")     # CSV alanı: serbest metin; dönüşüm try ile korunur
         if v in (None, "", "None"):
             continue
@@ -1036,6 +1295,8 @@ def _ai_pairs(rows: list[dict]) -> list[tuple[int, float]]:
         if ret is None:
             continue
         pairs.append((veto, ret))
+        if gunler is not None:
+            gunler.append(_seans_anahtari(r, i))
     return pairs
 
 
@@ -1052,9 +1313,12 @@ def ai_gate_sim(rows: list[dict], *, min_side: int = GATE_SIM_MIN_SIDE) -> dict:
     değil ölçümdür: seçici olmayan bir kapı ("her şeyi ele") hiçbir bilgi taşımaz ve
     "tümünü susturmak tabandan iyiydi" cümlesi bir KENAR değil, taban sinyalin kârsız
     olduğunun ifadesidir (ACI DERS #5: darboğaz baz sinyal, model değil)."""
-    pairs = _ai_pairs(rows)
+    gunler: list[str] = []
+    pairs = _ai_pairs(rows, gunler)
     kept = [ret for veto, ret in pairs if veto == 0]
     cut = [ret for veto, ret in pairs if veto == 1]
+    kept_k = [g for (veto, _), g in zip(pairs, gunler, strict=True) if veto == 0]
+    cut_k = [g for (veto, _), g in zip(pairs, gunler, strict=True) if veto == 1]
     base = _bucket_stats(kept + cut)
     out = {"min_side": min_side, "n_candidates": base["n"],
            "kept": _bucket_stats(kept), "cut": _bucket_stats(cut), "base": base}
@@ -1066,17 +1330,25 @@ def ai_gate_sim(rows: list[dict], *, min_side: int = GATE_SIM_MIN_SIDE) -> dict:
         return out
     uplift = out["kept"]["avg_ret_pct"] - base["avg_ret_pct"]
     out["uplift_pp"] = round(uplift, 4)
-    if uplift > 0 and out["kept"]["avg_ret_pct"] > out["cut"]["avg_ret_pct"]:
+    anlam = _kapi_anlamliligi(out, kept, kept_k, cut, cut_k)    # Tur-113: gate_sim ile aynı seans-kümeli kapı
+    if anlam is None:
+        out["label"] = "INSUFFICIENT"
+        out["text"] = (f"Adaylar {out['n_kume']} seansa yayılı (kapı ≥{GATE_SIM_MIN_KUME}): seans-kümeli fark testi "
+                       "kurulamaz → enforce hakkında canlı hüküm YOK.")
+        return out
+    anlamli, ek = anlam
+    if anlamli and uplift > 0 and out["kept"]["avg_ret_pct"] > out["cut"]["avg_ret_pct"]:
         out["label"] = "AI_GATE_HELPS"
-        out["text"] = (f"AI'ın geçirdikleri tabandan +{uplift:.3f}pp iyi → iç AI canlıda "
+        out["text"] = (f"AI'ın geçirdikleri tabandan +{uplift:.3f}pp iyi ({ek}) → iç AI canlıda "
                        "AYIRIYOR (örneklemi büyüt; zaman VE sembol bölmesinde doğrula).")
-    elif uplift < 0:
+    elif anlamli and uplift < 0:
         out["label"] = "AI_GATE_HURTS"
-        out["text"] = (f"AI'ın geçirdikleri tabandan {uplift:.3f}pp KÖTÜ → enforce değer "
+        out["text"] = (f"AI'ın geçirdikleri tabandan {uplift:.3f}pp KÖTÜ ({ek}) → enforce değer "
                        "katmıyor/zarar veriyor; AI_LIVE_MODE=off/advise'da kalmalı.")
     else:
         out["label"] = "NEUTRAL"
-        out["text"] = "Geçen ≈ taban → iç AI canlıda fark yaratmıyor (gürültü)."
+        out["text"] = (f"Geçen {uplift:+.3f}pp ↔ taban: fark gürültü düzeyinde ({ek}) → iç AI canlıda ayırmıyor; "
+                       "enforce için gerekçe YOK.")
     return out
 
 
@@ -1207,15 +1479,19 @@ def _read_log_rows() -> list[dict]:
 
     Tur-80: `resolve()` az önce yazdığı satırları devrettiyse ve dosya imzası o yazımdan beri
     DEĞİŞMEDİYSE ayrıştırma yapılmaz — yazılan dosya FIELDS başlığı + tam genişlikte satırlardır,
-    DictReader'ın döndüreceği sözlük `dict(zip(FIELDS, satır))`ın ta kendisidir. Devir tek seferliktir."""
+    DictReader'ın döndüreceği sözlük `dict(zip(FIELDS, satır))`ın ta kendisidir. Devir tek seferliktir.
+
+    Tur-198 (R19/R10): eski ayların ÇÖZÜLMÜŞ satırları `data/arsiv/predictions_log_<ay>.csv.gz`dedir (`defter_arsivi`);
+    tüm geçmiş = arşiv + canlı dosya. Arşiv yoksa dönüş eskisiyle aynıdır."""
+    from nihai.defter_arsivi import arsiv_ile_birlestir
     global _ROWS_HANDOFF
     devir, _ROWS_HANDOFF = _ROWS_HANDOFF, None
     if not PRED_LOG.exists():
         return []
     if devir is not None and devir[0] is not None and devir[0] == _file_sig():
-        return [dict(zip(FIELDS, r, strict=True)) for r in devir[1]]
+        return arsiv_ile_birlestir(PRED_LOG, [dict(zip(FIELDS, r, strict=True)) for r in devir[1]])
     with PRED_LOG.open(encoding="utf-8", newline="") as f:
-        return list(csv.DictReader(f))
+        return arsiv_ile_birlestir(PRED_LOG, list(csv.DictReader(f)))
 
 
 # 0.0-0.1 … 0.9-1.0 — kova anahtarları ÖNCEDEN kurulur. Eskiden her satırda iki `:.1f`
@@ -1264,6 +1540,9 @@ def report(rows: list[dict] | None = None) -> dict:
             return {"resolved": 0, "msg": "henüz kayıt yok"}
         rows = _read_log_rows()
     rows = [r for r in rows if r.get("hit") in ("0", "1")]
+    # Tur-130 (BULGU-130-51): getirisi sonlu olmayan (NaN/inf/boş) çözülmüş satır özet ortalamasını NaN yapıp yanıtı
+    # 500'e düşürüyordu → ölçülemeyen satır özetten çıkar.
+    rows = [r for r in rows if _sonlu_sayi(r.get("fwd_ret_pct")) is not None]
     if not rows:
         return {"resolved": 0, "msg": "henüz çözülmüş tahmin yok (önce --resolve)"}
 
@@ -1286,19 +1565,32 @@ def report(rows: list[dict] | None = None) -> dict:
             c = float(r.get("confidence"))     # type: ignore[arg-type]  # None → TypeError
         except (ValueError, TypeError):
             continue
+        if not math.isfinite(c):
+            continue      # Tur-128 (BULGU-128-62): tek NaN güven `int(nan)` ile tüm accuracy ucunu 500'lüyordu
         buckets.setdefault(_bucket_key(c), []).append(int(r["hit"]))
 
     # pwin kalibrasyonu: meta model 0.6 diyorsa TARAF gerçekte ~%60 mı kazanıyor?
     # (yukarıdaki 'buckets' YÖN-forecast güvenini ölçer; bu, META modelin canlı eğrisi.)
     pw_buckets: dict[str, list[int]] = {}
-    pw_pairs = _pwin_pairs(rows)
+    pw_gun: list[str] = []
+    pw_pairs = _pwin_pairs(rows, pw_gun)
     for p, ret in pw_pairs:
+        if not math.isfinite(p):
+            continue      # Tur-128 (BULGU-128-62)
         pw_buckets.setdefault(_bucket_key(p), []).append(1 if ret > 0 else 0)
+
+    # Tur-136 (BULGU-136-Y3): hüküm (`hukum`) Wilson aralığını her satırı BAĞIMSIZ sayarak kuruyordu; oysa aynı seansın
+    # 30 sembolü aynı piyasa gününü paylaşır ve 1m tahminlerin 5 barlık ufukları örtüşür (Tur-113: günlük isabet varyansı
+    # binomun 6,7 katı). Beraberlik HARİÇ satırlarda seans-kümeli (CR1) etkin örneklem hükmün aralığına girer.
+    _x = [(int(r["hit"]), _seans_anahtari(r, i)) for i, r in enumerate(rows) if float(r["fwd_ret_pct"]) != 0.0]
+    n_etkin, n_seans = _etkin_n([h for h, _ in _x], [k for _, k in _x])
 
     return {
         "resolved": n, "hit_rate": round(hit_rate, 4),
         "tie_share": round(ties / n, 4),
         "hit_rate_excl_ties": (round(hits / (n - ties), 4) if n > ties else None),
+        "n_etkin_hukum": None if n_etkin is None else round(n_etkin, 1),
+        "n_seans_hukum": n_seans,
         "avg_signed_ret_pct": round(avg_ret, 4),
         "buckets": {k: {"n": len(v), "hit_rate": round(sum(v) / len(v), 3)}
                     for k, v in sorted(buckets.items())},
@@ -1313,7 +1605,11 @@ def report(rows: list[dict] | None = None) -> dict:
         # Bir kod YORUMU çalışma-zamanı hükmü DEĞİLDİR: operatör panoyu okur, yorumu değil.
         # `pairs=[]` bilinçli: güven bir SKORDUR, Brier'i hesaplanmaz (bkz. `konu` notu).
         "confidence_verdict": _calibration_verdict([], buckets, konu="skor"),
-        "meta_gate": gate_sim(rows, pairs=pw_pairs),
+        "meta_gate": gate_sim(rows, pairs=pw_pairs, gunler=pw_gun),
+        # Tur-144 (BULGU-144-1): meta-kapı ve P(win) hükümleri pwin'li satırlardan kurulur; pwin 2026-09-24'te kesildi
+        # (quant_trend adayında tasarım gereği yazılmaz + Tur-134 K11). Pano hükmü güncelmiş gibi basıyordu → verinin
+        # SON DOLU SATIR günü taşınır (Tur-143 dersi: raporun tazeliği verinin tazeliği değildir).
+        "pwin_son_satir": _son_pwin_gunu(rows),
     }
 
 
@@ -1375,47 +1671,160 @@ def summary(*, force: bool = False) -> dict[str, Any]:
         return _SUMMARY[1]
     rows = _read_log_rows() if PRED_LOG.exists() else None
     rep = report(rows)
-    out: dict[str, Any] = {"report": rep, "coverage": coverage(rows), "verdict": verdict(rep)}
+    cov = coverage(rows)
+    out: dict[str, Any] = {"report": rep, "coverage": cov,
+                           "verdict": verdict(rep, days_span=cov.get("days_span"))}
     _SUMMARY = (sig, out)
     return out
 
 
-def verdict(rep: dict) -> dict:
-    """report() özetinden makine-okunur DÜRÜST verdict (CLI + web ortak kullanır).
+def _wilson_ci(k: float, n: float, z: float = 1.96) -> tuple[float, float]:
+    """Binom oran için Wilson %95 güven aralığı (k başarı / n deneme). Normal-yaklaşımdan
+    küçük/orta örneklemde daha doğru; asla [0,1] dışına taşmaz. Dönüş: (alt, üst)."""
+    if n <= 0:
+        return 0.0, 1.0
+    phat = k / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (phat + z2 / (2 * n)) / denom
+    half = (z * math.sqrt(phat * (1 - phat) / n + z2 / (4 * n * n))) / denom
+    return center - half, center + half
 
-    label: NO_DATA | NO_EDGE | WEAK_POSITIVE | INVERTED. Eşik: |isabet-0.5|<0.03 → öngörü
-    gücü yok (offline ~%50 bulgusunu doğrular). İsabeti İDDİA etmez, ÖLÇER.
-    Tur-83: 0,5'e kıyaslanan isabet BERABERLİK HARİÇ olandır (bkz. report() notu); dönen
-    `hit_rate` hükmün kullandığı sayıdır, `tie_share` onunla birlikte taşınır."""
-    n = rep.get("resolved", 0)
-    if not n:
-        return {"label": "NO_DATA", "edge_pp": 0.0, "hit_rate": None,
-                "text": "Henüz çözülmüş tahmin yok (önce --resolve / piyasa açık olmalı)."}
-    hx = rep.get("hit_rate_excl_ties")
-    hr = float(hx if hx is not None else rep["hit_rate"])
-    edge = abs(hr - 0.5)
-    if edge < 0.03:
-        label = "NO_EDGE"
-        text = "İsabet ~%50 → canlıda da öngörü gücü YOK (offline bulguyu doğrular)."
-    elif hr > 0.5:
-        label = "WEAK_POSITIVE"
-        text = (f"İsabet >%50 ({edge * 100:.1f}pp üstün) → canlıda zayıf-pozitif sinyal "
-                "(örneklemi büyüt, doğrula).")
+
+def _etkin_n(isabet: list[int], kumeler: list[str]) -> tuple[float | None, int]:
+    """Küme-sağlam (CR1) etkin örneklem: n_etkin = p(1−p) / V̂, V̂ = G/(G−1) · Σ_g (Σ_{i∈g} (y_i − p))² / n².
+
+    Tur-136 (BULGU-136-Y3): bağımsız Bernoulli varsayımında V = p(1−p)/n ve n_etkin = n'dir; aynı seansın satırları
+    birlikte isabet edip birlikte ıskaladıkça V̂ büyür, n_etkin düşer. Üstten n ile kırpılır (negatif küme içi
+    korelasyon satır sayısından fazla bilgi İDDİA ETTİRMEZ). < 2 küme → (None, G): kümelenme ölçülemez."""
+    n = len(isabet)
+    if n < 2:
+        return None, len(set(kumeler))
+    p = sum(isabet) / n
+    sk: dict[str, float] = {}
+    for y, k in zip(isabet, kumeler, strict=True):
+        sk[k] = sk.get(k, 0.0) + (y - p)
+    g = len(sk)
+    if g < 2:
+        return None, g
+    if p <= 0.0 or p >= 1.0:
+        return float(n), g
+    v = (g / (g - 1)) * sum(x * x for x in sk.values()) / (n * n)
+    if not (v > 0.0 and math.isfinite(v)):
+        return float(n), g
+    return min(float(n), p * (1.0 - p) / v), g
+
+
+def _hukum_cekirdek(ev: dict, min_resolved: int, min_days: float, edge_pp: float) -> dict:
+    """`hukum`un gövdesi (etiket + metin); sözleşme `hukum` docstring'indedir."""
+    n = ev.get("resolved", 0)
+    if not n or ev.get("hit_rate") is None:
+        return {"label": "NO_DATA", "edge_pp": 0.0,
+                "text": "Çözülmüş tahmin yok (önce --resolve / piyasa açık olmalı)."}
+    if n < min_resolved or (ev.get("days_span") or 0) < min_days:
+        return {"label": "INSUFFICIENT", "edge_pp": 0.0,
+                "text": (f"Yetersiz forward örneklem: {n} çözülmüş / {ev.get('days_span')} gün "
+                         f"(kapı ≥{min_resolved} ve ≥{min_days}g). Biriktirmeye devam; "
+                         "bu eşik altında kenar İDDİA EDİLMEZ (gürültüde desen tuzağı).")}
+    # Tur-83: beraberlik `hit`te ıska yazılır → yazı-tura tahmincinin beklenen isabeti 0,5
+    # değil (1 − beraberlik)/2'dir. 0,5'e kıyaslanan oran da, Wilson aralığının n'i de
+    # beraberlik HARİÇtir (Tur-112'den beri pano ve gece raporu AYNI fonksiyon).
+    hx = ev.get("hit_rate_excl_ties")
+    if hx is None and float(ev.get("tie_share") or 0.0) >= 1.0:
+        # Tur-128 (BULGU-128-62): çözümlerin TAMAMI beraberlik → beraberlik-hariç isabet tanımsız; eskiden ham isabet (0)
+        # 0,5'e kıyaslanıp "INVERTED (edge 50 pp)" basılıyordu.
+        return {"label": "INSUFFICIENT", "edge_pp": 0.0,
+                "text": "Çözümlerin tamamı beraberlik — yön isabeti ölçülemez (kenar İDDİA EDİLMEZ)."}
+    hr = float(hx if hx is not None else ev["hit_rate"])
+    n_hukum = (int(round(n * (1.0 - float(ev.get("tie_share") or 0.0)))) if hx is not None
+               else int(n))
+    edge = abs(hr - 0.5) * 100.0
+    # Tur-106: rapor başlığı beraberlik DAHİL isabeti basar; hüküm oranı ayrıca adlandırılmazsa iki sayı çelişir görünür.
+    hk = " beraberlik hariç" if hx is not None else ""
+    # Tur-136 (BULGU-136-Y3): rapor seans-kümeli etkin örneklemi taşıyorsa aralık ONUNLA kurulur (beraberlik-hariç oranla
+    # aynı satırlardan ölçülür); taşımıyorsa (eski çağıran / tek seans) eski satır sayısı — bit-denk.
+    n_et = ev.get("n_etkin_hukum")
+    try:
+        n_et = float(n_et) if n_et is not None else None
+    except (TypeError, ValueError):
+        n_et = None
+    if hx is not None and n_et is not None and math.isfinite(n_et) and 0.0 < n_et < n_hukum:
+        lo95, hi95 = _wilson_ci(hr * n_et, n_et)        # Wilson kesirli (etkin) n'de tanımlı
+        hk += f", seans-kümeli etkin n≈{n_et:,.0f}/{n_hukum:,}"
     else:
-        label = "INVERTED"
-        # TUR-47: bu dal eskiden *"sinyali tersine çevirmek bile düşünülebilir"* diyordu —
-        # yani AYNI MODÜLDEKİ `_calibration_verdict`in AÇIKÇA YASAKLADIĞI çıkarımı ÖNERİYORDU
-        # ("Bu bir kenar DEĞİLDİR, tersine çevirme yasak, ACI DERS #3/#7"). İki hüküm
-        # fonksiyonu aynı veride ÇELİŞİK konuşuyordu ve yanlış olanı okuyan operatör tuzağa
-        # düşerdi — ACI DERS #9'un kendi ifadesiyle: *"bir kural iki kapıdan yalnız birine
-        # konursa..."*. Etiket (ÖLÇÜM) kalır, ÖNERİ kalkar.
-        text = ("İsabet <%50 → yön ölçümü ters tarafta. ⛔ Bu bir 'tersine çevir ve kâr et' "
-                "sinyali DEĞİLDİR (ACI DERS #3/#7). Bu kural bu projede ZATEN ÖLÇÜLDÜ "
-                "(EDGE_FINDINGS §17-D): fade OOS'ta isabeti %54,6'ya çıkardı AMA ortalama "
-                "getiri −0,071% kaldı — isabet beklenti DEĞİLDİR. Okunacak şey ölçüm "
-                "hijyenidir, işlem yönü değil.")
-    return {"label": label, "edge_pp": round(edge * 100, 1), "hit_rate": round(hr, 4),
-            "tie_share": rep.get("tie_share"), "text": text}
+        lo95, hi95 = _wilson_ci(int(round(hr * n_hukum)), n_hukum)
+    if edge < edge_pp:
+        # Tur-110 (BULGU-110-2): büyük örneklemde 1-2 puanlık sapma da GA'nın dışında kalır; rapor başlığı "%50'den sapma
+        # anlamlı" basarken hüküm "İsabet ~%50" diyordu (220.326 çözümde %48,7, GA [48,5-48,9]). Etiket aynı (pratik
+        # eşik altı = kenar yok), metin iki gerçeği birlikte söyler.
+        if hi95 < 0.5 or lo95 > 0.5:
+            yon = "ALTINDA" if hr < 0.5 else "üstünde"
+            return {"label": "NO_EDGE", "edge_pp": round(edge, 1),
+                    "text": (f"İsabet {hr*100:.1f}%{hk}: %50'nin istatistiksel olarak {yon} (%95 GA "
+                             f"[{lo95*100:.1f},{hi95*100:.1f}]) ama sapma {edge:.1f}pp < pratik eşik {edge_pp:.1f}pp "
+                             "→ forward kenar YOK (ters tarafta olmak da kenar değildir — ACI DERS #3/#7).")}
+        return {"label": "NO_EDGE", "edge_pp": round(edge, 1),
+                "text": f"İsabet ~%50 ({hr*100:.1f}%{hk}) → forward kenar YOK (offline OOS-AUC≈0.5 doğrulanır)."}
+    if hr > 0.5:
+        if lo95 <= 0.5:
+            return {"label": "NO_EDGE", "edge_pp": round(edge, 1),
+                    "text": (f"İsabet %{hr*100:.1f}{hk} ama %95 GA [{lo95*100:.1f},{hi95*100:.1f}] "
+                             "0.5'i içeriyor → kenar istatistiksel olarak doğrulanmadı (örneklemi büyüt).")}
+        return {"label": "WEAK_POSITIVE", "edge_pp": round(edge, 1),
+                "text": (f"İsabet %{hr*100:.1f}{hk} ({edge:.1f}pp üstün, %95 GA alt {lo95*100:.1f}>50) → "
+                         "zayıf-pozitif; örneklemi büyütüp doğrula.")}
+    if hi95 >= 0.5:
+        return {"label": "NO_EDGE", "edge_pp": round(edge, 1),
+                "text": (f"İsabet %{hr*100:.1f}{hk} ama %95 GA [{lo95*100:.1f},{hi95*100:.1f}] "
+                         "0.5'i içeriyor → ters kenar doğrulanmadı.")}
+    # TUR-47: bu satır *"fade/yön-çevirme test edilebilir"* diyordu — oysa o test 2026-06-25'te
+    # KOŞULDU ve CEVAP VERDİ (EDGE_FINDINGS §17-D, 5.936 tahmin, kronolojik 70/30):
+    # anti-kalibrasyon GERÇEK ve STABİL ama fade OOS'ta isabeti %54,6 yaparken ortalama
+    # getiriyi −0,071% (NEGATİF) bırakıyor — isabet ile beklenti KOPUK. Cevabı TAŞIMAYAN bir
+    # işaretçi, bir sonraki turu kapanmış bir kuyuyu yeniden kazmaya gönderir.
+    return {"label": "INVERTED", "edge_pp": round(edge, 1),
+            "text": (f"İsabet %{hr*100:.1f}{hk} (%95 GA üst {hi95*100:.1f}<50) → yön ölçümü ters "
+                     "tarafta. ⛔ Bu bir 'tersine çevir ve kâr et' sinyali DEĞİLDİR (ACI DERS #3/#7): "
+                     "fade/yön-çevirme ZATEN ÖLÇÜLDÜ ve KAPANDI (§17-D): fade "
+                     "isabeti %54,6 çıkarıyor AMA ort. getiri −0,071% — isabet beklenti "
+                     "değildir. Yeniden koşacaksan yeni bir SORU ile koş "
+                     "(research/calibration_fade_test).")}
+
+
+def hukum(ev: dict, *, min_resolved: int, min_days: float, edge_pp: float) -> dict:
+    """Örneklem-kapılı dürüst verdict. Kapı altında ASLA kenar iddia etme.
+
+    Tur-112 (BULGU-112-3): TEK KAYNAK. Eskiden `forward_harness._verdict` (örneklem + Wilson kapılı) ile bu modülün
+    `verdict`i (pano/CLI; örneklem ve GA kapısı YOK, sabit 3 puan) ayrı yazılmıştı: 100 çözümde %53 isabet panoda
+    "zayıf-pozitif sinyal" basıyordu (Wilson GA [0,43-0,63]), 220.326 çözümde %48,7 ise "~%50" (gece raporu: "%50'nin
+    istatistiksel olarak ALTINDA"). Gece görevi kendi eşiklerini geçirir; `verdict` aynı env değişkenlerini okur.
+    Dönüş ayrıca hükmün kullandığı `hit_rate`i (beraberlik hariç varsa o) ve `tie_share`i taşır.
+
+    label: NO_DATA | INSUFFICIENT | NO_EDGE | WEAK_POSITIVE | INVERTED.
+
+    Nokta-tahmin kenarı (|isabet-50%| ≥ edge_pp) TEK BAŞINA yetmez: kenar binom %95
+    güven aralığıyla da doğrulanmalı (honest-improvement 2026-07-09). GA 0.5'i içeriyorsa
+    'zayıf-pozitif'/'ters' iddiası gürültüdür → NO_EDGE. WEAK_POSITIVE yalnız GA ALT sınırı,
+    INVERTED yalnız GA ÜST sınırı 0.5'i net geçtiğinde döner (çoklu-örneklem dürüstlüğü)."""
+    out = _hukum_cekirdek(ev, min_resolved, min_days, edge_pp)
+    hx = ev.get("hit_rate_excl_ties")
+    hr = hx if hx is not None else ev.get("hit_rate")
+    out["hit_rate"] = None if hr is None else round(float(hr), 4)
+    out["tie_share"] = ev.get("tie_share")
+    return out
+
+
+def verdict(rep: dict, *, days_span: float | None = None) -> dict:
+    """report() özetinden makine-okunur DÜRÜST verdict (CLI + web). Tur-112: gece raporuyla AYNI kural (`hukum`):
+    örneklem kapısı (≥FORWARD_MIN_RESOLVED çözüm, ≥FORWARD_MIN_DAYS gün) + pratik eşik (FORWARD_EDGE_PP) + Wilson %95
+    GA. `days_span` verilmezse `rep`teki alan okunur; ikisi de yoksa gün kapısı geçilemez (INSUFFICIENT) — bilinmeyen
+    süre kapıyı AÇMAZ. İsabeti İDDİA etmez, ÖLÇER. 0,5'e kıyaslanan isabet BERABERLİK HARİÇ olandır (Tur-83)."""
+    ev = dict(rep)
+    if days_span is not None:
+        ev["days_span"] = days_span
+    return hukum(ev, min_resolved=int(os.getenv("FORWARD_MIN_RESOLVED", "500")),
+                 min_days=float(os.getenv("FORWARD_MIN_DAYS", "10")),
+                 edge_pp=float(os.getenv("FORWARD_EDGE_PP", "3.0")))
 
 
 def _print_report(rep: dict) -> None:
@@ -1482,7 +1891,11 @@ def main() -> None:
         res = resolve()
         print(f"[track] resolve: {res}")
     if args.report:
-        _print_report(report())
+        rows = _read_log_rows() if PRED_LOG.exists() else None
+        rep = report(rows)
+        if rep.get("resolved"):
+            rep = dict(rep, days_span=coverage(rows).get("days_span"))   # Tur-112: hükmün gün kapısı
+        _print_report(rep)
 
 
 if __name__ == "__main__":

@@ -141,25 +141,40 @@ def fetch_earnings_for_date(
 def get_next_earnings(
     symbol: str, *, window_days: int = DEFAULT_WINDOW_DAYS,
     timeout: float = DEFAULT_TIMEOUT, retries: int = DEFAULT_RETRIES,
+    durum: dict | None = None,
 ) -> NasdaqEarnings | None:
     """Sembolün bugünden +``window_days`` gün içindeki SIRADAKI bilançosu (yoksa None).
 
     Tarih-bazlı ucu artan sırayla tarar; ilk eşleşme = en erken (sıradaki) bilanço →
     hemen döner. Hafta sonları atlanır (Nasdaq takvimi boş). Her tarih modül-içi
     cache'lenir → aynı taramayı çoklu sembol paylaşır (sembol başına N istek atılmaz).
+
+    Tur-171 (BULGU-171-2): geçici hatayla çekilemeyen gün atlanıyordu ve sonuç yine "bilanço yok" (None) diye
+    dönüyordu — oysa bilanço tam o gündeyse cevap "bilinmiyor"dur. ``durum`` sözlüğü verilirse
+    ``eksik_gun`` (eşleşmeden ÖNCE ya da eşleşme yoksa pencerede çekilemeyen iş günü sayısı) ve ``tam``
+    (eksik gün yok) doldurulur; dönüş tipi DEĞİŞMEDİ.
     """
-    sym = symbol.upper()
-    today = date.today()
+    eksik = 0
+    sym = symbol.strip().upper()
+    # Tur-131 (BULGU-131-O8, Gemini 4. denetim): yerel (TR) tarih kışın 16:00 ET'den sonra ERTESİ gündür → bugünün
+    # kapanış-sonrası (AMC) bilançoları taranmıyordu. Piyasa günü ET'dir (event_calendar BULGU-127-34 ile aynı).
+    from nihai.data.market_calendar import now_et_naive
+    today = now_et_naive().date()
     for off in range(window_days + 1):
         d = today + timedelta(days=off)
         if d.weekday() >= 5:   # Cmt/Pazar → US bilanço yok, isteği atla
             continue
         rows = fetch_earnings_for_date(d, timeout=timeout, retries=retries)
         if rows is None:
-            continue           # bu tarih geçici hata → diğer günlere devam
+            eksik += 1
+            continue           # bu tarih geçici hata → diğer günlere devam (eksik sayılır)
         for rec in rows:
             if rec.symbol == sym:
+                if durum is not None:
+                    durum.update(eksik_gun=eksik, tam=eksik == 0)
                 return rec
+    if durum is not None:
+        durum.update(eksik_gun=eksik, tam=eksik == 0)
     return None
 
 

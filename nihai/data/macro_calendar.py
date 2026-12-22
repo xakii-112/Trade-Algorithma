@@ -21,6 +21,7 @@ FRED key (ücretsiz): https://fred.stlouisfed.org/docs/api/api_key.html → .env
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -73,9 +74,11 @@ def _fetch_latest(series_id: str, api_key: str, *, timeout: float = 8.0) -> floa
             val = obs.get("value")
             if val not in (None, "", "."):          # FRED eksik gözlemi "." ile işaretler
                 try:
-                    return float(val)
+                    v = float(val)
                 except (ValueError, TypeError):
                     continue
+                if math.isfinite(v):            # Tur-131 (BULGU-131-Y10): "inf" geçerli gözlem değildir
+                    return v
         return None
     except Exception as e:
         logger.debug(f"[macro] {series_id} çekilemedi: {e}")
@@ -130,10 +133,13 @@ def get_macro_snapshot(*, force: bool = False) -> MacroSnapshot:
     vals = {k: _fetch_latest(sid, cfg.fred_api_key) for k, sid in SERIES.items()}
     if all(v is None for v in vals.values()):
         # Çekim tümüyle başarısız → nötr kal (önceki cache varsa onu koru)
-        snap = _cache or MacroSnapshot(multiplier=1.0, label="—", enabled=True,
-                                       reasons=["FRED çekilemedi → nötr"])
-        snap.values = vals
-        return snap
+        # Tur-131 (BULGU-131-Y10, Gemini 4. denetim): `_cache.values` YERİNDE None'larla eziliyordu — çarpan/etiket
+        # eski değerde (×0,7 STRESS) kalırken gösterge değerleri boşalıyordu (tutarsız anlık görüntü). Önbellek
+        # tutarlı hâliyle korunur (as_of eski → sonraki çağrı yeniden dener).
+        if _cache is not None:
+            return _cache
+        return MacroSnapshot(multiplier=1.0, label="—", enabled=True,
+                             reasons=["FRED çekilemedi → nötr"], values=vals)
 
     mult, label, reasons = compute_macro_multiplier(
         vals["vix"], vals["t10y2y"], vals["hy_spread"], cfg)

@@ -56,11 +56,11 @@ def _run(runner, policy: str):
 def test_cikis_bari_ayni_iterasyonda_yeniden_giris_yok(kind):
     df = _df()
 
-    def runner():
+    def runner(sira_bagimsiz: bool = True):
         if kind == "symbol":
             bt.backtest_symbol("AUDIT", df=df, warmup_bars=20)
         else:
-            bt.backtest_portfolio(["AUDIT"], data={"AUDIT": df}, warmup_bars=20)
+            bt.backtest_portfolio(["AUDIT"], data={"AUDIT": df}, warmup_bars=20, sira_bagimsiz=sira_bagimsiz)
 
     opens, closes = _run(runner, "next_bar")
     stop_t = [t for trig, t in closes if trig == "STOP"]
@@ -68,8 +68,15 @@ def test_cikis_bari_ayni_iterasyonda_yeniden_giris_yok(kind):
     # İkinci giriş kararı en erken çıkış barının KAPANIŞINDA (bar 22) verilir → giriş bar 23.
     assert len(opens) == 2 and opens[1] >= stop_t[0]
 
-    opens_old, closes_old = _run(runner, "same_bar")
+    # Eski kusur `same_bar` ile üretilebiliyor (A/B politikası). Tur-131 (BULGU-131-H3): iki fazlı portföy motoru bu
+    # politikayı eskiden SESSİZCE yok sayıyordu (A/B farkı portföyde 0 görünüyordu, tek-sembol paritesi kırıktı) →
+    # artık `same_bar` istenince eski (sembol sırası) döngü koşar; her iki sıra bayrağında da kusur üretilir.
+    eski = (lambda: runner(False)) if kind == "portfolio" else runner
+    opens_old, closes_old = _run(eski, "same_bar")
     assert opens_old[1] < [t for trig, t in closes_old if trig == "STOP"][0]   # eski kusur üretilebiliyor
+    if kind == "portfolio":
+        opens_yeni, closes_yeni = _run(runner, "same_bar")
+        assert opens_yeni == opens_old and closes_yeni == closes_old          # istenen politika uygulanır
 
 
 def test_sentetik_opsiyon_cikis_iterasyonunda_giris_yok():
@@ -192,7 +199,8 @@ def test_log_getiri_yillikligi_bilesik_formulle_karismaz():
            if row["return_annual"] is not None and abs(sum(row["weights"]) - 1) < 1e-3]
     assert tam and all(abs(row["return_annual"] - oran) < 2e-3 for row in tam)
     from nihai.ai.portfolio import _summarize
-    ozet = _summarize(["A", "B"], np.array([.5, .5]), np.array([m, m]), np.eye(2) * 1e-4, 252)
+    # Tur-203: `_summarize` aritmetik μ alır; log büyüme = w·μ − ½wᵀΣw (w=½,½ · Σ=1e-4·I → ½·5e-5)
+    ozet = _summarize(["A", "B"], np.array([.5, .5]), np.array([m, m]) + 2.5e-5, np.eye(2) * 1e-4, 252)
     assert ozet["expected_return_annualized"] == pytest.approx(oran, rel=1e-12)
 
 

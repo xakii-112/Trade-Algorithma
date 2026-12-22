@@ -368,7 +368,12 @@ def build_symbol_rows(symbol: str, bars: pd.DataFrame, timeline: IndexTimeline, 
     if panel_start is None:
         return None
 
-    d_norm = pd.DatetimeIndex(bars.index).normalize()
+    # Tur-166 (12Y-12): tz-aware indeks naive `panel_start` ve olay zaman çizelgesiyle
+    # karşılaştırılamaz (TypeError) → naive-UTC'ye indirilir, sonra gün başına normalize edilir.
+    d_idx = pd.DatetimeIndex(bars.index)
+    if d_idx.tz is not None:
+        d_idx = d_idx.tz_convert("UTC").tz_localize(None)
+    d_norm = d_idx.normalize()
     close = bars["close"].astype(float)
     volume = bars["volume"].astype(float)
 
@@ -392,12 +397,17 @@ def build_symbol_rows(symbol: str, bars: pd.DataFrame, timeline: IndexTimeline, 
     uye = timeline.membership(symbol, d_norm)
 
     # --- etiket + GERÇEK pnl (K4) ---
-    fwd = close.shift(-horizon) / close - 1.0
+    # Tur-166 (12Y-12): sıfır/negatif kapanış `x/0` ile ±inf ileri getiri üretiyordu ve
+    # `inf > eşik` True → sahte label=1 + sonsuz pnl panele giriyordu. Pozitif olmayan
+    # kapanış ölçüm değildir → NaN; sonlu olmayan ileri getiri etiketlenmez.
+    close_pos = close.where(close > 0.0)
+    fwd = close_pos.shift(-horizon) / close_pos - 1.0
     fwd_np = fwd.to_numpy(dtype=float)
     # `NaN > eşik` False döner (NaN değil) → son barlarda sahte label=0 sızardı; NaN'ı
     # AÇIKÇA koru (build_leadlag/build_overnight'taki aynı tuzak).
-    label = np.where(np.isnan(fwd_np), np.nan, (fwd_np > cost_threshold).astype(float))
-    pnl = 100.0 * (fwd_np - cost_threshold)
+    ok_fwd = np.isfinite(fwd_np)
+    label = np.where(ok_fwd, (fwd_np > cost_threshold).astype(float), np.nan)
+    pnl = np.where(ok_fwd, 100.0 * (fwd_np - cost_threshold), np.nan)
 
     out = pd.DataFrame({
         "ts": d_norm,
@@ -419,11 +429,15 @@ def build_symbol_rows(symbol: str, bars: pd.DataFrame, timeline: IndexTimeline, 
     out = out[out["ts"] >= panel_start]
     n_pre = n_bar - len(out)
     before_na = len(out)
-    ozellik_na = out[FEATURE_COLS].isna().any(axis=1)
-    sonuc_na = out[["label", "pnl"]].isna().any(axis=1)
+    # Tur-166 (12Y-12): `isna` ±inf'i görmez (sıfır kapanışta pct_change / dolar-hacim z inf
+    # üretir) → sonlu OLMAYAN her satır düşülür, sayım aynı iki kovaya yazılır.
+    n_ozellik = len(FEATURE_COLS)
+    sayisal = out[[*FEATURE_COLS, "label", "pnl"]].to_numpy(dtype=float)
+    ozellik_na = ~np.isfinite(sayisal[:, :n_ozellik]).all(axis=1)
+    sonuc_na = ~np.isfinite(sayisal[:, n_ozellik:]).all(axis=1)
     n_isinma = int((ozellik_na & ~sonuc_na).sum())
     n_ufuk = int(sonuc_na.sum())
-    out = out.dropna(subset=[*FEATURE_COLS, "label", "pnl"]).reset_index(drop=True)
+    out = out[~(ozellik_na | sonuc_na)].reset_index(drop=True)
 
     if stats is not None:
         stats["dusen_panel_oncesi"] = stats.get("dusen_panel_oncesi", 0) + n_pre

@@ -74,13 +74,16 @@ PUBLICATION_LAG: dict[str, int] = {
     "EFFR": 1,
     # Hazine/piyasa günlük serileri: aynı gün kapanışından sonra → T+1'de güvenli.
     "DGS2": 1, "DGS10": 1, "T10Y2Y": 1, "T10YIE": 1, "DTB3": 1, "DFF": 1,
-    "DTWEXBGS": 1, "DEXJPUS": 1, "DCOILWTICO": 1, "RIFSPPFAAD90NB": 1,
-    "THREEFYTP10": 1, "BAMLH0A0HYM2": 1, "BAMLC0A0CM": 1,
+    "RIFSPPFAAD90NB": 1, "BAMLH0A0HYM2": 1, "BAMLC0A0CM": 1,
+    # Tur-204 (BULGU-204-16): günlük GÖZLEMLİ ama HAFTALIK YAYINLI seriler 1 gün sayılıyordu (≈1 hafta ileri bakış).
+    # H.10 kurları pazartesi, geçen haftanın 5 gününü birden yayımlar (tatilde salı); EIA petrolü çarşamba, bir önceki
+    # pazartesiye kadar; ACM vade primi haftalık güncellenir.
+    "DTWEXBGS": 8, "DEXJPUS": 8, "DCOILWTICO": 8, "THREEFYTP10": 8,
     # NFCI: cuma biten hafta, ertesi ÇARŞAMBA yayın.
     "NFCI": 5,
-    # Aylık istihdam: ayın 1'i gözlemi, ertesi ayın ilk cuması yayın (≈35 gün).
-    "UNRATE": 35,
-    "SAHMREALTIME": 35,
+    # Aylık istihdam: ayın 1'i gözlemi, ertesi ayın ilk cuması yayın: 31 günlük ay + en geç 7'si = 38 gün (üst sınır).
+    "UNRATE": 38,
+    "SAHMREALTIME": 38,
     # Aylık PCE: ay sonundan ~30 gün sonra → gözlem tarihinden ≈60 gün.
     "PCEPILFE": 60,
     # Çeyreklik CBO projeksiyonu: çeyrek başı gözlemi, ~1 çeyrek sonra yayın.
@@ -115,7 +118,7 @@ def _bugune_kadar(s: pd.Series, *, today: pd.Timestamp | None = None) -> pd.Seri
     if s.empty:
         return s
     ham = pd.Timestamp(today) if today is not None else pd.Timestamp.now("UTC")
-    sinir = (ham.tz_localize(None) if ham.tzinfo is not None else ham).normalize()
+    sinir = (ham.tz_convert("UTC").tz_localize(None) if ham.tzinfo is not None else ham).normalize()
     idx = pd.DatetimeIndex(s.index)
     if idx.tz is not None:
         idx = idx.tz_convert(None)
@@ -156,13 +159,20 @@ def _causal_ffill(s: pd.Series, grid: pd.DatetimeIndex, max_days: int) -> pd.Ser
         return pd.Series(np.nan, index=grid, dtype=float)
     src = s.sort_index()
     src_idx = pd.DatetimeIndex(src.index)
-    pos = src_idx.searchsorted(grid, side="right") - 1
+    # Tur-134 (BULGU-134-H8q, Gemini 6. denetim): belge `grid` olarak fiyat panelinin işlem günlerini önerir; Alpaca
+    # panelleri tz-farkında (UTC), makro serileri tz-siz → `searchsorted` TypeError atıyordu. Kıyas tz-siz UTC
+    # kopyalarla yapılır, çıktı ÇAĞIRANIN ızgarasıyla döner.
+    g_ham = pd.DatetimeIndex(grid)
+    g_kiyas = g_ham.tz_convert("UTC").tz_localize(None) if g_ham.tz is not None else g_ham
+    if src_idx.tz is not None:
+        src_idx = src_idx.tz_convert("UTC").tz_localize(None)
+    pos = src_idx.searchsorted(g_kiyas, side="right") - 1
     out = np.full(len(grid), np.nan)
     gecerli = pos >= 0
     if gecerli.any():
         yerler = np.where(gecerli)[0]
         idx = pos[gecerli]
-        yas = (grid[gecerli] - src_idx[idx]).days
+        yas = (g_kiyas[gecerli] - src_idx[idx]).days
         taze = np.asarray(yas) <= max_days
         out[yerler[taze]] = src.to_numpy(dtype=float)[idx[taze]]
     return pd.Series(out, index=grid, dtype=float)
@@ -224,7 +234,10 @@ def taylor_rule_gap(*, since: str = "2015-01-01", lag: bool = True,
     GEVŞEK, pozitif ise SIKI politikadadır. Katsayılar ön-kayıtlıdır (§TAYLOR_*),
     taranmamıştır — taranmış bir katsayı bu modülü kenar arayıcıya çevirirdi.
     """
-    pce = _lagged("PCEPILFE", since="2010-01-01", lag=lag, today=today, fetch=fetch)
+    # Tur-134 (BULGU-134-M9a, Gemini 6. denetim): başlangıç 2010'a SABİTTİ → `since="2000-01-01"` istenince UNRATE/NROU/DFF
+    # 2000'den, PCE 2010'dan geliyor, 2000–2010 sessizce kesiliyordu. 12 aylık değişim için 14 ay önceden başlanır.
+    pce_bas = min(pd.Timestamp("2010-01-01"), pd.Timestamp(since) - pd.DateOffset(months=14))
+    pce = _lagged("PCEPILFE", since=pce_bas.date().isoformat(), lag=lag, today=today, fetch=fetch)
     unrate = _lagged("UNRATE", since=since, lag=lag, today=today, fetch=fetch)
     nrou = _lagged("NROU", since=since, lag=lag, today=today, fetch=fetch)
     dff = _lagged("DFF", since=since, lag=lag, today=today, fetch=fetch)
@@ -233,7 +246,7 @@ def taylor_rule_gap(*, since: str = "2015-01-01", lag: bool = True,
         return pd.DataFrame()
     # Enflasyon: 12 AYLIK yüzde değişim. pct_change(12) aylık seride 12 ayı verir;
     # gecikme kaydırması indeksi ötelediği için satır SIRASI korunur, aralık bozulmaz.
-    enf = pce.pct_change(12, fill_method=None) * 100.0
+    enf = (pce.pct_change(12, fill_method=None) * 100.0).replace([np.inf, -np.inf], np.nan)
     grid = pd.DatetimeIndex(sorted(set(dff.index)))
     d = pd.DataFrame(index=grid)
     d["policy_rate"] = _to_grid(dff, grid, series="DFF")
@@ -254,7 +267,7 @@ def taylor_rule_gap(*, since: str = "2015-01-01", lag: bool = True,
 def _tek_seri(series: str, *, since: str, lag: bool, today: pd.Timestamp | None,
               fetch: bool = True,
               chg: int | None = None, z: int | None = None,
-              ret: int | None = None) -> pd.DataFrame:
+              ret: int | None = None, pozitif_taban: bool = False) -> pd.DataFrame:
     """Bir FRED serisini panelleştir: seviye + istenen türev kolonlar."""
     s = _lagged(series, since=since, lag=lag, today=today, fetch=fetch)
     if s.empty:
@@ -263,7 +276,8 @@ def _tek_seri(series: str, *, since: str, lag: bool, today: pd.Timestamp | None,
     if chg is not None:
         d[f"chg_{chg}"] = s - s.shift(chg)
     if ret is not None:
-        d[f"ret_{ret}"] = s.pct_change(ret, fill_method=None)
+        baz = s.where(s > 0) if pozitif_taban else s
+        d[f"ret_{ret}"] = baz.pct_change(ret, fill_method=None).replace([np.inf, -np.inf], np.nan)
     if z is not None:
         base = d[f"ret_{ret}"] if ret is not None else d["level"]
         d["z"] = _zscore(base, z)
@@ -328,7 +342,8 @@ def usdjpy_shock(*, since: str = "2015-01-01", lag: bool = True,
 def oil_shock(*, since: str = "2015-01-01", lag: bool = True,
               today: pd.Timestamp | None = None, fetch: bool = True) -> pd.DataFrame:
     """WTI ham petrol 3 günlük getirisi (Madde 158)."""
-    return _tek_seri("DCOILWTICO", since=since, lag=lag, today=today, fetch=fetch, ret=3, z=250)
+    return _tek_seri("DCOILWTICO", since=since, lag=lag, today=today, fetch=fetch,
+                     ret=3, z=250, pozitif_taban=True)
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +442,8 @@ def etf_proxies(*, since: str = "2015-01-01", lag: bool = True,
         series = pd.to_numeric(bars["close"], errors="coerce").copy()
         series.index = series.index.tz_localize(None).normalize()
         series = series.loc[(series.index < cutoff) & ~series.index.duplicated(keep=False)]
+        if series.empty:
+            continue          # Tur-134 (BULGU-134-H8q): yalnız bugünkü (tamamlanmamış) barı olan sembol boş seri ekliyordu
         columns[symbol] = series
     if not columns:
         return pd.DataFrame()
@@ -434,6 +451,10 @@ def etf_proxies(*, since: str = "2015-01-01", lag: bool = True,
     sessions = NYSE.sessions.tz_localize(None)
     grid = sessions[(sessions >= prices.index.min()) & (sessions <= prices.index.max())]
     out = etf_indicators(prices.reindex(grid))
+    # Tur-134 (BULGU-134-H8q): boş ızgarada `etf_indicators` RangeIndex'li boş çerçeve döndürüyor, aşağıdaki tarih
+    # aritmetiği TypeError atıp fail-soft sözleşmesini bozuyordu.
+    if out.empty or not isinstance(out.index, pd.DatetimeIndex):
+        return pd.DataFrame()
     if lag:
         out.index = out.index + pd.Timedelta(days=1)
     return out.loc[out.index <= cutoff]
@@ -507,9 +528,21 @@ def panel(*, since: str = "2015-01-01", lag: bool = True,
         out[ad] = _causal_ffill(s, hedef, butce)
     out.attrs["eksik"] = eksik
     out.attrs["lag"] = lag
+    hedef_max = hedef.max() if len(hedef) else pd.NaT
+    if pd.notna(hedef_max) and getattr(hedef_max, "tzinfo", None) is not None:
+        hedef_max = hedef_max.tz_convert("UTC").tz_localize(None)
+
+    def _son_kaynak_tarihi(s: pd.Series) -> str | None:
+        if pd.isna(hedef_max) or s.empty:
+            return None
+        idx = pd.DatetimeIndex(s.index)
+        if idx.tz is not None:
+            idx = idx.tz_convert("UTC").tz_localize(None)
+        gec = idx[idx <= hedef_max]
+        return str(gec[-1].date()) if len(gec) else None
+
     out.attrs["source_dates"] = {
-        ad: str(s.loc[s.index <= hedef.max()].index[-1].date())
-        if len(s.loc[s.index <= hedef.max()]) else None for ad, (s, _) in parcalar.items()
+        ad: _son_kaynak_tarihi(s) for ad, (s, _) in parcalar.items()
     }
     return out
 

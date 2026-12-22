@@ -68,7 +68,9 @@ def _col(df: pd.DataFrame, *names: str) -> pd.Series | None:
     lower = {str(c).lower(): c for c in df.columns}
     for nm in names:
         if nm in lower:
-            return pd.to_numeric(df[lower[nm]], errors="coerce")
+            # Tur-130 (BULGU-130-29): ±inf `isna()` ve `<= 0` denetimlerinden kaçıyordu → tamamı +inf seri 100 puan,
+            # karantinasız. Sonlu olmayan değer EKSİK sayılır; nullable extension NA / bool float64'e normalleştirilir.
+            return pd.to_numeric(df[lower[nm]], errors="coerce").astype("float64").replace([np.inf, -np.inf], np.nan)
     return None
 
 
@@ -84,13 +86,64 @@ def _missing_bar_count(index: Any) -> tuple[int, str]:
             if arr.size < 3:
                 return 0, "yetersiz index (eksik-bar denetlenemedi)"
             diffs = np.diff(arr)
-        diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
-        if diffs.size < 2:
+        gece = None
+        if isinstance(index, pd.DatetimeIndex) and len(index) >= 3:
+            gunler = index.normalize().values
+            gece = gunler[1:] != gunler[:-1]          # ardışık iki bar farklı TAKVİM gününde
+        ok = np.isfinite(diffs) & (diffs > 0)
+        diffs_ok = diffs[ok]
+        if diffs_ok.size < 2:
             return 0, "yetersiz aralık (eksik-bar denetlenemedi)"
-        med = float(np.median(diffs))
+        med = float(np.median(diffs_ok))
         if med <= 0:
             return 0, "medyan-aralık sıfır (eksik-bar denetlenemedi)"
-        n_gaps = int(np.sum(diffs > med * _GAP_RATIO_THRESH))
+        # Tur-130 (BULGU-130-29): takvim-kör eşik her GECEYİ (gün-içi) ve her uzun hafta sonunu (günlük) "eksik bar"
+        # sayıyordu. Gün-içinde gün sınırını aşan aralık SEANS ARASIDIR, eksik değil; günlükte eşik ≥ 4,5 gün
+        # (cuma → salı tatilli hafta sonu 4 gün).
+        gun_bosluk = 0
+        if gece is not None and med < 86400.0:
+            diffs_ok = diffs[ok & ~gece]
+            # Tur-131 (BULGU-131-B12, Gemini 4. denetim): gün sınırını aşan aralıkların HEPSİ süresine bakılmadan
+            # eleniyordu → arada 32 işlem günü eksik 1h seri 100 puan alıyordu. Gün-içi seride kaçan NYSE SEANS
+            # bloğu ayrıca sayılır (gün ET takvimiyle; naive damga = UTC sözleşmesi). Takvim yoksa > 4,5 günlük
+            # gün-sınırı aralığı.
+            try:
+                from nihai.data.market_calendar import NYSE
+                et = index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
+                et_gun = pd.DatetimeIndex(et.tz_convert("America/New_York").normalize()).tz_localize(None)
+                et_gun = pd.DatetimeIndex(np.unique(et_gun.values))
+                if len(et_gun) >= 2:
+                    seans = NYSE.sessions_in_range(et_gun[0], et_gun[-1])
+                    seans = (pd.DatetimeIndex(seans).tz_localize(None) if getattr(seans, "tz", None)
+                             else pd.DatetimeIndex(seans))
+                    eksik_s = ~seans.isin(et_gun)
+                    gun_bosluk = int(np.sum(eksik_s[1:] & ~eksik_s[:-1]) + (1 if eksik_s.size and eksik_s[0] else 0))
+            except Exception as e:  # noqa: BLE001 — takvim yoksa süre kuralı
+                logger.debug(f"[ai.data_health] gün-içi takvim denetimi yapılamadı: {e}")
+                gun_bosluk = int(np.sum(diffs[ok & gece] > 4.5 * 86400.0))
+        esik = med * _GAP_RATIO_THRESH
+        # Tur-152 (BULGU-152-1, Tur-151 kardeşi): yalnız alt sınır vardı → haftalık/aylık seri de "günlük" sayılıp her
+        # haftanın 4 seansı EKSİK raporlanıyordu (ölçüldü: kusursuz 60 haftalık seride "58 blok / 224 seans"). Günlük takvim
+        # denetimi yalnız medyan aralık 4 günü aşmazken; daha seyrek barlarda oran eşiği (medyan × 3) geçerlidir.
+        if 86400.0 * 0.9 <= med <= 4 * 86400.0 and isinstance(index, pd.DatetimeIndex):
+            # Günlükte BORSA TAKVİMİ: ardışık iki bar arasında kaçan NYSE seansı var mı (tatil/hafta sonu eksik değil).
+            try:
+                from nihai.data.market_calendar import NYSE
+                gunler = pd.DatetimeIndex(index.normalize())
+                if gunler.tz is not None:
+                    gunler = gunler.tz_localize(None)
+                seans = NYSE.sessions_in_range(gunler[0], gunler[-1])
+                seans = pd.DatetimeIndex(seans).tz_localize(None) if getattr(seans, "tz", None) else pd.DatetimeIndex(seans)
+                eksik = ~seans.isin(gunler)
+                n_gaps = int(np.sum(eksik[1:] & ~eksik[:-1]) + (1 if eksik.size and eksik[0] else 0))
+                return n_gaps, f"{n_gaps} eksik NYSE seansı bloğu ({int(eksik.sum())} seans)"
+            except Exception as e:  # noqa: BLE001 — takvim yoksa eşik kuralına düş
+                logger.debug(f"[ai.data_health] takvim denetimi yapılamadı: {e}")
+                esik = max(esik, 4.5 * 86400.0)
+        n_gaps = int(np.sum(diffs_ok > esik))
+        if gun_bosluk:
+            return (n_gaps + gun_bosluk, f"{n_gaps} bar-aralığı medyanın {_GAP_RATIO_THRESH:.0f}x üstünde "
+                    f"(medyan={med:.4g}) + {gun_bosluk} eksik NYSE seansı bloğu")
         return n_gaps, f"{n_gaps} bar-aralığı medyanın {_GAP_RATIO_THRESH:.0f}x üstünde (medyan={med:.4g})"
     except (TypeError, ValueError) as e:
         logger.debug(f"[ai.data_health] eksik-bar hesabı hata: {e}")
@@ -155,6 +208,13 @@ def _bipower_jump_flags(logret: np.ndarray) -> np.ndarray:
         try:
             raw = fn(logret)
             arr = np.asarray(raw)
+            # Tur-130 (BULGU-130-29): `advanced_math.jump_detect_bipower` sıçrama İNDEKSLERİNİ (np.where(...)[0]) döner;
+            # burada uzunluğu n olan maske sanılıyordu (her bar sıçramaysa [0..n-1] > 0,5 → 0. bar yanlış False).
+            if arr.dtype.kind in "iu":
+                maske = np.zeros(logret.shape[0], dtype=bool)
+                gecerli = arr[(arr >= 0) & (arr < logret.shape[0])]
+                maske[gecerli] = True
+                return maske
             if arr.shape[0] == logret.shape[0]:
                 return arr.astype(bool) if arr.dtype == bool else (np.asarray(arr, dtype=float) > 0.5)
         except Exception as e:  # noqa: BLE001 — Dalga-2 paralel teslim, gevşek bağımlılık
@@ -201,10 +261,11 @@ def _volume_anomaly_count(volume: np.ndarray) -> int:
         return 0
     mu = float(np.mean(v))
     sd = float(np.std(v, ddof=1))
-    if sd <= 0:
+    if not (np.isfinite(mu) and np.isfinite(sd)) or sd <= 1e-12 * max(1.0, abs(mu)):
         return 0
-    z = np.abs((v_all - mu) / sd)
-    return int(np.sum(finite & (z > _VOLUME_Z_THRESH)))
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        z = np.abs((v_all - mu) / sd)
+    return int(np.sum(finite & np.isfinite(z) & (z > _VOLUME_Z_THRESH)))
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +361,55 @@ def health_check(ohlcv_df: Any, symbol: str | None = None) -> dict[str, Any]:
         issues.insert(0, {"type": "yetersiz_veri", "detail": f"n={n} < {_MIN_BARS} (minimum bar sayısı)", "count": n})
         score = min(score, 0.0)
 
+    # Tur-130 (BULGU-130-29): kategori tavanları (NaN 20 · OHLC 15 …) yüzünden TAMAMI NaN seri 80, TAMAMI negatif
+    # seri 75 puanla karantinadan geçiyordu (eşik < 50 iki kategoriyle matematiksel olarak ulaşılamaz). ÖLÜMCÜL
+    # durumlar puandan bağımsız karantinadır: kapanışların yarısı/fazlası geçersiz (NaN/inf/≤0) ya da SON kapanış
+    # geçersiz (karar o bara dayanır).
+    gecersiz = ~(np.isfinite(close_arr) & (close_arr > 0))
+    olumcul = bool(n > 0 and (gecersiz.mean() >= 0.5 or gecersiz[-1]))
+    if olumcul:
+        issues.insert(0, {"type": "olumcul_veri", "detail": f"kapanışların %{100 * gecersiz.mean():.0f}'i geçersiz"
+                          + (" (son bar dahil)" if gecersiz[-1] else ""), "count": int(gecersiz.sum())})
+    # Tur-131 (BULGU-131-B12): ölümcül denetim yalnız `close`a bakıyordu → %100 negatif açılış ve %100 high<low
+    # (high=50, low=200) seri 85 puanla karantinasız geçiyordu. Bar başına OHL geçersizliği (sonlu ama ≤ 0 ya da
+    # high < low; NaN burada SAYILMAZ — NaN cezası 1. denetimdedir) yarıyı aşar ya da SON barda varsa ölümcül.
+    ohl_kotu = np.zeros(n, dtype=bool)
+    for col in (open_, high, low):
+        if col is not None:
+            a = pd.to_numeric(col, errors="coerce").to_numpy(dtype=float)
+            ohl_kotu |= np.isfinite(a) & (a <= 0)
+    if high is not None and low is not None:
+        h = pd.to_numeric(high, errors="coerce").to_numpy(dtype=float)
+        lo = pd.to_numeric(low, errors="coerce").to_numpy(dtype=float)
+        ohl_kotu |= np.isfinite(h) & np.isfinite(lo) & (h < lo)
+    if n > 0 and not olumcul and (ohl_kotu.mean() >= 0.5 or ohl_kotu[-1]):
+        olumcul = True
+        issues.insert(0, {"type": "olumcul_veri", "detail": f"barların %{100 * ohl_kotu.mean():.0f}'inde OHL geçersiz"
+                          + (" (son bar dahil)" if ohl_kotu[-1] else ""), "count": int(ohl_kotu.sum())})
+    # Tur-131 (BULGU-131-B12): tamamen TERS sıralı indeks `diffs > 0` süzgecinde elenip 100 puan alıyordu. Sırasız
+    # zaman indeksinde "son bar" en yeni bar değildir (karar yanlış bara dayanır) → ölümcül.
+    idx_h = ohlcv_df.index
+    if isinstance(idx_h, pd.DatetimeIndex) and n >= 2 and not idx_h.is_monotonic_increasing and not olumcul:
+        olumcul = True
+        score = 0.0                      # Tur-157 (BULGU-157-D2): ölümcül sıra bozukluğunda puan 100 kalıyordu
+        issues.insert(0, {"type": "olumcul_veri", "detail": "zaman indeksi artan sırada değil (son bar en yeni değil)",
+                          "count": int(np.sum(np.diff(idx_h.asi8) < 0))})
+    # Tur-157 (BULGU-157-D2, Gemini 9. nesil) + Tur-159 (10O-6): yinelenen zaman damgası. `keep=False` toplam yinelenen
+    # satır oranını ölçer (10 satırın 5'i özdeş veya 4 çift = %50/%80 yinelenmiş); `keep="first"` ise düşüş cezası.
+    if isinstance(idx_h, pd.DatetimeIndex) and n >= 2 and idx_h.has_duplicates:
+        yin = idx_h.duplicated(keep="first")
+        yin_tum = idx_h.duplicated(keep=False)
+        n_yin = int(yin.sum())
+        issues.append({"type": "yinelenen_zaman", "detail": f"{n_yin} bar önceki bir barla aynı zaman damgasını taşıyor",
+                       "count": n_yin})
+        score -= 100.0 * n_yin / n
+        if not olumcul and (float(yin_tum.mean()) >= 0.5 or bool(yin[-1])):
+            olumcul = True
+            score = 0.0
+            issues.insert(0, {"type": "olumcul_veri", "detail": "zaman damgalarının yarısı ya da son bar yinelenmiş",
+                              "count": n_yin})
+    if olumcul and score > 0.0:
+        score = 0.0
     score = float(max(0.0, min(100.0, score)))
-    quarantine = bool(score < _QUARANTINE_THRESHOLD or n < _MIN_BARS)
+    quarantine = bool(score < _QUARANTINE_THRESHOLD or n < _MIN_BARS or olumcul)
     return {"score": score, "issues": issues, "quarantine": quarantine, "n_bars": n, "symbol": symbol}

@@ -34,11 +34,15 @@ def _read() -> dict | None:
         stamp = (str(PATH), stat.st_mtime_ns, stat.st_size)
         if stamp != _stamp:
             p = json.loads(PATH.read_text(encoding="utf-8"))
+            if not isinstance(p, dict):
+                raise ValueError("Geçersiz terfi kaydı")
+            thr = p.get("threshold")
             if (p["mode"] not in ("enforce", "shadow") or p["interval"] not in INTERVALS
-                    or not re.fullmatch(r"[0-9a-f]{64}", p["model_id"])
-                    or not re.fullmatch(r"[0-9a-f]{32}", p["revision"])
+                    or not isinstance(p["model_id"], str) or not re.fullmatch(r"[0-9a-f]{64}", p["model_id"])
+                    or not isinstance(p["revision"], str) or not re.fullmatch(r"[0-9a-f]{32}", p["revision"])
                     or not isinstance(p["strategy"], str) or not p["strategy"]
-                    or not math.isfinite(p["threshold"]) or not 0 < p["threshold"] < 1):
+                    or isinstance(thr, bool) or not isinstance(thr, (int, float))
+                    or not math.isfinite(float(thr)) or not 0 < float(thr) < 1):
                 raise ValueError("Geçersiz terfi kaydı")
             _stamp, _cached = stamp, p
         return _cached
@@ -57,13 +61,19 @@ def live_policy(default_mode: str, interval: str, strategy: str) -> tuple[str, f
     try:
         p = _read()
     except (OSError, ValueError, TypeError, KeyError):
-        return "shadow", None
+        # Tur-132 (BULGU-132-Y11, Gemini 5. denetim): bozuk kayıt operatörün açıkça kapattığı META_GATE=off'u
+        # sessizce "shadow"a çevirip model çıkarımını AÇIYORDU. Bozuk kayıt yalnız AŞAĞI düşürür (enforce → shadow),
+        # yukarı çıkarmaz.
+        return ("off" if default_mode == "off" else "shadow"), None
     if not p or (p["interval"], p["strategy"]) != (interval, strategy):
         return default_mode, None
     from nihai.signals.meta_gate import get_gate
     gate = get_gate()
     matches = gate.active and gate.model_id == p["model_id"]
-    mode = p["mode"] if matches else "shadow"
+    fallback_mode = "shadow" if gate.active else ("off" if default_mode == "off" else "shadow")
+    mode = p["mode"] if matches else fallback_mode
+    if mode not in ("off", "shadow", "enforce"):
+        mode = fallback_mode
     key = (p["revision"], interval, strategy, gate.model_id, mode)
     now = time.time()
     with _LOCK:
@@ -90,7 +100,7 @@ def status() -> dict:
     for path in DATA_DIR.glob("meta_applied_*.json"):
         try:
             row = json.loads(path.read_text(encoding="utf-8"))
-            if policy and row.get("revision") == policy["revision"]:
+            if isinstance(row, dict) and policy and row.get("revision") == policy["revision"]:
                 applied.append(row)
         except (OSError, ValueError, TypeError):
             continue
@@ -129,7 +139,9 @@ def review(interval: str) -> dict:
         return sp._bar_return({**r, "direction": "+" if side == "LONG" else "-"})
 
     slip = sp._apply_rule(rows, spec, rule, common_price, min_side=sp.MIN_SIDE_DEFAULT)
-    days = sorted({str(r.get("logged_at", ""))[:10] for r in rows})
+    # Tur-132 (BULGU-132-Y11): tek boş/bozuk `logged_at` `days[0] == ""` yapıp ValueError → span 0 veriyordu (59 günlük
+    # temiz kanıtta bile "Canlı kanıt süresi" kapısı düşüyordu). Yalnız geçerli ISO günler sayılır.
+    days = sorted({d for d in (str(r.get("logged_at", ""))[:10] for r in rows) if _iso_gun(d)})
     try:
         span = (date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days if days else 0
     except ValueError:
@@ -151,18 +163,31 @@ def review(interval: str) -> dict:
 
 def activate(approved: dict) -> dict:
     """İncelenen model değiştiyse veya kanıt gerilediyse terfi etme."""
-    if time.time() - approved["reviewed_at"] > 1800 or not approved["eligible"]:
+    if not isinstance(approved, dict):
+        raise ValueError("Uygun ve son 30 dakika içinde hazırlanmış terfi incelemesi gerekli.")
+    reviewed_at = approved.get("reviewed_at")
+    if (isinstance(reviewed_at, bool) or not isinstance(reviewed_at, (int, float))
+            or not math.isfinite(float(reviewed_at))
+            or not (-5.0 <= time.time() - float(reviewed_at) <= 1800.0)
+            or not approved.get("eligible")
+            or approved.get("interval") not in INTERVALS):
         raise ValueError("Uygun ve son 30 dakika içinde hazırlanmış terfi incelemesi gerekli.")
     current = review(approved["interval"])
     if not current["eligible"]:
         failed = [k for k, passed in current["checks"].items() if not passed]
         raise ValueError("Terfi reddedildi: " + ", ".join(failed))
-    if any(current[k] != approved[k] for k in ("model_id", "strategy", "interval", "threshold")):
+    if any(current[k] != approved.get(k) for k in ("model_id", "strategy", "interval", "threshold")):
         raise ValueError("Model veya parametreler incelemeden sonra değişti; tekrar inceleyin.")
     policy = {k: current[k] for k in ("model_id", "strategy", "interval", "threshold")}
     policy.update(mode="enforce", revision=uuid.uuid4().hex, approved_at=time.time())
     with _LOCK:
-        previous = _read()
+        # Tur-132 (BULGU-132-Y11): mevcut kayıt bozuksa `_read()` hata atıp yeni GEÇERLİ politikanın yazılmasını KALICI
+        # kilitliyordu. Bozuk dosya kenara alınır (silinmez), yeni kayıt yazılır.
+        try:
+            previous = _read()
+        except (OSError, ValueError, TypeError, KeyError):
+            previous = None
+            _bozugu_kenara_al()
         if previous:
             atomic_write_text(PATH.with_suffix(".previous.json"), json.dumps(previous))
         atomic_write_text(PATH, json.dumps(policy))
@@ -170,9 +195,38 @@ def activate(approved: dict) -> dict:
             "note": "Terfi kaydedildi. Canlı süreçler sonraki uygun sinyalde uygular; uygulama kaydı durum kartında görünür."}
 
 
+def _iso_gun(s: str) -> bool:
+    try:
+        date.fromisoformat(s)
+    except ValueError:
+        return False
+    return True
+
+
+def _bozugu_kenara_al() -> str | None:
+    """Okunamayan terfi kaydını `meta_activation.bozuk-<zaman>.json` adına taşır (kanıt silinmez)."""
+    global _stamp, _cached
+    try:
+        hedef = PATH.with_suffix(f".bozuk-{time.time_ns()}.json")
+        if hedef.exists():
+            hedef = PATH.with_suffix(f".bozuk-{time.time_ns()}-{uuid.uuid4().hex[:6]}.json")
+        PATH.replace(hedef)
+    except OSError:
+        return None
+    _stamp, _cached = None, None
+    return hedef.name
+
+
 def demote() -> dict:
     with _LOCK:
-        p = _read()
+        try:
+            p = _read()
+        except (OSError, ValueError, TypeError, KeyError):
+            # Tur-132 (BULGU-132-Y11): bozuk kayıtta demote JSONDecodeError ile kilitleniyordu. Bozuk kayıt canlıda zaten
+            # enforce DEĞİL (live_policy aşağı düşürür); kenara alınınca terfi yok sayılır.
+            ad = _bozugu_kenara_al()
+            return {"success": True, "policy": None,
+                    "message": f"Terfi kaydı okunamıyordu; kenara alındı ({ad}). Canlı süreç varsayılan kipte."}
         if not p:
             raise ValueError("Etkin bir web terfi kaydı yok.")
         policy = {**p, "mode": "shadow", "revision": uuid.uuid4().hex, "approved_at": time.time()}

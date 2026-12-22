@@ -71,7 +71,7 @@ portföy/matematik için scipy yeterli — cvxpy bilinçli dışarıda).
 **Ortam tespitleri (2026-07-19 ölçüldü):**
 - venv: Python 3.12.10; sklearn ✓, scipy ✓, **torch ✗ (kurulacak)**
 - 938 test yeşil, ruff + mypy temiz (v2 teslim durumu)
-- Çalışılan kopya: `C:\Users\Kagan\OneDrive\Desktop\NihaiAlgoritma toplu\NihaiAlgoritma`
+- Çalışılan kopya: `C:\Users\<kullanici>\OneDrive\Desktop\NihaiAlgoritma toplu\NihaiAlgoritma`
   (⚠ başlarken teyit: hedef bu kopya mı, ana `Desktop\NihaiAlgoritma` mı?)
 
 ---

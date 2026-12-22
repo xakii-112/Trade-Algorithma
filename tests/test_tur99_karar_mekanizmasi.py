@@ -144,8 +144,14 @@ def test_vy_bant_ici_degisimde_islem_yok_ve_tavan_uygulanir():
     assert K.KARAR["f_tavan"] == 2.0
 
 
-def test_f_tavan_motorun_alim_gucu_tavanidir():
+def test_f_tavan_motorun_alim_gucu_tavanidir(monkeypatch):
+    from nihai.risk import risk_manager as _rm
     from nihai.risk.risk_manager import PortfolioState, RiskManager
+    CONFIG = _rm.CONFIG     # risk_manager'ın okuduğu nesne (başka testin reload'una dayanıklı)
+    # Tur-195 (N1): Tur-99'un f_tavan'ı motorun ALIM GÜCÜ tavanıdır (2×); sonradan gelen özkaynak oranlı nominal tavanı
+    # (%125) ve asgari stop mesafesi ayrı kurallardır → bu eşitlik onlar kapalıyken sınanır.
+    monkeypatch.setitem(vars(CONFIG.portfolio), "max_position_notional_pct", 0.0)
+    monkeypatch.setitem(vars(CONFIG.portfolio), "min_stop_distance_pct", 0.0)
     p = PortfolioState(equity=1_000_000, ath_equity=1_000_000, cash_balance=1_000_000)
     rc = RiskManager(p).size_stock(entry=100.0, stop=99.99, sector="X", symbol="S", side="LONG")
     assert rc.approved and rc.sizing["notional"] / 1_000_000 == pytest.approx(K.KARAR["f_tavan"], rel=1e-3)

@@ -89,11 +89,18 @@ def load_panel(symbols: list[str] | None = None) -> pd.DataFrame:
     Delist edilmiş (removed-since) semboller de dosyada olduğundan panel survivorship-temiz;
     her sembol yalnız işlem gördüğü tarihlerde dolu (delist sonrası NaN → çift hizalamada düşer).
     """
-    paths = sorted(glob.glob(str(_HIST_DIR / "*_1d.csv")))
+    # Tur-134 (BULGU-134-K6, Gemini 6. denetim): yalnız DÜZELTMESİZ ham `{SYM}_1d.csv` okunuyordu (BULGU-19 sonrası
+    # düzeltilmiş veri `{SYM}_1d_all.csv`); GE'nin 1:8 ters bölünmesi tek günde +%676,83 sahte sıçrama olarak
+    # kointegrasyon z-skoruna ve çift PnL'ine giriyordu. Düzeltilmiş (temettü + bölünme) dosya tercih edilir; yalnız
+    # ham dosyası olan sembol ATLANIR (bölünme bilinmeden ham seri güvenilmez) ve sayısı basılır.
+    duz = {os.path.basename(x)[:-len("_1d_all.csv")]: x for x in glob.glob(str(_HIST_DIR / "*_1d_all.csv"))}
+    ham = {os.path.basename(x)[:-len("_1d.csv")] for x in glob.glob(str(_HIST_DIR / "*_1d.csv"))}
     want = set(symbols) if symbols is not None else None
+    atlanan = sorted(s for s in ham - set(duz) if want is None or s in want)
+    if atlanan:
+        print(f"[pairs] düzeltilmiş günlük dosyası olmayan {len(atlanan)} sembol atlandı (ör. {atlanan[:5]})")
     series: dict[str, pd.Series] = {}
-    for p in paths:
-        sym = os.path.basename(p)[:-7]   # "..._1d.csv" son 7 karakteri at
+    for sym, p in sorted(duz.items()):
         if want is not None and sym not in want:
             continue
         try:
@@ -240,11 +247,14 @@ def simulate_pair(dates: pd.DatetimeIndex, close_a: np.ndarray, close_b: np.ndar
             if finite and t < n - 1 and abs(zt) >= z_entry:
                 pos = -1 if zt > 0 else 1
                 entry_idx = t
-                k = abs(beta_hold[t])
+                # Tur-134 (BULGU-134-K7): `abs(beta)` negatif-betalı çiftte (seçim |korelasyon| ile yapılır) B bacağının
+                # YÖNÜNÜ ters çeviriyordu (gerçek +%10 → %0; yatay %0 → −%10). Spread = log_a − β·log_b → bacak işaretli
+                # β ile, brüt ölçek |β| ile.
+                k = float(beta_hold[t])
                 cum = 0.0
         else:
             # Tutulan pozisyon t-1→t getirisini kazan (karar t-1'de verildi).
-            leg = (ret_a[t] - k * ret_b[t]) / (1.0 + k) if (1.0 + k) > 0 else 0.0
+            leg = (ret_a[t] - k * ret_b[t]) / (1.0 + abs(k))
             day_ret = pos * leg
             if t == entry_idx + 1:
                 day_ret -= 2.0 * cost          # açılış maliyeti ilk kazanç günü
@@ -373,6 +383,13 @@ def run_config(panel: pd.DataFrame, windows: list[tuple[int, pd.Timestamp]],
         mat = pd.concat(all_daily, axis=1, sort=True)   # tarih-sıralı (PBO satır sırası ister)
         # Portföy günlük getiri = o gün AKTİF çiftlerin eşit-ağırlık ortalaması (yoksa 0 = nakit).
         daily = mat.mean(axis=1, skipna=True)
+        # Tur-134 (BULGU-134-Y1, Gemini 6. denetim): yorum "yoksa 0 = nakit" diyordu ama pozisyonsuz günler seriden
+        # DÜŞÜYORDU; seyrek aktif-gün serisi √252 ile yıllıklanınca Sharpe 34× şişiyordu (108,9 ↔ 3,19) ve ızgara
+        # DSR'ı (dolgulu) ile konfig Sharpe'ı (dolgusuz) iki farklı ölçekte kalıyordu. Seri, koşulan işlem
+        # pencerelerinin TAM takvimine 0 ile doldurulur.
+        takvim = pd.DatetimeIndex(sorted(set().union(*[
+            panel.index[t0:t0 + trade] for t0, _ in windows]))) if windows else daily.index
+        daily = daily.reindex(takvim.union(daily.index)).fillna(0.0)
     else:
         daily = pd.Series(dtype=float)
     return {"daily": daily, "trades": trades, "cov_pairs": cov_pairs}

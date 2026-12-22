@@ -84,7 +84,8 @@ def _servis(monkeypatch, kip: str, calib=None):
                           rr_ratio=0.0, quality_score=0.0, metadata={}, reasons=[])
     svc._sig_cache["AAPL"] = {"ts": str(df.index[-1]), "sig": sig, "last_close": 99.5,
                               "e20": 100.0, "e50": 100.0, "r": 50.0, "a": 0.5,
-                              "adx_v": 20.0, "htf_dir": -1, "day_open": 99.5}
+                              "adx_v": 20.0, "htf_dir": -1, "day_open": 99.5,
+                              "_golge_islendi": True}     # Tur-131 (BULGU-131-M7): seans-açık önbellek girdisi
     return svc
 
 
@@ -298,8 +299,8 @@ def test_rapor_beraberligi_ayri_tasir():
 def test_hukum_yazi_turayi_ters_okumaz():
     """%8 beraberlikte yazı-tura `hit_rate` 0,46 verir; eski hüküm bunu INVERTED okurdu."""
     rep = pt.report(_cozulmus(460, 460, 80))
-    assert pt.verdict({"resolved": 1000, "hit_rate": 0.46})["label"] == "INVERTED"   # eski yol
-    v = pt.verdict(rep)
+    assert pt.verdict({"resolved": 1000, "hit_rate": 0.46}, days_span=30)["label"] == "INVERTED"   # eski yol
+    v = pt.verdict(rep, days_span=30)   # Tur-112: hükmün gün kapısı (pano `summary` coverage'dan geçirir)
     assert v["label"] == "NO_EDGE" and v["tie_share"] == pytest.approx(0.08)
 
 

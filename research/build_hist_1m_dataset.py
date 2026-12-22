@@ -19,8 +19,8 @@ bozmaz). `--yeniden-etiketle` var olan setin etiketini özellikleri yeniden hesa
 SINIR: bugünün takip listesi geçmişe uygulanır → survivorship (ACI DERS #1) — sonuç okunurken hesaba katılır.
 
 Kullanım (repo kökünden; barlar `ALPACA_HIST_DIR` önbelleğinde, `{SYM}_1m_split_iex.csv`):
-    python -m research.build_hist_1m_dataset --hist-dir C:\\Users\\Kagan\\nihai_hist\\alpaca_1m_iex \
-        --out C:\\Users\\Kagan\\nihai_hist\\meta_dataset_hist_1m_2y.csv --workers 8
+    python -m research.build_hist_1m_dataset --hist-dir C:\\Users\\<kullanici>\\nihai_hist\\alpaca_1m_iex \
+        --out C:\\Users\\<kullanici>\\nihai_hist\\meta_dataset_hist_1m_2y.csv --workers 8
 """
 from __future__ import annotations
 

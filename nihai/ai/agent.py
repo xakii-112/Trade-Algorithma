@@ -55,6 +55,7 @@ from nihai.console import ensure_utf8_stdout
 AGENDA_FILE = DATA_DIR / "ai_agenda.jsonl"
 DOCS_DIR = ROOT / "docs"
 _LOCK = threading.Lock()
+_PLAN_KILIDI = threading.Lock()   # Tur-130: tavan sayımı + ekleme kritik bölgesi
 
 # Kuyruğun üretebileceği TEK görev-tipi kümesi (anayasa: üretim-dosyası-yazan tip YOK).
 ALLOWED_TASK_TYPES: tuple[str, ...] = ("veri_kontrol", "lab_deney", "edge_harness", "verdikt_ozeti")
@@ -183,6 +184,10 @@ def _doc_hits(question: str, limit: int = _MAX_DOC_HITS) -> list[dict[str, str]]
     q = (question or "").strip().lower()
     if not q or not DOCS_DIR.is_dir():
         return []
+    # Tur-130 (BULGU-130-39): soru BÜTÜN olarak alt-dizge aranıyordu ("PEAD nedir?" hiçbir satırda geçmez) —
+    # `knowledge` araması için zaten kurulan anahtar-kelime bölmesi burada yoktu. Satır, sorunun anahtar
+    # kelimelerinden en az birini içeriyorsa isabettir (anahtar kelime yoksa eski tam-dizge kuralı).
+    anahtarlar = _question_tokens(q) or [q]
     hits: list[dict[str, str]] = []
     for path in sorted(DOCS_DIR.glob("*.md")):
         try:
@@ -195,7 +200,8 @@ def _doc_hits(question: str, limit: int = _MAX_DOC_HITS) -> list[dict[str, str]]
             if stripped.startswith("#"):
                 heading = stripped.lstrip("#").strip() or heading
                 continue
-            if q in stripped.lower():
+            kucuk = stripped.lower()
+            if any(a in kucuk for a in anahtarlar):
                 hits.append({"file": path.name, "heading": heading, "line": stripped[:200]})
                 if len(hits) >= limit:
                     return hits
@@ -293,7 +299,9 @@ def ask(question: str) -> dict[str, Any]:
             "doğrudan eşleşen bir kaynak bulunamadı — şablon-cevap üretilemedi."
         )
     det_text = "\n\n".join(sections) + "\n" + reasoner.CLOSING
-    final_text = _apply_llm(det_text, must_tokens)
+    # Tur-130 (BULGU-130-39): sıfır kaynak eşleşince bile LLM `must_tokens=[]` ile çağrılıyordu → halüsinasyon
+    # guardı boş küme üzerinde anlamsız, model kaynaksız cevap uydurabiliyordu. Kaynak yoksa deterministik şablon.
+    final_text = _apply_llm(det_text, must_tokens) if all_sources else det_text
     return {"answer": final_text, "sources": all_sources, "closing": reasoner.CLOSING}
 
 
@@ -400,18 +408,21 @@ def plan(goal: str, *, steps: list[str] | None = None, depth: int = 0) -> str:
                 f"bilinmeyen görev tipi: {t!r} (izinli: {ALLOWED_TASK_TYPES}) — "
                 "üretim-dosyası-yazan görev tipi YOKTUR (anayasa)"
             )
-    existing = _read_all()
-    if _today_task_count(existing) + len(task_types) > DAILY_TASK_CAP:
-        raise ValueError(f"günlük görev tavanı ({DAILY_TASK_CAP}) aşılıyor")
+    # Tur-130 (BULGU-130-28): günlük tavan kilit DIŞINDA denetleniyordu → eşzamanlı iki plan tavanı birlikte
+    # aşabilirdi. Sayım + ekleme tek kritik bölgede (_LOCK'u `_append_line` içeride alır; ayrı kilit).
+    with _PLAN_KILIDI:
+        existing = _read_all()
+        if _today_task_count(existing) + len(task_types) > DAILY_TASK_CAP:
+            raise ValueError(f"günlük görev tavanı ({DAILY_TASK_CAP}) aşılıyor")
 
-    plan_id = uuid.uuid4().hex[:12]
-    ts = _utc_now_iso()
-    for i, t in enumerate(task_types):
-        task = _AgendaTask(id=f"{plan_id}-{i}", plan_id=plan_id, goal=goal_s, task_type=t,
-                            step_index=i, depth=depth, created_at=ts)
-        _append_line({"id": task.id, "plan_id": task.plan_id, "goal": task.goal,
-                      "task_type": task.task_type, "step_index": task.step_index,
-                      "depth": task.depth, "status": task.status, "created_at": task.created_at})
+        plan_id = uuid.uuid4().hex[:12]
+        ts = _utc_now_iso()
+        for i, t in enumerate(task_types):
+            task = _AgendaTask(id=f"{plan_id}-{i}", plan_id=plan_id, goal=goal_s, task_type=t,
+                                step_index=i, depth=depth, created_at=ts)
+            _append_line({"id": task.id, "plan_id": task.plan_id, "goal": task.goal,
+                          "task_type": task.task_type, "step_index": task.step_index,
+                          "depth": task.depth, "status": task.status, "created_at": task.created_at})
     return plan_id
 
 

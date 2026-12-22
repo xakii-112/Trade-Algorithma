@@ -92,13 +92,13 @@ def test_yazma_tarafi_ayni_gun_kopyasini_yazmaz(monkeypatch):
     b = episodic.append_episode("ai_decision", **kw, ayni_gun_tekil=True)
     assert b.id == a.id                                           # yeni satır YOK, var olan döner
     episodic.append_episode("ai_decision", **{**kw, "features": {"x": 1.0, "y": 2.5}},
-                            ayni_gun_tekil=True)                  # vektör değişti → yeni anı
+                            ayni_gun_tekil=True)                  # Tur-204: aynı bar, aynı karar → VIX oynaması yeni anı DEĞİL
     monkeypatch.setattr(episodic, "_utc_now_iso", lambda: "2099-01-02T00:00:00+00:00")
     episodic.append_episode("ai_decision", **kw, ayni_gun_tekil=True)   # ertesi gün → yeni anı
     satirlar = episodic.EPISODES_FILE.read_text(encoding="utf-8").strip().splitlines()
-    assert len(satirlar) == 3
+    assert len(satirlar) == 2
     episodic.append_episode("ai_decision", **kw)                  # varsayılan: eski davranış
-    assert len(episodic.EPISODES_FILE.read_text(encoding="utf-8").strip().splitlines()) == 4
+    assert len(episodic.EPISODES_FILE.read_text(encoding="utf-8").strip().splitlines()) == 3
 
 
 def test_golge_karar_kaydi_tekilleştirmeyi_acar(monkeypatch):

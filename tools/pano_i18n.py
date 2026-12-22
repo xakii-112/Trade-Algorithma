@@ -6,7 +6,7 @@ yazılarını `nihai/web/pano_en.json` sözlüğünden çevirir. Sözlüğün an
 metnin boşlukları tekilleştirilmiş hâlidir; değişken taşıyan metinde yer tutucular `{0}`, `{1}`…
 (JS şablonundaki `${…}` ve `'…' + x + '…'` birleştirmeleri) kalıp olur.
 
-Bu araç pano kaynaklarını (web_dashboard.html, lab_dashboard.html, lab_dashboard.js) tarar, ekranda
+Bu araç pano kaynaklarını (web_dashboard.html, lab_dashboard.html, lab_dashboard.js, pano_3b.js) tarar, ekranda
 görünebilecek metinleri çıkarır ve sözlükte karşılığı OLMAYANLARI basar. Yeni bir pano metni
 ekleyen tur bunu koşar ve eksikleri `pano_en.json`a yazar.
 
@@ -17,12 +17,14 @@ Kullanım:
 Kapı: `tests/test_tur108_pano_ingilizce.py` — HTML'deki her Türkçe metin düğümü/özniteliği
 sözlükte olmalı; JS sabitlerinde kapsama oranı eşiğin altına düşmemeli.
 
-Sınır: çıkarım sezgiseldir. Arka uçtan gelen metinler (API'nin döndürdüğü gerekçe/not) ve nesne
-anahtarından üretilen başlıklar kaynak taramasıyla görülmez; onlar sözlüğe elle eklenir.
+Tur-204: `arka_uc()` web uçlarının (`nihai/web/*.py`) döndürdüğü Türkçe metinleri de tarar; bunların motorla
+çevrildiğini `tests/test_tur204_ingilizce.py` denetler. Sınır: çıkarım sezgiseldir; başka paketlerde üretilip uçtan
+geçen metinler (ör. gece özeti) ve nesne anahtarından üretilen başlıklar görülmez, sözlüğe elle eklenir.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import html
 import json
 import re
@@ -30,7 +32,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 WEB = Path(__file__).resolve().parents[1] / "nihai" / "web"
-KAYNAKLAR = ("web_dashboard.html", "lab_dashboard.html", "lab_dashboard.js")
+KAYNAKLAR = ("web_dashboard.html", "lab_dashboard.html", "lab_dashboard.js", "pano_3b.js")
 SOZLUK = WEB / "pano_en.json"
 
 _HARF = "A-Za-zÇĞİÖŞÜçğıöşüâîû"
@@ -125,6 +127,12 @@ class _JS:
         i += 1
         while i < n and s[i] != "`":
             if s[i] == "\\" and i + 1 < n:
+                # Tur-134 (BULGU-134-M9d, Gemini 6. denetim): `dizgi` \uXXXX kaçışlarını çözerken şablon dizgileri
+                # çözmüyordu → `G\u00fcnl\u00fck` "Gu00fcnlu00fck" okunup Türkçe metin TR_OZEL denetiminden kaçıyordu.
+                if s[i + 1] == "u" and re.fullmatch(r"[0-9a-fA-F]{4}", s[i + 2:i + 6]):
+                    out.append(chr(int(s[i + 2:i + 6], 16)))
+                    i += 6
+                    continue
                 out.append(_KACIS.get(s[i + 1], s[i + 1]))
                 i += 2
             elif s.startswith("${", i):
@@ -260,6 +268,41 @@ def topla(kok: Path = WEB) -> dict[str, dict]:
             for sabit, st in _JS(betik, satir).calis():
                 for p in _parcalar(sabit):
                     ekle(p, st, "js")
+    return bulunan
+
+
+# Ekrana değil geliştiriciye giden metinler: sahne şeması denetimi, katalog kaydı, komut satırı, belge/HTML kurucuları.
+_IC_ISLEV = {"sahne_dogrula", "_model", "main"}
+_GUNLUK = ("logger.", "log_", "print", "re.")
+
+
+def arka_uc(kok: Path = WEB) -> dict[str, str]:
+    """Web uçlarının Türkçe metinleri: sözlük anahtarı (f-dizgi değişkeni `{i}`) → "dosya:satır" (Tur-204)."""
+    bulunan: dict[str, str] = {}
+
+    def gez(n: ast.AST, dosya: str) -> None:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in _IC_ISLEV:
+            return
+        if isinstance(n, ast.Call) and ast.unparse(n.func).startswith(_GUNLUK):
+            return
+        if isinstance(n, ast.keyword) and n.arg in ("description", "help"):
+            return
+        if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant):
+            return                                             # belge dizgisi
+        ham = None
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            ham = n.value
+        elif isinstance(n, ast.JoinedStr):
+            ham = "".join(str(v.value) if isinstance(v, ast.Constant) else _YT for v in n.values)
+        if ham is not None and len(ham) > 1 and TR_OZEL.search(ham) and not ham.lstrip().startswith(("<", "#")):
+            bulunan.setdefault(norm(_numarala(ham)), f"{dosya}:{getattr(n, 'lineno', 0)}")
+        for c in ([v for v in n.values if not isinstance(v, ast.Constant)] if isinstance(n, ast.JoinedStr)
+                  else ast.iter_child_nodes(n)):
+            gez(c, dosya)
+
+    for y in sorted(kok.glob("*.py")):
+        if y.name != "tearsheet.py":                           # ayrı belge (pano dışında, kendi dili)
+            gez(ast.parse(y.read_text(encoding="utf-8-sig")), y.name)
     return bulunan
 
 

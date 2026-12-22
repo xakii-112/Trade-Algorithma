@@ -284,7 +284,7 @@ def test_hisse_islemleri_artimli_tazelik_ve_tam_cekim(monkeypatch):
     assert len(cagrilar) == 1
     saat[0] += 11
     x2, _ = O.hisse_islemleri("AAA", "sip", _dk(1), _dk(61), cek=cek)
-    assert cagrilar[-1] == (_dk(60) + timedelta(microseconds=1), _dk(61))   # YALNIZ yeni aralık
+    assert cagrilar[-1] == (_dk(60) - O.ARTIM_ORTUSME, _dk(61))   # yeni aralık + son 3 sn (Tur-126: geç yayımlanan)
     assert x2.t.min() >= int(_dk(1).timestamp() * 1000) and np.all(np.diff(x2.t) > 0)
     saat[0] += 11
     O.hisse_islemleri("AAA", "sip", _dk(-30), _dk(61), cek=cek)          # daha eski başlangıç → tam
@@ -383,6 +383,10 @@ def test_kripto_isi_penceresi_son_islemden_sonraki_goruntuyu_kapsar():
     """Regresyon: defter görüntüsü son işlemden SONRA alınınca ısı haritası boş kalıyordu."""
     class Kayit:
         hazir, hata, baslangic_ms, aralik_sn, isitma_dk = type("E", (), {"wait": lambda s, x: True})(), None, 0, 3.0, 60
+        genisliyor = False                                              # Tur-125 arayüzü (kapsam geriye doldurma)
+
+        def genislet(self, dakika):
+            return False
 
         def islemler(self):
             t = np.arange(0, 60_000, 1000, dtype=np.int64)
@@ -413,7 +417,7 @@ def test_uc_fail_soft_ve_dogrulama(monkeypatch):
     assert c.get("/api/orderflow", params={"symbol": "AA$PL"}).json()["ok"] is False
     assert c.get("/api/orderflow", params={"symbol": "AAPL", "bar": 7}).json()["ok"] is False
     assert c.get("/api/orderflow", params={"symbol": "AAPL", "feed": "otc"}).json()["ok"] is False
-    assert "bar" in c.get("/api/orderflow", params={"symbol": "AAPL", "minutes": 240, "bar": 15}).json()["reason"]
+    assert "bar" in c.get("/api/orderflow", params={"symbol": "AAPL", "minutes": 240, "bar": 5}).json()["reason"]
 
     def patla(*a, **k):
         raise RuntimeError("ağ yok")

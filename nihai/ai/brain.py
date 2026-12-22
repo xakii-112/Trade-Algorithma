@@ -15,6 +15,7 @@ neural model çağırandan duck-tipli gelir (is_fitted/feature_names/predict_wit
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -85,7 +86,7 @@ def _recall(features: dict | None, strategy: str) -> tuple[list[tuple[str, float
     try:
         if features:
             num = {k: float(v) for k, v in features.items()
-                   if isinstance(v, (int, float)) and v == v}
+                   if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
             for ep, dist in episodic.similar_episodes(num, k=3):
                 recalls.append((ep.summary or ep.kind, round(float(dist), 3)))
     except Exception as e:  # noqa: BLE001 — hafıza arızası düşünmeyi durdurmasın
@@ -131,17 +132,31 @@ def _neural_forecast(neural_model: Any | None,
         row = []
         for nm in names:
             v = features.get(nm)
-            row.append(float(v) if isinstance(v, (int, float)) and v == v else 0.0)
+            # Tur-130 (BULGU-130-34): `v == v` ±inf'i (ve bool'u) geçiriyordu; inf girdi OOD z'sinde 0 sayılıp ağa
+            # giriyor, NaN olasılık üretiyordu. Sonlu olmayan değer EKSİK sayılır → satır OOD kapısına inf ile gider.
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                row.append(float(v) if math.isfinite(v) else float("inf"))
+            else:
+                row.append(0.0)
         x = np.asarray([row], dtype=float)
         # Tur-92 (BULGU-92-3): gölge koşucu GÜNLÜK barın özelliklerini 1dk'da eğitilmiş modele
         # veriyordu (max|z| 21–71, eğitim q99 3,15) → doymuş p (INTC 0,05) karar posteriorunu
         # %43 ağırlıkla aşağı çekiyordu. Canlı köprüyle (`neural_shadow`) AYNI eşik kuralı ve AYNI
         # env: sayı → sabit eşik (vars. 6,0), "auto" → max(4, 1,5·q99); ≤0 → kapı kapalı.
         raw = (os.getenv("NEURAL_SHADOW_MAX_Z") or "6.0").strip().lower()
-        zq = getattr(neural_model, "train_zmax_q99", None)
+        zq_raw = getattr(neural_model, "train_zmax_q99", None)
         try:
-            esik = max(4.0, 1.5 * float(zq)) if raw == "auto" and zq else float(raw)
-        except ValueError:
+            zq = None if (zq_raw is None or isinstance(zq_raw, bool)) else float(zq_raw)
+        except (TypeError, ValueError, OverflowError):
+            zq = None
+        try:
+            if raw == "auto":
+                esik = max(4.0, 1.5 * zq) if (zq is not None and math.isfinite(zq) and zq > 0.0) else 6.0
+            else:
+                esik = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            esik = 6.0
+        if not math.isfinite(esik):
             esik = 6.0
         if esik > 0 and hasattr(neural_model, "ood_zmax"):
             zmax = float(np.asarray(neural_model.ood_zmax(x)).ravel()[0])
@@ -150,9 +165,12 @@ def _neural_forecast(neural_model: Any | None,
                 return None
         if hasattr(neural_model, "predict_with_uncertainty"):
             p_arr, s_arr = neural_model.predict_with_uncertainty(x)
-            return float(np.asarray(p_arr).ravel()[0]), float(np.asarray(s_arr).ravel()[0])
+            p_val = float(np.asarray(p_arr).ravel()[0])
+            s_val = float(np.asarray(s_arr).ravel()[0])
+            return (p_val, s_val) if (math.isfinite(p_val) and math.isfinite(s_val)) else None
         p_arr = neural_model.predict_proba(x)
-        return float(np.asarray(p_arr).ravel()[0]), 0.0
+        p_val = float(np.asarray(p_arr).ravel()[0])
+        return (p_val, 0.0) if math.isfinite(p_val) else None
     except Exception as e:  # noqa: BLE001
         logger.debug(f"[ai.brain] neural öngörü hatası: {e}")
         return None
@@ -398,12 +416,13 @@ def _demo(seed: int = 7) -> str:
     zorlanır → hiçbir dosyaya yazılmaz. Çıktı: düşünce zinciri metni (v3: öz-eleştiri
     bölümü dahil; neural model kasıtlı verilmez — demo hızlı ve torch'suz kalır, ÖNGÖR
     adımının pasifliği zayıf-halka raporunda dürüstçe görünür)."""
-    os.environ["AI_DECISION_MODE"] = "off"
+    # Tur-130 (BULGU-130-26): env'i KALICI "off" yapıyordu (geri yükleme yoktu) → thread-yerel kip.
     paths = quant_math.mc_gbm_paths(s0=100.0, mu=0.08, sigma=0.25, days=252, n_paths=1, seed=seed)
     closes = paths[0]
     feats = {"ret_5": 0.012, "rsi": 61.0, "vol_20": 0.018, "gap_pct": 0.001, "close_pos": 0.7}
-    t = think("DEMO", "event_breakout", features=feats, closes=closes, p_win=0.55,
-              side_hint="LONG")
+    with decision_mod.gecici_kip("off"):
+        t = think("DEMO", "event_breakout", features=feats, closes=closes, p_win=0.55,
+                  side_hint="LONG")
     return t.narrative
 
 

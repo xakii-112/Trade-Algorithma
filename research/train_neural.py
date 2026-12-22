@@ -194,6 +194,20 @@ def load_real_dataset(csv_path: str) -> tuple[np.ndarray, np.ndarray, list[str],
     return X, y, list(FEATURE_NAMES), purge
 
 
+def load_unlabeled_X(csv_path: str) -> tuple[np.ndarray, list[str]]:
+    """Ön-eğitim (etiketsiz) verisi: yalnız FEATURE_NAMES. Tur-134 (BULGU-134-Y2, Gemini 6. denetim): CLI yardımı
+    `--pretrain-dataset` için "etiketsiz olabilir" diyordu (`build_live_dataset.build_unlabeled` `label` yazmaz) ama
+    `load_real_dataset` `df["label"]`da KeyError ile çöküyordu."""
+    from nihai.signals.meta_features import FEATURE_NAMES, ensure_feature_columns
+    df = pd.read_csv(csv_path)
+    df, missing = ensure_feature_columns(df)
+    if missing:
+        print(f"UYARI: eski-şema ön-eğitim verisi, {len(missing)} özellik nötr-dolduruldu: {missing}")
+    df = chrono_sort(df)
+    X = df[FEATURE_NAMES].to_numpy(dtype=float)
+    return neutralize_degenerate(X, list(FEATURE_NAMES)), list(FEATURE_NAMES)
+
+
 _SIGMA_MIN = 1e-6
 
 
@@ -236,9 +250,17 @@ def excess_pseudo_returns(p: np.ndarray, y_test: np.ndarray, y_train: np.ndarray
 
     Çoğunluk sınıfı YALNIZ eğitim fold'undan hesaplanır (test etiketlerine bakılmaz → sızıntı
     yok). Beceri yoksa seri ~0 etrafındadır; trivial kuralın kendisi tam olarak 0 üretir."""
-    hits = ((np.asarray(p) >= 0.5).astype(float) == np.asarray(y_test, dtype=float)).astype(float)
-    majority = 1.0 if float(np.mean(np.asarray(y_train, dtype=float))) >= 0.5 else 0.0
-    base_hits = (np.asarray(y_test, dtype=float) == majority).astype(float)
+    p_arr = np.asarray(p, dtype=float).ravel()
+    yt = np.asarray(y_test, dtype=float).ravel()
+    ytr = np.asarray(y_train, dtype=float).ravel()
+    ytr = ytr[np.isfinite(ytr)]
+    ok = np.isfinite(p_arr) & np.isfinite(yt)
+    p_arr, yt = p_arr[ok], yt[ok]
+    if yt.size == 0 or ytr.size == 0:
+        return np.array([], dtype=float)
+    hits = ((p_arr >= 0.5).astype(float) == yt).astype(float)
+    majority = 1.0 if float(np.mean(ytr)) >= 0.5 else 0.0
+    base_hits = (yt == majority).astype(float)
     return hits - base_hits
 
 
@@ -249,19 +271,26 @@ def dsr_report(pseudo_returns: list[float], n_trials: int) -> dict:
     (<2 örnek) VEYA sıfır varyans (modelin trivial kuraldan farkı yok) → tüm alanlar None
     (çökme yok; deflated.py'nin kendi NaN sözleşmesiyle tutarlı)."""
     arr = np.asarray(pseudo_returns, dtype=float)
+    # Tur-157 (BULGU-157-O9, Gemini 9. nesil): NaN/inf sözde-getiri `std == 0` denetimini geçip `sharpe: nan` yazıyordu
+    # (RFC 8259 dışı JSON). Bozuk fold çıktısı ölçülemedi demektir.
+    if arr.size and not np.all(np.isfinite(arr)):
+        return {"n": int(arr.size), "sharpe": None, "psr": None, "dsr": None, "n_trials": int(n_trials)}
     if arr.size < 2:
         return {"n": int(arr.size), "sharpe": None, "psr": None, "dsr": None, "n_trials": int(n_trials)}
-    if float(np.std(arr)) == 0.0:
+    if float(np.std(arr)) <= 1e-12 * max(1.0, abs(float(np.mean(arr)))):
         # Sharpe = 0/0. Trivial kuralla BİREBİR aynı davranan model için doğru cevap
         # "ölçülemedi"dir — sıfır bölme NaN'ını deflated.py'ye taşımaya gerek yok.
         return {"n": int(arr.size), "sharpe": None, "psr": None, "dsr": None, "n_trials": int(n_trials)}
     m = deflated.sharpe_moments(arr)
     sr, n_obs, skew, kurt = m["sr"], m["n"], m["skew"], m["kurt"]
-    var_trials = deflated.sharpe_estimator_var(sr, n_obs, skew=skew, kurt=kurt)
+    # Tur-141 (BULGU-141-2): E[max SR]'nin V'si H0 altında (tüm denemelerde gerçek SR = 0) Sharpe tahmincisinin
+    # varyansıdır → SR = 0'da değerlendirilir (= 1/(n−1)). Tur-128 (BULGU-128-58) bunu edge_lab ve api_lab'da
+    # düzeltmişti; bu kardeş gözlenen ŜR'de değerlendirmeye devam ediyordu (çarpıklıkla yanlış PASS/FAIL).
+    var_trials = deflated.sharpe_estimator_var(0.0, n_obs, skew=skew, kurt=kurt)
     d = deflated.dsr(sr, n_obs, n_trials=max(1, int(n_trials)), var_trials=var_trials, skew=skew, kurt=kurt)
     p = deflated.psr(sr, n_obs, skew=skew, kurt=kurt)
     return {
-        "n": int(n_obs), "sharpe": round(float(sr), 4),
+        "n": int(n_obs), "sharpe": (round(float(sr), 4) if np.isfinite(float(sr)) else None),
         "psr": (round(float(p), 4) if p == p else None),      # p==p → NaN eleme (self-eşitsizlik)
         "dsr": (round(float(d), 4) if d == d else None),
         "n_trials": int(n_trials),
@@ -317,6 +346,10 @@ def run_cv(X: np.ndarray, y: np.ndarray, feature_names: list[str], *, tier: str,
         model.fit(X[tr_idx], ytr, aux=aux_tr, max_epochs=max_epochs, **kw, **progress_kw)
         p = model.predict_proba(X[te_idx])
         yte = y[te_idx]
+        if len(np.unique(yte)) < 2:
+            # Tur-134 (BULGU-134-O5c): tek-sınıflı test fold'unda `_auc` 0,500 UYDURUP ortalamaya katıyordu.
+            print(f"  fold {fi}: test fold'u tek sınıflı — AUC tanımsız, fold atlandı")
+            continue
         auc = _auc(yte, p)
         met = neural.evaluation_metrics(yte, p)
         fold_aucs.append(auc)
@@ -439,12 +472,24 @@ def main(argv: list[str] | None = None) -> int:
                     help="fit sonrası val diliminde sıcaklık ölçekleme (sıralamayı DEĞİŞTİRMEZ; "
                          "yalnız olasılıkları dürüstleştirir)")
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda", "auto"])
-    ap.add_argument("--optimizer", default="adamw", choices=["adamw", "adafactor"],
+    ap.add_argument("--optimizer", default="adamw", choices=list(neural.OPTIMIZERS),
                     help="v9 (Tur-42) BELLEK REÇETESİ: `adafactor` ikinci momenti satır×sütun "
                          "çarpanlarına ayırır ve birinci momenti hiç tutmaz → optimizatör "
                          "durumu O(n)→O(√n) (ULTRA'da ölçüldü: 6,17 GB → 0,01 GB). FARKLI bir "
                          "algoritmadır: ağırlıklar AdamW koşusuyla BİT-DENK OLMAZ, bu yüzden "
-                         "seçim model kartına ve `meta()['recipe']['optimizer']`e yazılır.")
+                         "seçim model kartına ve `meta()['recipe']['optimizer']`e yazılır. "
+                         "Tur-114: `hybrid` = matrisler Adafactor + 1-B tensörler AdamW. Düz "
+                         "`adafactor` adımı GÖRELİDİR (max(1e-3,RMS(θ))·lr): canlı 282M lr=1e-3 "
+                         "ile eğitildi ve LayerScale γ hiç açılmadı (Tur-107/114). "
+                         "`factored_momentum` = faktörlü ikinci moment + mutlak adım + bf16 "
+                         "momentum: ULTRA/MEGA/GIGA için ÖNERİLEN (ön-kayıtlı H1D; AdamW "
+                         "kalitesi, MEGA'da durum 4,06 GB ↔ AdamW 16,09 GB).")
+    ap.add_argument("--adafactor-lr", type=float, default=None,
+                    help="Tur-114: yalnız `--optimizer hybrid` ile — Adafactor grubunun göreli "
+                         "lr'si (verilmezse 1e-2, PyTorch varsayılanı).")
+    ap.add_argument("--grad-checkpoint", action="store_true",
+                    help="Tur-114: blok aktivasyonlarını geri yayılımda yeniden hesapla "
+                         "(bellek ↔ hesap takası; yalnız token tabanlı basamaklarda).")
     ap.add_argument("--amp", action="store_true",
                     help="v9 (Tur-42): ileri geçişi bf16 autocast'e al (YALNIZ CUDA'da; "
                          "ağırlıklar float32 kalır, GradScaler gerekmez). Aktivasyon "
@@ -483,6 +528,15 @@ def main(argv: list[str] | None = None) -> int:
               f"--device cpu seçildi. `--device auto --amp` ölçüldü: quant_transformer "
               f"eğitiminde 74,7× (135,2 → 1,8 sn). Sonuçlar bit-denk OLMAZ.")
 
+    # Tur-114: büyük basamakta ölçülmüş reçete dışında bir optimizatör seçildiyse SÖYLE (karar
+    # operatörün; seçim değiştirilmez — Tur-65 "kapalı düğmeyi görünür kıl" ilkesi).
+    oneri = neural.onerilen_recete(args.tier)
+    if oneri and args.optimizer != oneri["optimizer_name"]:
+        print(f"[ipucu] {args.tier} için ölçülmüş önerilen reçete `--optimizer "
+              f"{oneri['optimizer_name']}` (lr {oneri['lr']}): AdamW kalitesi, durum ≈AdamW'nin "
+              f"1/4'ü (küçük ölçekte ölçüldü; tam 2B'de 2 epokta doğrulanmadı — Tur-116 H9); "
+              f"`{args.optimizer}` seçildi.")
+
     aux: dict[str, np.ndarray] | None = None
     purge: int | None = None
     if args.dataset:
@@ -506,6 +560,12 @@ def main(argv: list[str] | None = None) -> int:
     }
     if args.batch_size:
         recipe["batch_size"] = int(args.batch_size)
+    # Tur-114: yalnız VERİLENLER iletilir (Tur-86 BULGU-86-1 deseni — `fit` varsayılanını
+    # CLI ezmesin; `adafactor_lr` düz adafactor'le verilirse `fit` ValueError verir).
+    if args.adafactor_lr is not None:
+        recipe["adafactor_lr"] = float(args.adafactor_lr)
+    if args.grad_checkpoint:
+        recipe["grad_checkpoint"] = True
     n_members = max(1, int(args.ensemble))
     print(f"tier={args.tier} | folds={args.folds} | max_epochs={args.max_epochs} | "
           f"topluluk={n_members} | reçete={ {k: v for k, v in recipe.items() if v not in (None, 'none', 0.0, False, 'cpu', 'adamw')} or 'v3 varsayılan'}")
@@ -545,14 +605,17 @@ def main(argv: list[str] | None = None) -> int:
             # Ön-eğitim ETİKET GÖRMEZ: ayrı (daha büyük, etiketsiz) bir X verilebilir.
             X_pre = X
             if args.pretrain_dataset:
-                X_pre, _, pre_names, _ = load_real_dataset(args.pretrain_dataset)
+                X_pre, pre_names = load_unlabeled_X(args.pretrain_dataset)
                 if list(pre_names) != list(feature_names):
                     print("HATA: --pretrain-dataset özellik şeması ana dataset ile uyuşmuyor.")
                     return 1
             print(f"→ maskeli ön-eğitim: n={len(X_pre)} satır | mask_ratio="
                   f"{args.pretrain_mask_ratio} | epochs={args.pretrain_epochs}")
+            pre_kw: dict[str, Any] = {"optimizer_name": args.optimizer}
+            if args.adafactor_lr is not None:
+                pre_kw["adafactor_lr"] = float(args.adafactor_lr)
             final_model.pretrain(X_pre, mask_ratio=args.pretrain_mask_ratio,
-                                 max_epochs=args.pretrain_epochs, device=args.device)
+                                 max_epochs=args.pretrain_epochs, device=args.device, **pre_kw)
             pre = (final_model.members[0] if hasattr(final_model, "members")
                    else final_model)._pretrain_info
             print(f"  rekonstrüksiyon MSE (val): {pre.get('val_recon_mse_first')} → "
@@ -561,11 +624,32 @@ def main(argv: list[str] | None = None) -> int:
             print("  NOT: rekonstrüksiyon iyileşmesi bir KENAR iddiası DEĞİLDİR (ACI DERS #5) — "
                   "yön tahmini ayrı ölçülür.")
             recipe["warm_start"] = True
+            # Tur-134 (BULGU-134-Y2): CV ön-eğitimSİZ koşulur (her fold'u ön-eğitmek ayrı bir ölçümdür); eskiden kart
+            # ön-eğitimli modelin yanına ön-eğitimsiz CV metriklerini SESSİZCE yazıyor, `warm_start` karta hiç düşmüyor
+            # ve içerik özeti ön-eğitimsiz koşuyla ÇAKIŞIYORDU. Kart artık ön-eğitimi ve CV'nin onu içermediğini taşır.
+            result["recipe"] = {**(result.get("recipe") or {}), "warm_start": True,
+                                "pretrain": {"mask_ratio": float(args.pretrain_mask_ratio),
+                                             "epochs": int(args.pretrain_epochs),
+                                             "dataset": args.pretrain_dataset or "egitim_X",
+                                             "n_rows": int(len(X_pre))},
+                                "cv_on_pretrained": False}
         progress_kw = {"progress": lambda event: progress({"fold": "final", **event})} if progress else {}
         final_model.fit(X, y, aux=aux, max_epochs=args.max_epochs, **recipe, **progress_kw)
         final_model.save(args.save)
         print(f"→ kaydedildi: {args.save}.json / {args.save}.pt "
               f"(param_count={final_model.param_count()})")
+        # Tur-114: GÖVDE AÇIK MI — Tur-107'de 13 gün sonra bulunan kusur artık kayıt anında.
+        govde = final_model.body_check(X)
+        print(f"→ gövde: {govde['kod']}" + (
+            f" (p std {govde['p_std']:.2e}, eşik {govde.get('esik')}, neden {govde.get('neden')})"
+            if govde.get("p_std") is not None else ""))
+        if govde["kod"] == "KAPALI":
+            print("  UYARI: model her girdiye ≈aynı olasılığı veriyor; MC-dropout oynaması "
+                  "bilgi DEĞİLDİR. " + (
+                      "γ başlangıçta donmuş → reçete kusuru (düz adafactor + küçük lr; "
+                      "Tur-114 §1)." if govde.get("neden") == "GAMMA_DONUK" else
+                      "γ açık ama çıktı sabit → model girdiyi yok saymayı öğrenmiş; veride "
+                      "sinyal olmayabilir (Tur-114 §7)."))
         if args.register:
             from nihai.ai import registry
             card = build_model_card(

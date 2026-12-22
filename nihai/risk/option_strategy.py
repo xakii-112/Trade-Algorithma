@@ -14,6 +14,7 @@ Strateji: hedef delta'ya en yakın, en likit, makul DTE'de strike'ı seç.
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -61,7 +62,7 @@ class OptionPick:
 
     @property
     def label(self) -> str:
-        side = "Call" if self.option_type == "c" else "Put"
+        side = "Call" if (self.option_type or "").strip().lower() == "c" else "Put"
         return f"{self.symbol} {self.expiry} {side} {self.strike:.1f}"
 
 
@@ -76,7 +77,7 @@ def _score_contract(*, target_delta: float, contract_delta: float,
     delta_dist = abs(abs(contract_delta) - target_delta)
     # delta_dist=0 → +5.0; delta_dist=0.1 → +3.0; delta_dist=0.2 → +1.0
     delta_score = max(5.0 - delta_dist * 20.0, 0.0)
-    liquidity_score = float(np.log1p(open_interest))   # OI=500 → ~6.2, OI=5000 → ~8.5
+    liquidity_score = float(np.log1p(max(float(open_interest), 0.0)))   # OI=500 → ~6.2, OI=5000 → ~8.5
     spread_penalty = spread_pct * 50.0                  # %5 makas → -2.5 puan
     return delta_score + liquidity_score - spread_penalty
 
@@ -119,13 +120,22 @@ def select_option_contract(
     if not first_chain:
         return None, ["NO_CHAIN"]
     all_expiries = first_chain.get("all_expiries", [])
-    underlying = float(first_chain.get("underlying_price") or 0)
-    if underlying <= 0 or not all_expiries:
+    try:
+        underlying = float(first_chain.get("underlying_price") or 0)
+    except (TypeError, ValueError):
+        underlying = 0.0
+    if not (math.isfinite(underlying) and underlying > 0) or not all_expiries:
         return None, ["NO_UNDERLYING_OR_EXPIRIES"]
 
-    # 2) Madde 28 — DTE penceresi filtresi
-    candidates = [(exp, days_to_expiry(exp)) for exp in all_expiries]
-    candidates = [(e, d) for e, d in candidates if dte_min <= d <= dte_max]
+    # 2) Madde 28 — DTE penceresi filtresi (Tur-161 11O-9: bozuk expiry tek başına zinciri düşürmez)
+    candidates = []
+    for exp in all_expiries:
+        try:
+            d = days_to_expiry(exp)
+        except (ValueError, TypeError):
+            continue
+        if dte_min <= d <= dte_max:
+            candidates.append((exp, d))
     if not candidates:
         return None, [f"NO_EXPIRY_IN_DTE_{dte_min}-{dte_max}"]
 
@@ -167,7 +177,7 @@ def select_option_contract(
             bid = float(row["bid"])
             ask = float(row["ask"])
             mid = float(row["mid"])
-            last = float(row.get("lastPrice") or row.get("last") or 0)
+            last = _sayi(row.get("lastPrice")) or _sayi(row.get("last"))
 
             # Hesap için kullanılacak fiyat: önce mid, yoksa last
             price_for_iv = mid if mid > 0 else last
@@ -186,13 +196,13 @@ def select_option_contract(
                 continue
 
             # Madde 27 — delta tolerans (hedef ± tolerance)
-            if abs(abs(g.delta) - target_delta) > cfg.delta_tolerance + 0.05:
-                # Tolerans + küçük buffer — tamamen uzaktakileri at
+            if abs(abs(g.delta) - target_delta) > cfg.delta_tolerance + cfg.delta_prefilter_buffer:
+                # Tolerans + ön-eleme tamponu (config'te görünür; Tur-127) — tamamen uzaktakileri at
                 continue
 
             score = _score_contract(
                 target_delta=target_delta, contract_delta=g.delta,
-                open_interest=float(row["openInterest"] or 0),
+                open_interest=_sayi(row["openInterest"]),
                 spread_pct=float(row["spread_pct"]),
             )
             if score > best_score:
@@ -200,8 +210,8 @@ def select_option_contract(
                 best = OptionPick(
                     symbol=symbol, option_type=opt_type, strike=strike, expiry=expiry,
                     bid=bid, ask=ask, mid=mid, last_price=last,
-                    open_interest=int(row["openInterest"] or 0),
-                    volume=int(row["volume"] or 0),
+                    open_interest=int(_sayi(row["openInterest"])),
+                    volume=int(_sayi(row["volume"])),
                     spread_pct=float(row["spread_pct"]),
                     greeks=g, iv=g.iv, dte=dte,
                     underlying_price=underlying,
@@ -211,7 +221,7 @@ def select_option_contract(
                         f"STRIKE_{strike:.1f}",
                         f"DELTA_{g.delta:+.2f}",
                         f"IV_{g.iv*100:.0f}%",
-                        f"OI_{int(row['openInterest'] or 0)}",
+                        f"OI_{int(_sayi(row['openInterest']))}",   # Tur-131 (M5): NaN OI çökertiyordu
                         f"SPREAD_{float(row['spread_pct'])*100:.1f}%",
                         f"SCORE_{score:.2f}",
                     ],
@@ -263,16 +273,47 @@ def get_option_premium_now(
     chain = provider.get_option_chain(symbol, expiry)
     if not chain:
         return None
-    df = chain.get("calls" if option_type == "c" else "puts")
+    df = chain.get("calls" if (option_type or "").strip().lower() == "c" else "puts")
     if df is None or df.empty:
         return None
-    match = df[np.isclose(df["strike"], strike, atol=0.01)]
+    strikes = np.asarray([_sayi_nan(v) for v in df["strike"]], dtype=float)
+    match = df[np.isclose(strikes, strike, atol=0.01, equal_nan=False)]
     if match.empty:
         return None
     row = match.iloc[0]
-    bid = float(row["bid"] or 0)
-    ask = float(row["ask"] or 0)
-    if bid > 0 and ask > 0:
+    # Tur-128 (BULGU-128-24): `float(x or 0)` NaN'ı yakalamaz (`bool(nan)` True) — `lastPrice=NaN, last=3,5`
+    # satırında "last"a hiç düşülmüyordu; ters (bid > ask) kotasyon da ortası alınıp geçiyordu.
+    # Tur-202 (BULGU-202-9): EKSİK bid (NaN/None/−1) 0 sayılıp orta fiyat ask/2'ye düşüyordu → %50 sahte düşüş, canlıda
+    # PREMIUM_STOP. Ölçülmüş 0 ile ölçülmemiş ayrılır (`_sayi_nan`); eksikse kıyas False olur ve son işleme düşülür.
+    bid, ask = _sayi_nan(row.get("bid")), _sayi(row.get("ask"))
+    # Tur-131 (BULGU-131-H1): bid = 0 (değerini yitirmiş derin OTM) GEÇERLİ bir kotasyondur; eskiden haftalar
+    # önceki `lastPrice`a düşülüyordu → PREMIUM_STOP tetiklenmiyor, değersiz opsiyon bayat fiyattan kapanıyordu.
+    # İki taraf da 0 (kotasyon yok, seans dışı) ise son işleme düşülür.
+    if ask > 0 and ask >= bid >= 0:
         return (bid + ask) / 2
-    last = float(row.get("lastPrice") or row.get("last") or 0)
-    return last if last > 0 else None
+    for alan in ("lastPrice", "last"):
+        last = _sayi(row.get(alan))
+        if last > 0:
+            return last
+    return None
+
+
+def _sayi_nan(x) -> float:
+    if isinstance(x, bool):
+        return math.nan
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return math.nan
+    return v if math.isfinite(v) else math.nan
+
+
+def _sayi(x) -> float:
+    """Sonlu pozitif sayı ya da 0.0 (NaN/None/negatif/metin → 0.0)."""
+    if isinstance(x, bool):
+        return 0.0
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if (math.isfinite(v) and v >= 0.0) else 0.0

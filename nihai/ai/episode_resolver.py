@@ -67,9 +67,9 @@ def _bars_index(df: pd.DataFrame) -> pd.DatetimeIndex | None:
         col = next((c for c in df.columns if str(c).lower() in ("date", "timestamp", "time")), None)
         if col is None:
             return None
-        idx = pd.to_datetime(df[col], errors="coerce", utc=True)
-        if not isinstance(idx, pd.DatetimeIndex):
-            return None
+        # Tur-131 (BULGU-131-B11, Gemini 4. denetim): `to_datetime(Series)` bir SERİ döndürür, DatetimeIndex değil →
+        # aşağıdaki isinstance denetimi HER ZAMAN None veriyordu (kolon desteği %100 ölü koddu).
+        idx = pd.DatetimeIndex(pd.to_datetime(df[col], errors="coerce", utc=True))
         return idx
     return idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
 
@@ -85,17 +85,65 @@ def _closes(df: pd.DataFrame) -> np.ndarray | None:
     return arr if arr.size else None
 
 
+def _seans_kapanisi_utc(gun) -> pd.Timestamp | None:
+    """NYSE seansının o günkü kapanışı (UTC, saat dilimli); seans yoksa/takvim okunamazsa None."""
+    try:
+        from nihai.data.market_calendar import NYSE
+        k = pd.Timestamp(NYSE.schedule.loc[gun.isoformat()]["close"])
+        return k.tz_localize("UTC") if k.tzinfo is None else k.tz_convert("UTC")
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _forward_return(df: pd.DataFrame, ts: datetime, horizon: int) -> tuple[float, str] | None:
     """(ileri getiri, karar-barı ISO) — ufuk dolmadıysa/veri yetmezse None.
 
-    Karar barı: ts'ten SONRA olmayan son bar. İleri fiyat: o barın `horizon` bar
-    sonrası. `horizon` bar henüz oluşmadıysa None döner (epizot bekler)."""
+    Karar barı: ts anında KAPANMIŞ son bar. İleri fiyat: o barın `horizon` bar sonrası. `horizon` bar henüz
+    oluşmadıysa None döner (epizot bekler).
+
+    Tur-130 (BULGU-130-31, Gemini 3. denetim): "ts'ten sonra BAŞLAMAYAN son bar" kuralı günlük barda İLERİ-BAKIŞTI:
+    günlük barın damgası gün başıdır (00:00 ET / 00:00 UTC) ama `close`'u 16:00 ET kapanışıdır → 10:00 ET'deki karar
+    aynı günün (6 saat SONRAKİ) kapanışını p0 aldı. Gölge koşucu kararı yalnız KAPANMIŞ günlerle verir
+    (`kapanmis_gunluk`) → p0 da o barın kapanışı olmalı. Günlükte etiket günü < karar günü (ET) ya da aynı gün ve
+    karar 16:00 ET'den sonra; gün-içinde bar başı + aralık ≤ ts. Ayrıca horizon ≤ 0 (geriye dönük "ileri" getiri)
+    reddedilir ve saat dilimsiz ts UTC sayılır (eskiden TypeError)."""
+    if isinstance(horizon, bool) or (isinstance(horizon, float) and not float(horizon).is_integer()):
+        return None
+    try:
+        hi = int(horizon)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if hi <= 0:
+        return None
     idx = _bars_index(df)
     closes = _closes(df)
     if idx is None or closes is None or len(idx) != len(closes):
         return None
-    mask = idx <= pd.Timestamp(ts)
-    if not bool(mask.any()):
+    # Tur-131 (BULGU-131-B11): NaT damgalı satır `etiket < tarih` karşılaştırmasında TypeError atıyordu → düşürülür.
+    if bool(idx.isna().any()):
+        tamam = ~np.asarray(idx.isna())
+        idx, closes = idx[tamam], closes[tamam]
+        if len(idx) == 0:
+            return None
+    t = pd.Timestamp(ts)
+    t = t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    adim = pd.Series(idx).diff().median() if len(idx) >= 2 else pd.Timedelta(days=1)
+    if pd.isna(adim) or adim >= pd.Timedelta(hours=20):
+        t_et = t.tz_convert("America/New_York")
+        etiket = np.array([d.date() for d in idx])
+        # Gemini ikinci incelemesi: sabit 16:00 yarım günde (13:00 kapanış) 14:30 kararını bir gün geri atıyordu →
+        # takvimin o günkü kapanışı (takvim yoksa 16:00).
+        kapanis = _seans_kapanisi_utc(t_et.date())
+        kapandi_bugun = (t >= kapanis) if kapanis is not None else (t_et.hour, t_et.minute) >= (16, 0)
+        mask = (etiket < t_et.date()) | ((etiket == t_et.date()) & kapandi_bugun)
+    else:
+        # Gemini ikinci incelemesi: `idx + adim` seansın son KISA barını (15:30–16:00 1h) 16:30'a kadar "açık"
+        # sayıyordu → bar sonu seans kapanışıyla sınırlı (`data_provider.bar_bitis_utc`).
+        from nihai.data.data_provider import bar_bitis_utc
+        dk = int(adim.total_seconds() // 60)
+        bitis = pd.DatetimeIndex([bar_bitis_utc(b, dk) for b in idx]).tz_localize("UTC")
+        mask = np.asarray(bitis <= t)
+    if not bool(np.asarray(mask).any()):
         return None
     i = int(np.flatnonzero(np.asarray(mask))[-1])
     j = i + horizon
@@ -122,7 +170,34 @@ def resolve_pending(horizon_bars: int = DEFAULT_HORIZON_BARS, days: int = 90,
         logger.warning(f"[ai.episode_resolver] epizotlar okunamadı: {e}")
         return out
 
-    pending = [e for e in eps if e.outcome is None and e.symbol][:max_episodes]
+    # Tur-130 (BULGU-130-31): `[:max_episodes]` hep en ESKİ 300 çözülmemiş kaydı alıyordu; verisi olmayan ya da bar
+    # penceresinin (260 gün) dışına düşmüş 300 eski epizot birikince YENİLER hiç çözülemiyordu. Pencere dışı
+    # (çözülemez) kayıtlar elenir, kalanların EN YENİLERİ alınır.
+    sinir = _utc_now() - pd.Timedelta(days=int(_LOOKBACK_BARS * 365 / 252))
+    # Gemini ikinci incelemesi: "en yeniler" seçimi, ufku henüz DOLMAMIŞ (bekleyen) 300 yeni epizot birikince olgun
+    # eskileri sonsuza dek aç bırakıyordu. Olgunlaşmamış epizot (karar + ufkun takvim karşılığı henüz geçmemiş) bar
+    # ÇEKMEDEN bekleyen sayılır; olgun olanların EN ESKİLERİ alınır. Sıralama metinle değil ayrıştırılmış UTC anıyla.
+    simdi = pd.Timestamp(_utc_now())
+    olgunluk = pd.Timedelta(days=int(horizon_bars) * 7 / 5 + 1)
+    pending_t: list[tuple[pd.Timestamp, episodic.Episode]] = []
+    olgun_degil = 0
+    for aday_ep in eps:
+        if aday_ep.outcome is not None or not aday_ep.symbol:
+            continue
+        ts_e = episodic._parse_ts(aday_ep.ts)
+        if ts_e is None:
+            continue
+        t_e = pd.Timestamp(ts_e)
+        t_e = t_e.tz_localize("UTC") if t_e.tzinfo is None else t_e.tz_convert("UTC")
+        if t_e < sinir:
+            continue
+        if simdi - t_e < olgunluk:
+            olgun_degil += 1
+            continue
+        pending_t.append((t_e, aday_ep))
+    pending_t.sort(key=lambda x: x[0])
+    pending = [e for _t, e in pending_t][:max_episodes] if max_episodes > 0 else []
+    out["bekleyen"] += olgun_degil
     out["aday"] = len(pending)
     if not pending:
         return out
@@ -135,13 +210,15 @@ def resolve_pending(horizon_bars: int = DEFAULT_HORIZON_BARS, days: int = 90,
             logger.warning(f"[ai.episode_resolver] sağlayıcı alınamadı: {e}")
             return out
 
+    from nihai.data.market_calendar import kapanmis_gunluk
     bars_cache: dict[str, pd.DataFrame | None] = {}
     rets: list[float] = []
     for ep in pending:
         sym = str(ep.symbol)
         if sym not in bars_cache:
             try:
-                bars_cache[sym] = provider.get_bars(sym, "1d", lookback_bars=_LOOKBACK_BARS)
+                # Tur-204: bugünün oluşan barı ileri fiyat (p1) olamaz — yalnız kapanmış günler.
+                bars_cache[sym] = kapanmis_gunluk(provider.get_bars(sym, "1d", lookback_bars=_LOOKBACK_BARS))
             except Exception as e:  # noqa: BLE001 — tek sembol hatası koşuyu düşürmemeli
                 logger.debug(f"[ai.episode_resolver] {sym} bar çekimi hata: {e}")
                 bars_cache[sym] = None
@@ -197,12 +274,20 @@ def outcome_report(days: int = 90) -> dict:
         return {"n": 0}
     # `Episode.outcome` tipi `dict | None` — mypy daraltması için önce dict listesine geç.
     resolved: list[dict] = [e.outcome for e in eps if isinstance(e.outcome, dict)]
-    sided: list[dict] = [o for o in resolved if isinstance(o.get("win"), bool)]
+    # Tur-204 (BULGU-204-18): aynı (sembol, etiketler, karar barı) tek gözlemdir; saatlik kopyalar isabeti ağırlıklıyordu.
+    benzersiz: dict[tuple, dict] = {}
+    for ep in eps:
+        if isinstance(ep.outcome, dict):
+            bar = ep.outcome.get("decision_bar")
+            benzersiz.setdefault((ep.symbol, tuple(ep.tags), bar) if bar else (ep.id,), ep.outcome)
+    tekil = list(benzersiz.values())
+    sided: list[dict] = [o for o in tekil if isinstance(o.get("win"), bool)]
     wins = sum(1 for o in sided if bool(o["win"]))
-    rets = [float(o["fwd_ret_pct"]) for o in resolved if o.get("fwd_ret_pct") is not None]
+    rets = [float(o["fwd_ret_pct"]) for o in tekil if o.get("fwd_ret_pct") is not None]
     return {
         "n_epizot": len(eps),
         "n_cozulmus": len(resolved),
+        "n_tekil": len(tekil),
         "n_tarafli": len(sided),
         "isabet": round(wins / len(sided), 4) if sided else None,
         "ort_ileri_getiri_pct": round(float(np.mean(rets)), 4) if rets else None,

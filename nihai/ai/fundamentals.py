@@ -67,13 +67,27 @@ def _bol(pay: float | None, payda: float | None) -> float | None:
     return oran if math.isfinite(oran) else None
 
 
+def _gecerli_mcap(mc: float | None) -> float | None:
+    """Tur-131 (BULGU-131-O6): piyasa değeri yalnız sonlu-POZİTİFse ölçümdür (negatif/sonsuz → None)."""
+    if mc is None:
+        return None
+    try:
+        v = float(mc)
+    except (TypeError, ValueError):
+        return None
+    return v if (math.isfinite(v) and v > 0.0) else None
+
+
 def _ort(a: float | None, b: float | None) -> float | None:
     """İki dönemin ortalaması; biri yoksa VAR OLAN döner (tek dönemlik ortalama)."""
     if a is None:
         return b
     if b is None:
         return a
-    return (a + b) / 2.0
+    # Tur-166 (12Y-13): `(a + b) / 2` iki büyük sonlu girdide (±1e308) toplamda taşıp ±inf
+    # veriyordu → önce yarıla, sonuç yine sonlu değilse ölçüm yok.
+    val = a / 2.0 + b / 2.0
+    return val if math.isfinite(val) else None
 
 
 def piotroski_f_score(cari: dict, onceki: dict) -> dict:
@@ -85,7 +99,9 @@ def piotroski_f_score(cari: dict, onceki: dict) -> dict:
 
     Ölçülemeyen sinyal 0 SAYILMAZ, ELENİR: `f_score`/`n_sinyal` birlikte okunur.
     """
-    va_c, va_o = _f(cari, "varliklar"), _f(onceki, "varliklar")
+    va_c_raw, va_o_raw = _f(cari, "varliklar"), _f(onceki, "varliklar")
+    va_c = va_c_raw if (va_c_raw is not None and va_c_raw > 0.0) else None
+    va_o = va_o_raw if (va_o_raw is not None and va_o_raw > 0.0) else None
     ni_c, ni_o = _f(cari, "net_kar"), _f(onceki, "net_kar")
     cfo_c = _f(cari, "faaliyet_nakit")
     roa_c, roa_o = _bol(ni_c, va_c), _bol(ni_o, va_o)
@@ -124,6 +140,10 @@ def piotroski_f_score(cari: dict, onceki: dict) -> dict:
         "sinyaller": sinyaller,
         "eksik": sorted(k for k, v in sinyaller.items() if v is None),
         "roa": roa_c,
+        # Tur-158: Piotroski (2000) ROA/CFO/devir hızını DÖNEM BAŞI, kaldıracı ORTALAMA varlıkla ölçeklendirir; iki
+        # dönemlik girdide dönem başı varlığı yalnız cari yıl için bilinir → burada her yıl kendi DÖNEM SONU varlığıyla
+        # ölçeklenir (sözleşme 2: varyant söylenir). ΔROA/Δdevir işaretleri büyük varlık değişiminde ayrışabilir.
+        "varyant": "donem_sonu_varlik",
     }
 
 
@@ -142,15 +162,21 @@ def altman_z_score(cari: dict, *, market_cap: float | None = None) -> dict:
     `market_cap` verilirse KLASİK Z (X4 = piyasa değeri / toplam yükümlülük), yoksa
     Z' (X4 = DEFTER özkaynağı / toplam yükümlülük). Eşikler farklıdır ve `varyant`
     alanı hangisinin koştuğunu söyler: klasik Z'de güvenli >2,99 / gri 1,81-2,99 /
-    tehlike <1,81; Z''de güvenli >2,90 / gri 1,23-2,90 / tehlike <1,23.
+    tehlike <1,81; Z'de güvenli >2,90 / gri 1,23-2,90 / tehlike <1,23.
     """
     ta = _f(cari, "varliklar")
+    # Tur-166 (12Y-13): negatif/sıfır toplam varlıkta X1/X2/X3/X5'in işaretleri ters döner ve negatif bilanço sahte
+    # "GUVENLI" üretebilirdi → payda ölçülmemiş sayılır (parçalar None + `eksik`).
+    if ta is not None and ta <= 0.0:
+        ta = None
     x1 = _bol(_fark(_f(cari, "donen_varliklar"), _f(cari, "kisa_vadeli_yukumluluk")), ta)
     x2 = _bol(_f(cari, "dagitilmamis_kar"), ta)
     x3 = _bol(_ebit(cari), ta)
-    yuk = _f(cari, "yukumlulukler")
+    yuk, yuk_kaynagi = _yukumluluk(cari)
     klasik = market_cap is not None
-    x4 = _bol(market_cap if klasik else _f(cari, "ozkaynak"), yuk)
+    # Tur-131 (BULGU-131-O6): negatif/sonsuz piyasa değeri kabul ediliyordu (anlamsız X4). Varyant yine klasik kalır;
+    # geçersiz değer X4'ü ölçülmemiş yapar (z None + `eksik`).
+    x4 = _bol(_gecerli_mcap(market_cap) if klasik else _f(cari, "ozkaynak"), yuk)
     x5 = _bol(_f(cari, "hasilat"), ta)
 
     parcalar = {"x1_isletme_sermayesi": x1, "x2_dagitilmamis_kar": x2,
@@ -161,6 +187,8 @@ def altman_z_score(cari: dict, *, market_cap: float | None = None) -> dict:
     if not eksik:                      # `eksik` boşsa parçaların HEPSİ float'tur
         z = sum(k * float(v) for k, v in zip(kats, parcalar.values(), strict=True)
                 if v is not None)
+        if not math.isfinite(z):
+            z = None
     if z is None:
         bolge = None
     elif klasik:
@@ -168,7 +196,29 @@ def altman_z_score(cari: dict, *, market_cap: float | None = None) -> dict:
     else:
         bolge = "GUVENLI" if z > 2.90 else ("GRI" if z >= 1.23 else "TEHLIKE")
     return {"z": z, "varyant": "klasik_1968" if klasik else "ozel_1983",
-            "bolge": bolge, "parcalar": parcalar, "eksik": eksik}
+            "bolge": bolge, "parcalar": parcalar, "eksik": eksik, "yukumluluk_kaynagi": yuk_kaynagi}
+
+
+def _yukumluluk(d: dict) -> tuple[float | None, str | None]:
+    """Toplam yükümlülük ve KAYNAĞI. Raporlanmışsa o; yoksa muhasebe özdeşliğinden varlık − özkaynak (Tur-164).
+
+    Ölçüldü (2026-12-07, 500 S&P şirketinin son 10-K'sı): `Liabilities` etiketi 141 şirkette yok → Altman Z ölçülemiyordu.
+    Etiketi raporlayan 359 şirkette (rapor − (varlık − özkaynak))/varlık: medyan 0, |hata| < %1 olan %79, < %5 olan %94; en
+    kötü −%35,6. Sapma azınlık payı/geçici (mezzanine) özkaynaktan gelir ve türetilen değer YÜKSEK çıkar → X4 küçülür, Z
+    ihtiyatlı yönde iner. Kaynak çıktıda SÖYLENİR (sözleşme 2). Beneish LVGI iki yılı oranladığı için bu türetmeyi KULLANMAZ
+    (bir yıl raporlanan, öbürü türetilen tanım karışırdı)."""
+    yuk = _f(d, "yukumlulukler")
+    if yuk is not None:
+        # Tur-166 (12Y-13): raporlanan yükümlülük sıfır/negatifse X4'ün işareti anlamsızlaşır (−ozkaynak/−yük
+        # sahte pozitif oran). Raporlanmış ama geçersiz değer TÜRETİME DÜŞMEZ — rapor varken özdeşlikle üzerine
+        # yazmak, şirketin beyanını sessizce değiştirmek olurdu → ölçülmez.
+        return (yuk, "raporlanan") if yuk > 0.0 else (None, None)
+    va, oz = _f(d, "varliklar"), _f(d, "ozkaynak")
+    # Tur-166 (12Y-13): pozitif olmayan toplam varlıktan türetilen "yükümlülük" muhasebe özdeşliği değildir.
+    if va is None or oz is None or va <= 0.0:
+        return None, None
+    turev = va - oz
+    return (turev, "turetilmis_varlik_eksi_ozkaynak") if (math.isfinite(turev) and turev > 0.0) else (None, None)
 
 
 def _fark(a: float | None, b: float | None) -> float | None:
@@ -176,12 +226,20 @@ def _fark(a: float | None, b: float | None) -> float | None:
 
 
 def _ebit(d: dict) -> float | None:
-    """FVÖK: faaliyet kârı varsa o; yoksa vergi öncesi kâr + faiz gideri."""
+    """FVÖK: faaliyet kârı varsa o; yoksa vergi öncesi kâr + faiz GİDERİ, o da yoksa vergi öncesi kâr − NET faiz
+    GELİRİ. Tur-158: (BULGU-158-1) net faiz geliri gider gibi EKLENİYORDU (işaret ters); (BULGU-158-2) faiz hiç
+    raporlanmamışsa 0 sayılıyordu (FVÖK = VÖK, sözleşme 1'in ihlali; ölçüldü: 500 şirketin 36'sı) → artık None."""
     fk = _f(d, "faaliyet_kari")
     if fk is not None:
         return fk
-    vok, faiz = _f(d, "vergi_oncesi_kar"), _f(d, "faiz_gideri")
-    return None if vok is None else vok + (faiz or 0.0)
+    vok = _f(d, "vergi_oncesi_kar")
+    if vok is None:
+        return None
+    faiz = _f(d, "faiz_gideri")
+    if faiz is not None:
+        return vok + faiz
+    net = _f(d, "net_faiz_geliri")
+    return None if net is None else vok - net
 
 
 def beneish_m_score(cari: dict, onceki: dict) -> dict:
@@ -216,8 +274,13 @@ def beneish_m_score(cari: dict, onceki: dict) -> dict:
     if not eksik:                      # sekiz endeksin HEPSİ ölçüldüyse
         m = BENEISH_SABIT + sum(BENEISH_KATSAYI[k] * float(v)
                                 for k, v in e.items() if v is not None)
+        if not math.isfinite(m):
+            m = None
     return {"m_score": m, "endeksler": e, "eksik": eksik,
-            "esik": -1.78, "bayrak": (None if m is None else m > -1.78)}
+            "esik": -1.78, "bayrak": (None if m is None else m > -1.78),
+            # Tur-158: Beneish LVGI'nin payı (kısa vadeli yükümlülük + uzun vadeli borç)'tur; burada TOPLAM yükümlülük
+            # (ertelenmiş vergi/emeklilik dahil) kullanılır — varyant söylenir (sözleşme 2).
+            "varyant": "lvgi_toplam_yukumluluk"}
 
 
 def _oran_orani(a1: float | None, b1: float | None,
@@ -360,6 +423,8 @@ def dupont(cari: dict, onceki: dict | None = None) -> dict:
     roe = _bol(ni, ort_oz)
     carpim = (None if (marj is None or devir is None or kald is None)
               else marj * devir * kald)
+    if carpim is not None and not math.isfinite(carpim):
+        carpim = None
     tutarli = (None if (carpim is None or roe is None)
                else abs(carpim - roe) <= 1e-9 * max(1.0, abs(roe)))
     return {"roe": roe, "net_marj": marj, "varlik_devri": devir, "kaldirac": kald,
@@ -384,8 +449,10 @@ def cash_conversion_cycle(cari: dict, onceki: dict | None = None,
     dso = _bol(ort("alacak"), hs)
     dio = _bol(ort("stok"), sm)
     dpo = _bol(ort("borc_satici"), sm)
-    dso, dio, dpo = (None if v is None else v * gun for v in (dso, dio, dpo))
+    dso, dio, dpo = (None if (v is None or not math.isfinite(v * gun)) else v * gun for v in (dso, dio, dpo))
     ccc = (None if (dso is None or dio is None or dpo is None) else dso + dio - dpo)
+    if ccc is not None and not math.isfinite(ccc):
+        ccc = None
     return {"ccc_gun": ccc, "dso": dso, "dio": dio, "dpo": dpo,
             "eksik": [k for k, v in (("dso", dso), ("dio", dio), ("dpo", dpo))
                       if v is None]}
@@ -428,10 +495,19 @@ def rd_intensity(cari: dict, *, yil: int = 5) -> dict:
     özkaynağa oranı. Bu bir düzeltilmiş ROE İDDİASI DEĞİLDİR.
     """
     arge, hs = _f(cari, "arge"), _f(cari, "hasilat")
+    y_val: float | None = None
+    if not isinstance(yil, bool):
+        try:
+            cand_y = float(yil)
+            if math.isfinite(cand_y) and cand_y >= 1.0:
+                y_val = cand_y
+        except (TypeError, ValueError, OverflowError):
+            y_val = None
     return {"arge": arge, "arge_hasilat": _bol(arge, hs),
             "arge_ozkaynak": _bol(arge, _f(cari, "ozkaynak")),
             "yayma_yili": yil,
-            "yillik_itfa_vekili": (None if arge is None else arge / yil)}
+            # Tur-131 (BULGU-131-O6): yil=0 ZeroDivisionError atıyordu; bool/inf/str → None (Tur-186 14Y-17)
+            "yillik_itfa_vekili": (None if (arge is None or y_val is None) else _bol(arge, y_val))}
 
 
 def net_cash_runway(cari: dict, onceki: dict | None = None) -> dict:
@@ -442,17 +518,26 @@ def net_cash_runway(cari: dict, onceki: dict | None = None) -> dict:
     göstermek, ölçümü sessizce uydurmaktır.
     """
     nakit = _f(cari, "nakit")
-    borc = _f(cari, "uzun_vadeli_borc") or 0.0
+    borc = _f(cari, "uzun_vadeli_borc")
     cfo = _f(cari, "faaliyet_nakit")
-    capex = _f(cari, "capex") or 0.0
-    serbest = None if cfo is None else cfo - capex
-    net_nakit = None if nakit is None else nakit - borc
+    capex = _f(cari, "capex")
+    # Tur-158 (BULGU-158-2): eksik borç/capex 0 sayılıyordu → net nakit brüte, serbest nakit faaliyet nakdine eşit
+    # çıkıyordu (500 S&P şirketinin 150'sinde borç, 75'inde capex etiketi yok). Eksik kalem artık sonucu ölçülmemiş yapar.
+    serbest = None if (cfo is None or capex is None) else (cfo - capex if math.isfinite(cfo - capex) else None)
+    net_nakit = None if (nakit is None or borc is None) else (nakit - borc if math.isfinite(nakit - borc) else None)
     yakim_yok = None if serbest is None else serbest >= 0
     ay = (None if (net_nakit is None or serbest is None or serbest >= 0)
-          else 12.0 * net_nakit / abs(serbest))
-    return {"ay": ay, "net_nakit": net_nakit, "serbest_nakit_akisi": serbest,
-            "yakim_yok": yakim_yok,
-            "onceki_donem_nakit": (_f(onceki, "nakit") if onceki else None)}
+          else _bol(12.0 * net_nakit, abs(serbest)))
+    # Tur-127 (BULGU-127-29): net ömür (Madde 179 tanımı) net borçlu şirkette NEGATİF ay verir — kasasında
+    # bol nakit olan kaldıraçlı biyotek "−48 ay" görünüyordu. Uzun vadeli borç yakım ufkunda vadesi gelen bir
+    # çıkış değildir; piyasa konvansiyonu BRÜT ömürdür (nakit / yakım). İkisi de raporlanır, okur karar verir.
+    brut_ay = (None if (nakit is None or serbest is None or serbest >= 0)
+               else _bol(12.0 * nakit, abs(serbest)))
+    return {"ay": ay, "brut_ay": brut_ay, "net_nakit": net_nakit, "serbest_nakit_akisi": serbest,
+            "yakim_yok": yakim_yok, "net_borclu": (None if net_nakit is None else net_nakit < 0),
+            "onceki_donem_nakit": (_f(onceki, "nakit") if onceki else None),
+            "eksik": [k for k, v in (("nakit", nakit), ("uzun_vadeli_borc", borc), ("faaliyet_nakit", cfo),
+                                     ("capex", capex)) if v is None]}
 
 
 def shareholder_yield(cari: dict, *, market_cap: float | None = None) -> dict:
@@ -461,15 +546,20 @@ def shareholder_yield(cari: dict, *, market_cap: float | None = None) -> dict:
     `market_cap` yoksa tutarlar ham dolar olarak döner ve `getiri` None olur —
     özkaynak defter değerini piyasa değeri yerine koymak farklı bir orandır.
     """
-    tem = _f(cari, "temettu") or 0.0
-    geri = _f(cari, "geri_alim") or 0.0
-    ihrac = _f(cari, "hisse_ihraci") or 0.0
-    net = tem + geri - ihrac
-    return {"getiri": _bol(net, market_cap), "net_dagitim": net,
-            "temettu": _f(cari, "temettu"), "geri_alim": _f(cari, "geri_alim"),
-            "ihrac": _f(cari, "hisse_ihraci"),
-            "temettu_getirisi": _bol(tem, market_cap),
-            "geri_alim_getirisi": _bol(geri, market_cap)}
+    ham = (_f(cari, "temettu"), _f(cari, "geri_alim"), _f(cari, "hisse_ihraci"))
+    mc = _gecerli_mcap(market_cap)
+    if all(v is None for v in ham):
+        # Tur-131 (BULGU-131-O6, Gemini 4. denetim): boş sözlükte 0,0 getiri UYDURULUYORDU ("dağıtım yok" ≠ "ölçülmedi").
+        return {"getiri": None, "net_dagitim": None, "temettu": None, "geri_alim": None, "ihrac": None,
+                "temettu_getirisi": None, "geri_alim_getirisi": None}
+    tem, geri, ihrac = (v if (v is not None and math.isfinite(v)) else 0.0 for v in ham)
+    net: float | None = tem + geri - ihrac
+    if net is not None and not math.isfinite(net):
+        net = None
+    return {"getiri": _bol(net, mc), "net_dagitim": net,
+            "temettu": ham[0], "geri_alim": ham[1], "ihrac": ham[2],
+            "temettu_getirisi": _bol(ham[0], mc),
+            "geri_alim_getirisi": _bol(ham[1], mc)}
 
 
 def fcf_vs_dividend(cari: dict, *, market_cap: float | None = None) -> dict:
@@ -479,12 +569,15 @@ def fcf_vs_dividend(cari: dict, *, market_cap: float | None = None) -> dict:
     bilançodan/borçtan ödendiğini söyler.
     """
     cfo, capex = _f(cari, "faaliyet_nakit"), _f(cari, "capex")
-    fcf = None if cfo is None else cfo - (capex or 0.0)
+    # Tur-158: (BULGU-158-2) eksik capex 0 sayılıp FCF = CFO yazılıyordu (500 şirketin 75'i); (BULGU-158-3, Tur-131
+    # BULGU-131-O6 kardeşi) piyasa değeri doğrulanmıyordu → `market_cap=inf` getiriyi 0,0 UYDURUYORDU.
+    fcf = None if (cfo is None or capex is None) else cfo - capex
     tem = _f(cari, "temettu")
-    return {"fcf": fcf, "fcf_getirisi": _bol(fcf, market_cap),
-            "temettu_getirisi": _bol(tem, market_cap),
+    mc = _gecerli_mcap(market_cap)
+    return {"fcf": fcf, "fcf_getirisi": _bol(fcf, mc),
+            "temettu_getirisi": _bol(tem, mc),
             "karsilama": _bol(fcf, tem),
-            "eksik": [k for k, v in (("faaliyet_nakit", cfo), ("temettu", tem))
+            "eksik": [k for k, v in (("faaliyet_nakit", cfo), ("capex", capex), ("temettu", tem))
                       if v is None]}
 
 
@@ -497,11 +590,17 @@ def lease_burden(cari: dict) -> dict:
     """
     kira = _f(cari, "kiralama_yukumlulugu")
     borc = _f(cari, "uzun_vadeli_borc")
-    toplam = (None if (kira is None and borc is None)
-              else (kira or 0.0) + (borc or 0.0))
+    # Tur-158 (BULGU-158-2): bir bacak eksikken toplam diğerine eşitleniyordu → borç etiketi olmayan şirkette kiralama
+    # "borcun %100'ü" görünüyordu (500 S&P şirketinin 143'ü). Pay iki bacak da ölçülünce tanımlıdır.
+    toplam = None if (kira is None or borc is None) else kira + borc
+    if toplam is not None and not math.isfinite(toplam):
+        olcek = max(abs(kira), abs(borc))   # type: ignore[arg-type]
+        borc_payi = _bol(kira / olcek, kira / olcek + borc / olcek) if olcek > 0 else None   # type: ignore[operator]
+    else:
+        borc_payi = _bol(kira, toplam)
     return {"kiralama_yukumlulugu": kira, "uzun_vadeli_borc": borc,
             "kiralama_varlik_orani": _bol(kira, _f(cari, "varliklar")),
-            "kiralama_borc_payi": _bol(kira, toplam),
+            "kiralama_borc_payi": borc_payi,
             "rejim": "ASC842_bilanco_ici"}
 
 
@@ -514,11 +613,20 @@ def earnings_yield(cari: dict, *, market_cap: float | None = None,
     bölmelidir. Birim karışırsa prim 100 kat yanlış çıkar ve HATA VERMEZ.
     """
     ni = _f(cari, "net_kar")
-    ep = _bol(ni, market_cap)
+    ep = _bol(ni, _gecerli_mcap(market_cap))     # Tur-158 (BULGU-158-3): Tur-131 doğrulamasının kardeşi
+    rf_val = None
+    if reel_faiz is not None:
+        try:
+            cand = float(reel_faiz)
+            rf_val = cand if math.isfinite(cand) else None
+        except (TypeError, ValueError):
+            rf_val = None
+    risk_primi = None if (ep is None or rf_val is None) else ep - rf_val
+    if risk_primi is not None and not math.isfinite(risk_primi):
+        risk_primi = None
     return {"kazanc_getirisi": ep, "net_kar": ni, "market_cap": market_cap,
-            "reel_faiz": reel_faiz,
-            "risk_primi": (None if (ep is None or reel_faiz is None)
-                           else ep - reel_faiz)}
+            "reel_faiz": rf_val,
+            "risk_primi": risk_primi}
 
 
 def rapor(cari: dict, onceki: dict, *, market_cap: float | None = None,

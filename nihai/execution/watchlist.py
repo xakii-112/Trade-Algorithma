@@ -20,7 +20,9 @@ Dosya şeması:
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import threading
 from contextlib import contextmanager
 from datetime import datetime
@@ -31,6 +33,7 @@ from nihai.atomic_io import atomic_write_text
 from nihai.config import WATCHLIST, WATCHLIST_FILE
 
 _lock = threading.RLock()
+_yerel = threading.local()     # Tur-130: aynı thread'in iç içe işlem derinliği (dosya kilidi yeniden alınmaz)
 _state: dict | None = None
 _stamp: tuple | None = None
 
@@ -45,8 +48,20 @@ def _file_stamp() -> tuple:
 
 @contextmanager
 def _transaction():
-    """Web, Telegram ve ayrı tarayıcı süreçlerinin pin/block yazıları kaybolmasın."""
+    """Web, Telegram ve ayrı tarayıcı süreçlerinin pin/block yazıları kaybolmasın.
+
+    Tur-130 (BULGU-130-59, Gemini 3. denetim): `_lock` yeniden girişli (RLock) ama her girişte YENİ bir dosya tanıtıcısı
+    açılıp `msvcrt.locking(LK_LOCK)` çağrılıyordu → aynı thread'deki iç içe çağrı kendi kilidini bekleyip 10 sn sonra
+    `OSError [Errno 36] Resource deadlock avoided` atıyordu. İç içe girişte dosya kilidi zaten tutulduğundan yeniden
+    alınmaz (thread-yerel derinlik)."""
     with _lock:
+        if getattr(_yerel, "derinlik", 0) > 0:
+            _yerel.derinlik += 1
+            try:
+                yield
+            finally:
+                _yerel.derinlik -= 1
+            return
         WATCHLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
         with WATCHLIST_FILE.with_suffix(".lock").open("a+b") as handle:
             if os.name == "nt":
@@ -56,9 +71,11 @@ def _transaction():
             else:
                 import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            _yerel.derinlik = 1
             try:
                 yield
             finally:
+                _yerel.derinlik = 0
                 if os.name == "nt":
                     handle.seek(0)
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
@@ -163,7 +180,9 @@ def risk_mult(symbol: str) -> float:
     with _transaction():
         m = _load().get("meta", {}).get(symbol.strip().upper(), {})
         v = m.get("risk_mult")
-        return float(v) if isinstance(v, (int, float)) and v > 0 else 1.0
+        # Tur-130 (BULGU-130-59): `inf > 0` True → sonsuz risk çarpanı dönüyordu; bool da sayı sayılıyordu.
+        return (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+                else 1.0)
 
 
 def replace(symbols: list[str], *, meta_by_sym: dict | None = None,
@@ -181,6 +200,11 @@ def replace(symbols: list[str], *, meta_by_sym: dict | None = None,
         old_meta = st.get("meta", {})
         pins = [s.strip().upper() for s in st.get("pins", [])]
         blocks = {s.strip().upper() for s in st.get("blocks", [])}
+        # Tur-134 (BULGU-134-H2, Gemini 6. denetim): `focused_n` GİRDİ listesinin ilk N'idir; ama pin'ler başa eklenip
+        # engelliler çıkarıldıktan sonra `partition` çıktının ilk N'ini alıyordu → 3 pin kazananları geniş katmana
+        # itiyor, engelli bir kazanan ELENMİŞ (`rest`) bir sembolü odak katmanına çekiyordu. Odak = pin'ler + girdinin
+        # ilk N'inden listeye GİREN semboller; sınır çıktı üzerinde sayılır.
+        odak_girdi = ({s.strip().upper() for s in symbols[:focused_n]} if focused_n is not None else set())
         new_syms, new_meta = [], {}
         # Önce pinler (manuel, her zaman dahil), sonra otomatikler (bloklananlar hariç)
         for s in [*pins, *symbols]:
@@ -188,21 +212,25 @@ def replace(symbols: list[str], *, meta_by_sym: dict | None = None,
             if not s or s in new_meta or s in blocks:
                 continue
             prev = old_meta.get(s, {})
+            # Tur-203 (BULGU-203-3): bu taramada ÖLÇÜLMEYEN sembol eski taramanın skorunu/risk çarpanını yeni tarama
+            # sonucu gibi taşıyordu (canlı dosyada 30'luk taramadan 160 skorlu sembol).
+            tasinan = prev if meta_by_sym is None else {}
             m = (meta_by_sym or {}).get(s, {})
             is_pin = s in pins
             new_meta[s] = {
-                "score": m.get("score", prev.get("score")),
-                "metric": m.get("metric", prev.get("metric")),
+                "score": m.get("score", tasinan.get("score")),
+                "metric": m.get("metric", tasinan.get("metric")),
                 "added": prev.get("added", _now_iso()),  # ilk eklenmeyi koru
                 "source": "manual" if is_pin else source,
                 # A5 — güven-bazlı risk çarpanı (boyutlamada uygulanır; default 1.0)
-                "risk_mult": m.get("risk_mult", prev.get("risk_mult", 1.0)),
+                "risk_mult": m.get("risk_mult", tasinan.get("risk_mult", 1.0)),
             }
             new_syms.append(s)
         st["symbols"] = new_syms
         st["meta"] = new_meta
         if focused_n is not None:
-            st["focused_n"] = focused_n
+            pin_k = set(pins)
+            st["focused_n"] = sum(1 for s in new_syms if s in pin_k or s in odak_girdi)
         st["updated"] = _now_iso()
         if mark_scan:
             st["last_scan"] = _now_iso()
@@ -222,6 +250,9 @@ def blocks() -> list[str]:
         return list(_load().get("blocks", []))
 
 
+_SEMBOL_RE = re.compile(r"[A-Z^][A-Z0-9.^-]{0,14}")
+
+
 def add(symbol: str, *, score: float | None = None, metric: str | None = None,
         source: str = "manual", pin: bool = False) -> bool:
     """
@@ -229,11 +260,18 @@ def add(symbol: str, *, score: float | None = None, metric: str | None = None,
     varsa engel listesinden çıkarılır. Hiçbir şey değişmediyse False döner.
     """
     symbol = symbol.strip().upper()
-    if not symbol:
+    # Tur-134 (BULGU-134-K2, Gemini 6. denetim): karakter kümesi kısıtlanmıyordu; sembol pano HTML'ine ve satır-içi
+    # onclick'e girdiğinden `'); …` içeren bir giriş kalıcı DOM XSS taşıyıcısıydı. Yalnız sembol karakterleri.
+    if not _SEMBOL_RE.fullmatch(symbol):
         return False
     with _transaction():
         st = _load()
         changed = False
+        # Tur-155 (BULGU-155-1, Tur-134 BULGU-134-H2 kardeşi): pin sembolü listenin BAŞINA koyar; `focused_n` sabit
+        # kalınca odak katmanının son (taramanın seçtiği) sembolü sessizce geniş katmana düşüyordu. Odağa YENİ giren
+        # pin sınırı bir büyütür (`replace` de pin'leri odakta sayar).
+        fn_ham = st.get("focused_n")
+        fn: int | None = fn_ham if (type(fn_ham) is int and fn_ham >= 0) else None
         if pin and symbol not in st["pins"]:
             st["pins"].append(symbol)
             changed = True
@@ -242,10 +280,30 @@ def add(symbol: str, *, score: float | None = None, metric: str | None = None,
             changed = True
         if symbol not in st["symbols"]:
             st["symbols"].insert(0 if pin else len(st["symbols"]), symbol)
+            if pin and fn is not None:
+                st["focused_n"] = fn + 1
             st["meta"][symbol] = {"score": score, "metric": metric,
                                   "added": _now_iso(),
                                   "source": "manual" if pin else source}
             changed = True
+        elif pin:
+            # Tur-130 (BULGU-130-59): listede ZATEN olan sembol sabitlenince başa (odak katmanı) taşınmıyor ve kaynağı
+            # "auto" kalıyordu → yeni eklenenle aynı sözleşme.
+            eski_sira = st["symbols"].index(symbol)
+            if eski_sira != 0:
+                st["symbols"].remove(symbol)
+                st["symbols"].insert(0, symbol)
+                changed = True
+            # Tur-156 (BULGU-156-2, Tur-155 kardeşi): sınır artışı TAŞIMAYA bağlıydı → `focused_n=0` iken listenin ZATEN
+            # başındaki sembol pinlenince taşıma dalı atlanıyor ve pin geniş katmanda kalıyordu. Ölçüt taşıma değil
+            # sembolün ODAK katmanının dışından gelmesidir.
+            if fn is not None and eski_sira >= fn:          # geniş katmandan odağa girdi
+                st["focused_n"] = fn + 1
+                changed = True
+            meta = st["meta"].setdefault(symbol, {})
+            if meta.get("source") != "manual":
+                meta["source"] = "manual"
+                changed = True
         if changed:
             st["updated"] = _now_iso()
             _save_locked()
@@ -260,10 +318,20 @@ def remove(symbol: str, *, block: bool = False) -> bool:
     Hiçbir şey değişmediyse False döner.
     """
     symbol = symbol.strip().upper()
+    # Tur-135 (BULGU-135-8M1, Gemini 8. denetim): `add` sembolü doğruluyordu, `remove(block=True)` doğrulamıyordu →
+    # `<IMG SRC=X ONERROR=…>` ve boş dize `blocks` listesine yazılıyordu (pano bu listeyi HTML'e basar). Engel ekleme
+    # geçerli sembol ister; ENGEL KALDIRMA (block=False) geçersiz eski kaydı temizleyebilsin diye serbest kalır.
+    if not symbol or (block and not _SEMBOL_RE.fullmatch(symbol)):
+        raise ValueError(f"geçersiz sembol: {symbol!r}")
     with _transaction():
         st = _load()
         changed = False
         if symbol in st["symbols"]:
+            # Tur-155 (BULGU-155-1): odak katmanından çıkan sembol sınırı bir küçültür; yoksa geniş katmanın ilk (taramanın
+            # SEÇMEDİĞİ) sembolü odağa yükseliyordu.
+            fn = st.get("focused_n")
+            if type(fn) is int and fn > 0 and st["symbols"].index(symbol) < fn:
+                st["focused_n"] = fn - 1
             st["symbols"].remove(symbol)
             st["meta"].pop(symbol, None)
             changed = True

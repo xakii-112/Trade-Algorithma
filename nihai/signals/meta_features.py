@@ -14,6 +14,8 @@ giriş anında on_open, kapanışta on_close çağrılır ve eşleştirilmiş sa
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -55,6 +57,9 @@ def neutral_default(name: str) -> float:
 # Eksik = "bilgi yok" → uzun-dönem tipik seviyeye (≈18) düş. Sabit: canlı/eğitim aynı yolu
 # kullanır, sadece 0/None vakasını kapsar; gerçek VIX değerleri hiç dokunulmadan geçer.
 _VIX_NEUTRAL = 18.0
+# Tur-127 (BULGU-127-17): F6 kuralı yalnız `_vix_or_neutral` yolundaydı; "TEK kaynak" denen NEUTRAL_DEFAULTS'ta
+# vix YOKTU → boş-df guard'ı / `ensure_feature_columns` / `features_to_vector` eksik vix'i yine 0,0 yazıyordu.
+NEUTRAL_DEFAULTS["vix"] = _VIX_NEUTRAL
 
 
 def _vix_or_neutral(vix: float | None) -> float:
@@ -112,10 +117,10 @@ def extract_features(df_slice: pd.DataFrame, signal, *, shared=None) -> dict[str
     e200 = shared.ema_at(200, -1) if n >= 200 else np.nan
     atr_np = shared.atr14_np()
     atr_now = atr_np[-1]
-    atr_ok = ~np.isnan(atr_np)
+    atr_ok = np.isfinite(atr_np)
     if int(atr_ok.sum()) >= 5:
         w = atr_np[-50:]
-        w = w[~np.isnan(w)]
+        w = w[np.isfinite(w)]
         atr_avg = float(w.mean()) if w.size else np.nan
     else:
         atr_avg = atr_now
@@ -123,9 +128,12 @@ def extract_features(df_slice: pd.DataFrame, signal, *, shared=None) -> dict[str
     vol = shared.col_np("volume")
     if vol is not None and vol.size >= 21:
         w = vol[-21:-1]
-        w = w[~np.isnan(w)]
+        w = w[np.isfinite(w) & (w >= 0.0)]
         avg_v = float(w.mean()) if w.size else 0.0
-        rvol = float(vol[-1]) / avg_v if avg_v > 0 else 1.0
+        cur_v = float(vol[-1])
+        rvol = (cur_v / avg_v
+                if (math.isfinite(avg_v) and avg_v > 0.0 and math.isfinite(cur_v) and cur_v >= 0.0)
+                else 1.0)
     else:
         rvol = 1.0
 
@@ -136,8 +144,12 @@ def extract_features(df_slice: pd.DataFrame, signal, *, shared=None) -> dict[str
     ma, upper, lower = shared.bb20_np()
     bb_w = (upper[-1] - lower[-1]) / ma[-1] if ma[-1] else 0.0
 
-    ret_5 = price / _safe(c[-6], price) - 1 if n >= 6 else 0.0
-    ret_20 = price / _safe(c[-21], price) - 1 if n >= 21 else 0.0
+    # Tur-132 (BULGU-132-Y25, Gemini 5. denetim): `_safe(0.0, price)` 0,0 (SONLU) döner → sıfır kapanışta
+    # ZeroDivisionError (aşağıdaki `prev_c` koruması burada unutulmuştu). Pozitif olmayan referans = getiri ölçülemedi.
+    ref_5 = _safe(c[-6], price) if n >= 6 else 0.0
+    ref_20 = _safe(c[-21], price) if n >= 21 else 0.0
+    ret_5 = price / ref_5 - 1 if ref_5 > 0 else 0.0
+    ret_20 = price / ref_20 - 1 if ref_20 > 0 else 0.0
 
     # --- Karar-barı mikro-yapısı (2026-07-03 genişletmesi; hepsi yalnız df_slice'tan) ---
     _hi_np, _lo_np, _op_np = (shared.col_np("high"), shared.col_np("low"),
@@ -154,10 +166,14 @@ def extract_features(df_slice: pd.DataFrame, signal, *, shared=None) -> dict[str
     # okunur. Eski gövde bunu `c.iloc[k]` ile yapıyordu: yineleme başına iki pandas
     # skaler getitem (Tur-33 "sıkı döngüde genel-amaçlı sarmalayıcı" dersi). Kuyruk bir
     # kez numpy'a alınır; `_safe` NaN/inf→0.0 eşlemesi burada np.isfinite ile birebir.
-    _tail = np.where(np.isfinite(c[-12:]), c[-12:], 0.0)
+    # Tur-200 (17Y-10b): NaN/inf kapanış 0.0'a çevrilince sahte streak=-1 üretiyordu; sonlu olmayan barda kes.
+    _tail = c[-12:]
     streak = 0
     for k in range(_tail.size - 1, 0, -1):
-        d = float(_tail[k]) - float(_tail[k - 1])
+        a_k, b_k = float(_tail[k]), float(_tail[k - 1])
+        if not (math.isfinite(a_k) and math.isfinite(b_k)):
+            break
+        d = a_k - b_k
         if d == 0 or (streak != 0 and (d > 0) != (streak > 0)) or abs(streak) >= 10:
             break
         streak += 1 if d > 0 else -1
@@ -167,9 +183,13 @@ def extract_features(df_slice: pd.DataFrame, signal, *, shared=None) -> dict[str
     rsi_slope = rsi_now - rsi_prev5                              # momentumun momentumu
 
     idx = df_slice.index[-1]
-    dow = float(idx.dayofweek) if hasattr(idx, "dayofweek") else 0.0
-    hour = float(getattr(idx, "hour", 0) or 0)                   # gün-içi saat etkisi (1d→0)
-    vix = _vix_close_before(idx.date() if hasattr(idx, "date") else None)
+    try:
+        idx_ok = not bool(pd.isna(idx))
+    except (TypeError, ValueError):
+        idx_ok = idx is not None
+    dow = _safe(idx.dayofweek, 0.0) if (idx_ok and hasattr(idx, "dayofweek")) else 0.0
+    hour = _safe(getattr(idx, "hour", 0) or 0, 0.0) if idx_ok else 0.0   # gün-içi saat etkisi (1d→0)
+    vix = _vix_close_before(idx.date() if (idx_ok and hasattr(idx, "date")) else None)
 
     confluence = 1
     for r in getattr(signal, "reasons", []) or []:
@@ -222,7 +242,9 @@ def ensure_feature_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
             df[n] = neutral_default(n)
             added.append(n)
         else:
-            df[n] = pd.to_numeric(df[n], errors="coerce").fillna(neutral_default(n))
+            # Tur-132 (BULGU-132-Y25): `to_numeric(...).fillna` ±inf'i bırakıyordu → sklearn "Input X contains infinity".
+            df[n] = (pd.to_numeric(df[n], errors="coerce").replace([np.inf, -np.inf], np.nan)
+                     .fillna(neutral_default(n)))
     return df, added
 
 
@@ -235,7 +257,9 @@ def features_to_vector(feats: dict[str, float], names: list[str] | None = None) 
     yeniden sıralasa/değiştirse bile vektör modelin beklediği sırada kurulur (aynı
     uzunlukta yeniden-sıralama sklearn'de hata vermez → sessiz yanlış olasılık riski).
     `names=None` ise güncel `FEATURE_NAMES` (eğitim verisi üretimi için tek kaynak)."""
-    return [_safe(feats.get(n, 0.0)) for n in (names or FEATURE_NAMES)]
+    # Eksik/NaN özellik NÖTR değerine düşer (rsi14→50, vix→18 …), 0,0'a değil (Tur-127): 0 bu özelliklerde
+    # GEÇERLİ ve uç bir ölçümdür (RSI 0 = azami aşırı satım), "bilgi yok" değildir.
+    return [_safe(feats.get(n, neutral_default(n)), neutral_default(n)) for n in (names or FEATURE_NAMES)]
 
 
 # ---------------------------------------------------------------------------
@@ -266,9 +290,15 @@ class TradeRecorder:
         feats = self._pending.pop(id(ce.pos), None)
         if not feats:
             return
+        try:
+            pnl = float(ce.realized_pnl)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(pnl):
+            return
         row = dict(feats)
-        row["pnl"] = float(ce.realized_pnl)
-        row["label"] = 1 if ce.realized_pnl > 0 else 0
+        row["pnl"] = pnl
+        row["label"] = 1 if pnl > 0 else 0
         row["symbol"] = self.symbol or ce.pos.symbol
         row["period"] = self.period
         row["entry_time"] = getattr(ce.pos, "entry_time", "")

@@ -115,12 +115,21 @@ def psr(sharpe_hat: float, n: int, skew: float = 0.0, kurt: float = 3.0,
     if n < 2:
         logger.warning("psr: n<2 (n=%s) → NaN (Sharpe belirsizliği tanımsız)", n)
         return float("nan")
+    # Tur-166 (12Y-18): kurt=inf payda +inf → z=0 → PSR=0,5 ("yazı-tura") uyduruyordu;
+    # bool/sonlu olmayan girdi bir ölçüm değildir.
+    if not all(isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool)
+               and math.isfinite(float(v))
+               for v in (sharpe_hat, skew, kurt, sr_benchmark)):
+        logger.warning("psr: sonlu olmayan/geçersiz girdi → NaN")
+        return float("nan")
     var_term = 1.0 - skew * sharpe_hat + (kurt - 1.0) / 4.0 * sharpe_hat * sharpe_hat
-    if var_term <= 0.0:
-        logger.warning("psr: payda ≤ 0 (=%.4g; skew=%.3g kurt=%.3g SR=%.3g) → NaN",
+    if not math.isfinite(var_term) or var_term <= 0.0:
+        logger.warning("psr: payda ≤ 0 ya da sonlu değil (=%.4g; skew=%.3g kurt=%.3g SR=%.3g) → NaN",
                        var_term, skew, kurt, sharpe_hat)
         return float("nan")
     z = (sharpe_hat - sr_benchmark) * math.sqrt(n - 1) / math.sqrt(var_term)
+    if not math.isfinite(z):
+        return float("nan")
     return phi(z)
 
 
@@ -137,8 +146,15 @@ def expected_max_sharpe(n_trials: int, var_trials: float, T: int) -> float:
     N ile monoton artar. N ≤ 1 → 0.0 (tek deneme = deflasyon yok); V ≤ 0 → 0.0.
 
     T (gözlem/track uzunluğu) imza tamlığı içindir; DSR bunu aşağı-akışta PSR'nin n'i olarak
-    kullanır — bu yaklaşımda E[max SR] doğrudan T'ye bağlı değildir."""
-    if n_trials <= 1 or var_trials <= 0.0:
+    kullanır — bu yaklaşımda E[max SR] doğrudan T'ye bağlı değildir.
+
+    Tur-130 (BULGU-130-41): V < 0 ya da sonlu değil → NaN (eskiden 0,0 = "deflasyon yok" — geçersiz bir varyans
+    çoklu-test cezasını SESSİZCE siliyordu). V = 0 → 0,0 (gerçekten dağılım yok)."""
+    if n_trials <= 1:
+        return 0.0
+    if not math.isfinite(var_trials) or var_trials < 0.0:
+        return float("nan")
+    if var_trials == 0.0:
         return 0.0
     max_z = ((1.0 - _EULER_GAMMA) * phi_inv(1.0 - 1.0 / n_trials)
              + _EULER_GAMMA * phi_inv(1.0 - 1.0 / (n_trials * math.e)))
@@ -162,10 +178,16 @@ def sharpe_estimator_var(sharpe_hat: float, n: int, skew: float = 0.0, kurt: flo
         Var[ŜR] ≈ (1 − γ₃·ŜR + (γ₄−1)/4·ŜR²) / (n−1).
 
     DSR'ye var_trials verilmediğinde makul H0 varsayılanı: bağımsız denemelerin her biri bu
-    örnekleme varyansına sahip kabul edilir. n < 2 → NaN."""
+    örnekleme varyansına sahip kabul edilir. n < 2 → NaN.
+
+    Tur-130 (BULGU-130-41): pay ≤ 0 (yüksek çarpıklık × yüksek SR) iken Lo yaklaşımı GEÇERSİZDİR — `psr` aynı durumda
+    NaN dönerken bu fonksiyon NEGATİF varyans dönüyor, `dsr` → `expected_max_sharpe` onu 0 deflasyona çeviriyordu."""
     if n < 2:
         return float("nan")
-    return (1.0 - skew * sharpe_hat + (kurt - 1.0) / 4.0 * sharpe_hat * sharpe_hat) / (n - 1)
+    pay = 1.0 - skew * sharpe_hat + (kurt - 1.0) / 4.0 * sharpe_hat * sharpe_hat
+    if not math.isfinite(pay) or pay <= 0.0:
+        return float("nan")
+    return pay / (n - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +206,7 @@ def sharpe_moments(returns: np.ndarray, ddof: int = 0) -> dict:
     std=0 veya n<2 → sr=0 ve nötr momentler (skew=0, kurt=3) döner (çökme yok). skew n<3,
     kurt n<4 iken nötr sabitlenir (yüksek moment tanımsız/aşırı gürültülü)."""
     r = np.asarray(returns, dtype=float).ravel()
+    r = r[np.isfinite(r)]
     n = int(r.size)
     if n < 2:
         return {"sr": 0.0, "skew": 0.0, "kurt": 3.0, "n": n}
@@ -191,11 +214,19 @@ def sharpe_moments(returns: np.ndarray, ddof: int = 0) -> dict:
     std = float(r.std(ddof=ddof))
     dev = r - mean
     m2 = float((dev ** 2).mean())
-    if std <= 0.0 or m2 <= 0.0:
-        return {"sr": 0.0, "skew": 0.0, "kurt": 3.0, "n": n}
+    notr = {"sr": 0.0, "skew": 0.0, "kurt": 3.0, "n": n}
+    if (not (math.isfinite(mean) and math.isfinite(std) and math.isfinite(m2))
+            or std <= 1e-12 * max(1.0, abs(mean)) or m2 <= 0.0):
+        return notr
     sr = mean / std
-    skew = float((dev ** 3).mean() / m2 ** 1.5) if n >= 3 else 0.0
-    kurt = float((dev ** 4).mean() / m2 ** 2) if n >= 4 else 3.0
+    # Tur-166 (12Y-18): dev**3 / m2**1.5 ±1e80 seride taşıyıp inf/inf = NaN veriyordu;
+    # önce standartlaştırılan z'nin momentleri aynı sayıdır ve taşmaz.
+    z = dev / math.sqrt(m2)
+    with np.errstate(over="ignore", invalid="ignore"):
+        skew = float(np.mean(z ** 3)) if n >= 3 else 0.0
+        kurt = float(np.mean(z ** 4)) if n >= 4 else 3.0
+    if not (math.isfinite(sr) and math.isfinite(skew) and math.isfinite(kurt)):
+        return notr
     return {"sr": sr, "skew": skew, "kurt": kurt, "n": n}
 
 
@@ -214,29 +245,54 @@ def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     [0,1] içindedir; kelepçe yalnız ~1e-17'lik float artığını temizler)."""
     if n <= 0:
         return 0.0, 1.0
+    if not 0 <= k <= n:      # Tur-130 (BULGU-130-41): eskiden math.sqrt domain hatası (anlamsız mesaj)
+        raise ValueError(f"wilson_ci: 0 ≤ k ≤ n olmalı (k={k}, n={n})")
+    try:
+        zf = float(z)
+    except (TypeError, ValueError):
+        return float("nan"), float("nan")
+    if not math.isfinite(zf) or zf < 0.0:
+        return float("nan"), float("nan")
     phat = k / n
-    z2 = z * z
+    z2 = zf * zf
     denom = 1.0 + z2 / n
     center = (phat + z2 / (2.0 * n)) / denom
-    half = z * math.sqrt(phat * (1.0 - phat) / n + z2 / (4.0 * n * n)) / denom
+    half = zf * math.sqrt(phat * (1.0 - phat) / n + z2 / (4.0 * n * n)) / denom
     return max(0.0, center - half), min(1.0, center + half)
 
 
 def binom_p_value(k: int, n: int, p0: float = 0.5) -> float:
-    """H0: p = p0 için İKİ-KUYRUK binom testi p-değeri (normal yaklaşım; n binlerce iken
-    kesin binomla ~aynı):  z = (k − n·p0)/√(n·p0·(1−p0)),  p = 2·Φ(−|z|).
+    """H0: p = p0 için İKİ-KUYRUK KESİN binom testi p-değeri (scipy `binomtest`, olasılık-sıralı iki kuyruk).
     n ≤ 0 veya varyans 0 → NaN.
+
+    Tur-141 (BULGU-141-3): eskiden normal yaklaşım (z = (k − n·p0)/√(n·p0·(1−p0)), p = 2·Φ(−|z|)) basılıyordu ve
+    docstring "n binlerce iken kesin binomla ~aynı" diyordu — ama iki çağıran (`forward_harness` n ≥ 30,
+    `regime_pretest` rejim hücreleri) küçük n'de de çağırır: 60/100'de yaklaşım 0,0455 ("anlamlı") ↔ kesin
+    0,0569 (anlamsız) — eşik çevriliyordu. scipy yoksa yaklaşım yedek olarak kalır.
 
     YÖNSÜZ yorum: küçük p YALNIZCA "gözlenen oran p0'dan anlamlı sapıyor" der; sapmanın
     YÖNÜ (üstünde mi altında mı) veya bir "kenar" ima ETMEZ — oran p0'ın ALTINDA da anlamlı
     çıkabilir. Kenar iddiası için ayrıca yön + OOS doğrulama gerekir (CLAUDE.md ACI DERSLER)."""
     if n <= 0:
         return float("nan")
+    # Tur-157 (BULGU-157-O8, Gemini 9. nesil): `nan <= 0`/`nan >= 1` False → p0 = NaN binomtest'e sızıp ValueError atıyordu.
+    try:
+        p0 = float(p0)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not (math.isfinite(p0) and 0.0 < p0 < 1.0):
+        return float("nan")
     var = n * p0 * (1.0 - p0)
     if var <= 0.0:
         return float("nan")
-    z = (k - n * p0) / math.sqrt(var)
-    return 2.0 * phi(-abs(z))
+    if not 0 <= k <= n:
+        return float("nan")
+    try:
+        from scipy.stats import binomtest
+        return float(binomtest(int(k), int(n), float(p0)).pvalue)
+    except ImportError:                                  # pragma: no cover - scipy bağımlılıktır
+        z = (k - n * p0) / math.sqrt(var)
+        return 2.0 * phi(-abs(z))
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +403,7 @@ def hansen_spa(perf, mean_block: float = 5.0, n_boot: int = 1000, seed: int = 0)
     idx = stationary_bootstrap_indices(t_n, mean_block, n_boot, seed)
     boot_mean = arr[idx].mean(axis=1)                       # (n_boot, M)
     w = np.std(sqrt_t * boot_mean, axis=0, ddof=1)          # ŵ_k (Hansen 2005, §2.3)
-    gecerli = w > 0
+    gecerli = w > 1e-12 * np.maximum(1.0, sqrt_t * np.abs(dbar))
     if not np.any(gecerli):
         return None
     dbar_g, w_g = dbar[gecerli], w[gecerli]

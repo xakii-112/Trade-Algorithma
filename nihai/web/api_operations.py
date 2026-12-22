@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import time
@@ -11,6 +12,7 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
+from loguru import logger
 from pydantic import Field, field_validator
 
 from nihai.atomic_io import atomic_write_text, tail_lines
@@ -20,7 +22,6 @@ from nihai.web.api_lab import Input, normalize_symbols, operator_request
 
 router = APIRouter(dependencies=[Depends(operator_request)])
 ROOT = Path(__file__).resolve().parents[2]
-MAINHUB = ROOT.parent / "MainHub"
 
 
 def _hub_address():
@@ -63,7 +64,7 @@ def demote_shadow(req: ConfirmInput):
 
 @router.post("/api/hub/{action}", status_code=202)
 def hub_control(action: str, req: ConfirmInput):
-    if action not in ("start", "stop", "restart", "sync"):
+    if action not in ("start", "stop", "restart"):
         raise HTTPException(404, "Bilinmeyen hub işlemi.")
     if not req.confirmed:
         raise HTTPException(422, "Servis işlemi için onay gerekli.")
@@ -81,8 +82,56 @@ def _powershell(script: str) -> str:
     return result.stdout.strip()
 
 
+_WATCHDOG_ONBELLEK: dict = {"ts": 0.0, "sonuc": None}
+# Tur-198 (N14): görev sonucu ham ONDALIK sayı olarak dönüyordu (0x800710E0 → 2147946720) ve Lab sekmesinde hata gibi
+# okunuyordu. Bilinen Görev Zamanlayıcı kodları anlamıyla birlikte döner; bilinmeyen kod yalnız on altılık gösterilir.
+GOREV_SONUC_ANLAMI = {
+    0x0: "OK",
+    0x41300: "HAZIR — sonraki tetiği bekliyor",
+    0x41301: "ÇALIŞIYOR",
+    0x41303: "HENÜZ ÇALIŞMADI",
+    0x800710E0: "ZATEN ÇALIŞIYOR — yeni tetik yok sayıldı (IgnoreNew; bekçi döngüsü için NORMAL)",
+    0xC000013A: "KESİLDİ (Ctrl+C / uyku / kapatma)",
+    0x80070005: "ERİŞİM ENGELLENDİ",
+}
+
+
+def gorev_sonucu(kod: object) -> dict:
+    """Görev Zamanlayıcı `LastTaskResult` → {"hex", "anlam", "hata"}. `hata` yalnız bilinen NORMAL kodlarda False'tur."""
+    if isinstance(kod, bool) or kod is None:
+        return {"hex": None, "anlam": "ÖLÇÜLEMEDİ", "hata": None}
+    if isinstance(kod, float):
+        if not math.isfinite(kod) or not kod.is_integer():
+            return {"hex": None, "anlam": "ÖLÇÜLEMEDİ", "hata": None}
+        val = int(kod)
+    elif isinstance(kod, int):
+        val = kod
+    elif isinstance(kod, str):
+        try:
+            val = int(kod.strip(), 0)
+        except ValueError:
+            return {"hex": None, "anlam": "ÖLÇÜLEMEDİ", "hata": None}
+    else:
+        try:
+            val = int(kod)                                                 # type: ignore[call-overload]
+        except (TypeError, ValueError, OverflowError):
+            return {"hex": None, "anlam": "ÖLÇÜLEMEDİ", "hata": None}
+    if not -(1 << 31) <= val < (1 << 32):
+        return {"hex": None, "anlam": "ÖLÇÜLEMEDİ", "hata": None}
+    k = val & 0xFFFFFFFF
+    anlam = GOREV_SONUC_ANLAMI.get(k)
+    normal = {0x0, 0x41300, 0x41301, 0x41303, 0x800710E0}
+    return {"hex": f"0x{k:X}", "anlam": anlam or "BİLİNMEYEN KOD", "hata": k not in normal}
+_WATCHDOG_TTL = 30.0
+
+
 @router.get("/api/system/watchdogs")
 def watchdogs():
+    # Tur-130 (BULGU-130-13): her GET powershell.exe başlatıyordu (timeout 20 sn) → eşzamanlı isteklerle süreç/CPU
+    # yükü. Uç artık token ister (`_GET_YAN_ETKI`) ve sonuç 30 sn önbellekli.
+    simdi = time.monotonic()
+    if _WATCHDOG_ONBELLEK["sonuc"] is not None and simdi - _WATCHDOG_ONBELLEK["ts"] < _WATCHDOG_TTL:
+        return _WATCHDOG_ONBELLEK["sonuc"]
     result = {"deadman": deadman_status(), "tasks": [], "logs": {}}
     try:
         raw = _powershell("""
@@ -96,6 +145,9 @@ $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskName -like 'NihaiAlgo-*' } 
 ConvertTo-Json -InputObject $tasks -Compress
 """)
         result["tasks"] = json.loads(raw or "[]")
+        for t in result["tasks"]:                                          # Tur-198 (N14): okunur sonuç
+            if isinstance(t, dict):
+                t["last_result_okunur"] = gorev_sonucu(t.get("last_result"))
         result["measured"] = True
     except Exception as exc:
         result.update(measured=False, reason=jobs.redact(str(exc)))
@@ -104,14 +156,24 @@ ConvertTo-Json -InputObject $tasks -Compress
         result["logs"][name] = {"modified_at": path.stat().st_mtime,
                                 "tail": jobs.redact("\n".join(tail_lines(path, 30)))} if path.exists() else None
     ping = DATA_DIR / "deadman_web_ping.json"
-    result["last_manual_ping"] = json.loads(ping.read_text(encoding="utf-8")) if ping.exists() else None
+    result["last_manual_ping"] = _json_oku(ping)
+    _WATCHDOG_ONBELLEK.update(ts=simdi, sonuc=result)
     return result
+
+
+def _deadman_grace_min() -> float:
+    """Tur-161 (11D-1): DEADMAN_GRACE_MIN geçersiz/NaN/negatifse güvenli varsayılana düş."""
+    try:
+        v = float(os.getenv("DEADMAN_GRACE_MIN", "5"))
+        return v if math.isfinite(v) and v > 0 else 5.0
+    except (TypeError, ValueError):
+        return 5.0
 
 
 @router.get("/api/system/deadman")
 def deadman_status():
     from nihai.notifier.deadman import check
-    grace = float(os.getenv("DEADMAN_GRACE_MIN", "5"))
+    grace = _deadman_grace_min()
     result = check(grace_min=grace, data_dir=DATA_DIR, log_dir=LOG_DIR)
     return {**result, "checked_at": time.time(), "grace_min": grace}
 
@@ -121,7 +183,8 @@ def deadman_ping(req: ConfirmInput):
     if not req.confirmed:
         raise HTTPException(422, "Dış ping için onay gerekli.")
     from nihai.notifier.deadman import _snitch, check
-    result = check(data_dir=DATA_DIR, log_dir=LOG_DIR)
+    # Tur-130 (BULGU-130-23): `deadman_status` DEADMAN_GRACE_MIN'i geçiriyordu, bu uç geçirmiyordu (iki farklı hüküm).
+    result = check(grace_min=_deadman_grace_min(), data_dir=DATA_DIR, log_dir=LOG_DIR)
     result.update(sent=False, checked_at=time.time())
     url = os.getenv("DEADMAN_SNITCH_URL", "").strip()
     if result["verdict"] != "SAGLIKLI" or any(v["age_min"] is None for v in result["files"].values()):
@@ -250,6 +313,18 @@ def decision_funnel(tarih: str | None = None):
                    "sembol_en_ileri her sembolün gün içinde ulaştığı en ileri aşamayı sayar"}
 
 
+def _json_oku(path: Path):
+    """Tur-134 (BULGU-134-M32, Gemini 7. denetim): çıplak `json.loads` — tek bozuk/yarım yazılmış JSON (`tier_*.json`,
+    `deadman_web_ping.json`) tüm ucu HTTP 500'e düşürüyordu. Dosya yok ya da bozuksa None (ölçüm yok)."""
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        logger.warning(f"[operasyon] {path.name} okunamadı: {type(e).__name__}: {e}")
+        return None
+
+
 @router.get("/api/system/tiers")
 def tier_status():
     import nihai.config as config
@@ -257,13 +332,15 @@ def tier_status():
     rows = []
     for tier in ("odak", "genis"):
         path = DATA_DIR / f"tier_{tier}.json"
-        rows.append(json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"tier": tier, "measured": False})
+        veri = _json_oku(path)
+        rows.append(veri if isinstance(veri, dict) else {"tier": tier, "measured": False,
+                                                          **({"reason": "BOZUK_JSON"} if path.exists() else {})})
     return {"enabled": config.DUAL_TIER_ENABLED, "tiers": rows, **watchlist.partition(config.FOCUSED_TOP_N)}
 
 
 def _hub_pid(health: dict) -> int:
     root = Path(health.get("service_root", "")).resolve()
-    if not health.get("service_root") or root not in (ROOT.resolve(), MAINHUB.resolve()) or type(health.get("pid")) is not int:
+    if not health.get("service_root") or root != ROOT.resolve() or type(health.get("pid")) is not int:
         raise ValueError("Hub süreç kimliği doğrulanamadı. Güncel hub sürümünü yerel başlatıcıyla açın.")
     pid = health["pid"]
     if pid <= 0 or pid == os.getpid():
@@ -273,10 +350,9 @@ def _hub_pid(health: dict) -> int:
 
 def _stop_hub():
     pid = _hub_pid(hub_request("/health"))
-    for log_dir in (LOG_DIR, MAINHUB / "logs"):
-        log_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(log_dir / "hub.web-stopped", "Panelden durduruldu\n")
-        (log_dir / "hub.should-run").unlink(missing_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(LOG_DIR / "hub.web-stopped", "Panelden durduruldu\n")
+    (LOG_DIR / "hub.should-run").unlink(missing_ok=True)
     if os.name == "nt":
         result = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
                                 timeout=20, creationflags=subprocess.CREATE_NO_WINDOW, check=False)
@@ -311,8 +387,7 @@ def _start_hub():
     python = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.is_file():
         raise ValueError("Proje Python ortamı (.venv) bulunamadı.")
-    for log_dir in (LOG_DIR, MAINHUB / "logs"):
-        (log_dir / "hub.web-stopped").unlink(missing_ok=True)
+    (LOG_DIR / "hub.web-stopped").unlink(missing_ok=True)
     log = LOG_DIR / "hub_web_start.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, HUB_HOST=parsed.hostname, HUB_PORT=str(parsed.port or 80))
@@ -331,7 +406,12 @@ def _start_hub():
             return {"health": health}
         except Exception:
             time.sleep(0.5)
-    raise RuntimeError("Hub başladı ancak 20 saniye içinde sağlık yanıtı vermedi.")
+    # Tur-130 (BULGU-130-27): 20 sn'de sağlık yanıtı gelmezse başlatılan süreç SONLANDIRILMIYORDU (yetim hub).
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    raise RuntimeError("Hub başladı ancak 20 saniye içinde sağlık yanıtı vermedi (süreç sonlandırıldı).")
 
 
 def execute_operation(kind: str, params: dict, path: Path):
@@ -343,12 +423,9 @@ def execute_operation(kind: str, params: dict, path: Path):
             raise ValueError("Grafik üretilemedi; yeterli bar ve çizim bağımlılıklarını kontrol edin.")
         (path / "chart.png").write_bytes(png)
         return {"chart_job": path.name, "symbol": chart.symbol, "interval": chart.interval}
-    if kind != "hub" or params.get("action") not in ("start", "stop", "restart", "sync"):
+    if kind != "hub" or params.get("action") not in ("start", "stop", "restart"):
         raise ValueError("Bilinmeyen işlem.")
     action = params["action"]
-    if action == "sync":
-        from tools.sync_mainhub import generate
-        return {"updated": generate(apply=True), "note": "Yenilenen dosyalar hub yeniden başladığında kullanılır."}
     if action in ("stop", "restart"):
         _stop_hub()
     return _start_hub() if action in ("start", "restart") else {"stopped": True}

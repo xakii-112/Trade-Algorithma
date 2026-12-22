@@ -59,11 +59,14 @@ def _sma(closes: np.ndarray, n: int) -> float | None:
 
 
 def symbol_state(close) -> dict | None:
-    """Bir sembolün genişlik katkısı: {'above_sma50': bool, 'advanced': bool} — yoksa None.
+    """Bir sembolün genişlik katkısı: {'above_sma50': bool, 'advanced': bool, 'declined': bool} — yoksa None.
 
     `close` en az 51 barlık kapanış serisi/dizisi olmalı (SMA50 + bir önceki bar)."""
     try:
-        c = np.asarray(pd.Series(close).astype(float).dropna().to_numpy(), dtype=float)
+        c = np.asarray(
+            pd.Series(close).astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(),
+            dtype=float,
+        )
     except (TypeError, ValueError):
         return None
     if c.size < 51:
@@ -71,7 +74,8 @@ def symbol_state(close) -> dict | None:
     sma50 = _sma(c, 50)
     if sma50 is None or not np.isfinite(c[-1]) or not np.isfinite(c[-2]):
         return None
-    return {"above_sma50": bool(c[-1] > sma50), "advanced": bool(c[-1] > c[-2])}
+    return {"above_sma50": bool(c[-1] > sma50), "advanced": bool(c[-1] > c[-2]),
+            "declined": bool(c[-1] < c[-2])}
 
 
 def breadth(states: list[dict]) -> dict:
@@ -79,9 +83,14 @@ def breadth(states: list[dict]) -> dict:
     n = len(states)
     if n < _MIN_BREADTH_SYMBOLS:
         return {"br_above_sma50": None, "br_adv_ratio": None, "br_n": n}
+    # Tur-128 (BULGU-128-23): DEĞİŞMEYEN hisse ne yükselen ne düşendir. Eskiden payda n idi → tamamen yatay
+    # piyasa adv_ratio 0, net A/D −1,0 (azami satış paniği) okunuyordu. Oran artık yükselen/(yükselen+düşen);
+    # McClellan'ın `2·adv_ratio − 1` kimliği tam bu tanımda geçerlidir. Hareket eden yoksa oran tanımsız (None).
+    adv = sum(1 for s in states if s["advanced"])
+    dec = sum(1 for s in states if s.get("declined", not s["advanced"]))
     return {
         "br_above_sma50": sum(1 for s in states if s["above_sma50"]) / n,
-        "br_adv_ratio": sum(1 for s in states if s["advanced"]) / n,
+        "br_adv_ratio": adv / (adv + dec) if adv + dec > 0 else None,
         "br_n": n,
     }
 
@@ -91,7 +100,15 @@ def mcclellan(adv_ratio_history, *, fast: int = 19, slow: int = 39) -> float | N
 
     Klasik tanım (adv-dec)/(adv+dec) oranıdır; `2*adv_ratio - 1` bunun cebirsel eşitidir
     (adv+dec = n). En az `slow` gözlem yoksa None — kısa geçmişten osilatör uydurulmaz."""
-    h = [float(x) for x in adv_ratio_history if x is not None and np.isfinite(float(x))]
+    if isinstance(fast, bool) or isinstance(slow, bool) or fast < 1 or slow < 1:
+        return None
+    h: list[float] = []
+    for x in adv_ratio_history:
+        if x is None or isinstance(x, bool) or not isinstance(x, (int, float, np.integer, np.floating)):
+            continue
+        xf = float(x)
+        if np.isfinite(xf) and 0.0 <= xf <= 1.0:
+            h.append(xf)
     if len(h) < slow:
         return None
     s = pd.Series([2.0 * x - 1.0 for x in h])
@@ -103,10 +120,12 @@ def mcclellan(adv_ratio_history, *, fast: int = 19, slow: int = 39) -> float | N
 def rel_return(close, window: int = 20) -> float | None:
     """Son `window` barın basit getirisi — ölçülemezse None."""
     try:
-        c = pd.Series(close).astype(float).dropna().to_numpy(dtype=float)
+        c = pd.Series(close).astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
     except (TypeError, ValueError):
         return None
-    if c.size < window + 1 or c[-window - 1] <= 0:
+    # Tur-132 (BULGU-132-M16, Gemini 5. denetim): referans bar +inf → c/inf − 1 = SONLU −1,0 (sahte −%100); window=0
+    # aynı barı kendine bölüp 0,0 "ölçüm" dönüyordu.
+    if isinstance(window, bool) or window <= 0 or c.size < window + 1 or c[-window - 1] <= 0:
         return None
     v = float(c[-1] / c[-window - 1] - 1.0)
     return v if np.isfinite(v) else None
@@ -173,8 +192,8 @@ def demo() -> None:
     idx = pd.date_range("2026-01-01", periods=80, freq="D")
     up = pd.Series(np.linspace(100, 140, 80), index=idx)
     down = pd.Series(np.linspace(140, 100, 80), index=idx)
-    assert symbol_state(up) == {"above_sma50": True, "advanced": True}
-    assert symbol_state(down) == {"above_sma50": False, "advanced": False}
+    assert symbol_state(up) == {"above_sma50": True, "advanced": True, "declined": False}
+    assert symbol_state(down) == {"above_sma50": False, "advanced": False, "declined": True}
     assert symbol_state(up.head(10)) is None                    # yetersiz bar → ölçüm yok
 
     # Payda kuralı: 10'un altında oran YAYIMLANMAZ (Tur-33)

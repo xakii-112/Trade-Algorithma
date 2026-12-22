@@ -158,10 +158,11 @@ def test_vix_pctile_GENISLEYEN_pencere_look_ahead_yok(monkeypatch):
 
 def test_bayatlik_RAPORLANIYOR(sahte_ts):
     """Bayat önbelleği taze gibi sunmak Tur-31 kusurudur; yaş taşınmalı ve GERÇEK olmalı."""
-    import datetime as _dt
+    from nihai.data.market_calendar import now_et_naive
     d = api_quant._vade_yapisi(history=3)
     assert d is not None
-    beklenen = (_dt.date.today() - sahte_ts.index[-1].date()).days
+    # Tur-132 (BULGU-132-M21): bayatlık NYSE (ET) gününe göre (yerel TR tarihi gece yarısından sonra bir gün ileri).
+    beklenen = (now_et_naive().date() - sahte_ts.index[-1].date()).days
     assert d["bayat_gun"] == beklenen, "bayatlık uydurulmuş ya da sabitlenmiş"
 
 

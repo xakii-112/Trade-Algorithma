@@ -55,7 +55,8 @@ from __future__ import annotations
 
 import csv
 import json
-from datetime import UTC, datetime
+import math
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,7 @@ CALIBRATORS_FILE = DATA_DIR / "ai_calibrators.json"       # bu modülün TEK yaz
 DEFAULT_SOURCES: tuple[str, ...] = ("pwin", "neural")
 DEFAULT_METHODS: tuple[str, ...] = ("platt", "isotonic")
 DEFAULT_SPLIT = 0.6            # zaman-sıralı fit oranı (kalan = OOS)
-DEFAULT_TAIL_N = 5000          # predictions_log kuyruğu (ham satır; learning.py ile AYNI varsayılan)
+DEFAULT_TAIL_N = learning.LEARNING_TAIL_N   # okunacak ham satır üst sınırı; pencere SEANSLA kurulur (Tur-204, learning ile aynı)
 DEFAULT_MIN_N = 200            # OOS yeterlilik eşiği
 T_ESIK = 1.645                 # tek-yönlü ~%95 — Tur-24 `harness` Welch eşiğiyle AYNI
                                # (taban-oran kontrolü; bkz. learning.paired_brier_t)
@@ -82,6 +83,18 @@ _SOURCE_FIELDS: dict[str, tuple[str, str]] = {
     "pwin": ("pwin", "pwin_side"),
     "neural": ("neural_pwin", "neural_pwin_side"),
 }
+
+# Tur-143 (BULGU-143-1): kuyrukta kaynağın HİÇ dolu çözülmüş satırı yoksa bu bir örneklem büyüklüğü sorunu DEĞİL,
+# kaynağın o dönemde üretilmediğidir (2026-09-24 → quant_trend tahmin servisi aday üretmedi, Tur-134 K11: pwin ve
+# neural_pwin 73 gün boş). Eskiden ikisi de "YETERSIZ örneklem (n_oos=0 …)" basılıyordu.
+KAYNAK_YOK = "KAYNAK_YOK"
+
+
+def kaynak_yok_gerekce(source: str, tail_n: int) -> str:
+    """Kuyrukta hiç dolu çözülmüş satır yokken yazılan gerekçe (iki kalibrasyon modülünün ortak metni)."""
+    p_field = _SOURCE_FIELDS.get(source, (source, ""))[0]
+    return (f"{KAYNAK_YOK}: predictions_log kuyruğunun son {tail_n} satırında '{p_field}' dolu çözülmüş satır yok — "
+            "kaynak bu dönemde ÜRETİLMİYOR (örneklem büyüklüğü sorunu değil)")
 
 
 def _utc_now_iso() -> str:
@@ -99,7 +112,7 @@ def _f(x: object) -> float | None:
         v = float(x)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
-    return v if v == v else None
+    return v if math.isfinite(v) else None     # Tur-131 (BULGU-131-Y3): ±inf de bozuk alandır
 
 
 def _norm_dir(s: str) -> str:
@@ -170,16 +183,17 @@ def _row_ts(row: list[str], idx: dict[str, int]) -> datetime | None:
 # ---------------------------------------------------------------------------
 # B1 — çekirdek: OOS kalibrasyon değerlendirmesi
 # ---------------------------------------------------------------------------
-def _load_pairs(source: str, tail_n: int = DEFAULT_TAIL_N) -> list[tuple[datetime, float, int]]:
-    """predictions_log.csv'nin son `tail_n` (ham) satırından (ts, p, y) üçlüleri.
+_ARALIK_SN: dict[str, int] = {
+    "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400,
+}
 
-    `source`: 'pwin' | 'neural'. Etiketleme mantığı `learning.update_from_predictions`'daki İLE
-    AYNIDIR (KOPYALANDI, import EDİLMEDİ):
-        side_ret = fwd_ret_pct if pwin_side == direction else -fwd_ret_pct
-        y = 1 if side_ret > 0 else 0
-    Yalnız `resolved_at` dolu VE != 'UNRESOLVABLE' satırlar sayılır. Kolonlar (örn. neural_pwin)
-    şemada yoksa boş liste döner (çökme yok). Sıralama BURADA YAPILMAZ — `evaluate_source`'ın
-    sorumluluğudur (zaman-sıralı bölme tek bir yerde, tekrar riski olmadan)."""
+
+def _load_pairs_with_horizon(source: str, tail_n: int = DEFAULT_TAIL_N) -> list[tuple[datetime, float, int, datetime]]:
+    """Tur-200 (17Y-11a): (ts, p, y, hedef_ts) dörtlüleri.
+
+    `horizon_bars` >= 1 ve `interval` biliniyorsa etiketin gerçekleşme zamanı
+    `hedef_ts = ts + horizon_bars * interval`; aksi halde (ör. horizon_bars boş) `hedef_ts = ts`.
+    Purging/embargo ile çok-barlı ufuklarda gelecek etiket sızıntısı önlenir."""
     if source not in _SOURCE_FIELDS:
         raise ValueError(f"bilinmeyen source: {source!r} (geçerli: {sorted(_SOURCE_FIELDS)})")
     p_field, side_field = _SOURCE_FIELDS[source]
@@ -192,7 +206,7 @@ def _load_pairs(source: str, tail_n: int = DEFAULT_TAIL_N) -> list[tuple[datetim
         i = idx.get(name)
         return row[i].strip() if (i is not None and len(row) > i) else ""
 
-    out: list[tuple[datetime, float, int]] = []
+    out: list[tuple[datetime, float, int, datetime]] = []
     lines = _tail_lines(PRED_LOG, tail_n)
     for row in csv.reader(lines):
         resolved = cell(row, "resolved_at")
@@ -202,14 +216,41 @@ def _load_pairs(source: str, tail_n: int = DEFAULT_TAIL_N) -> list[tuple[datetim
         fwd = _f(cell(row, "fwd_ret_pct"))
         p = _f(cell(row, p_field))
         side = _norm_dir(cell(row, side_field))
-        if p is None or fwd is None or not side or not direction:
+        # Tur-166 (12O-6): [0,1] dışı p (bozuk satır, 1e200) kalibratöre olasılık diye giriyordu.
+        if p is None or not (0.0 <= p <= 1.0) or fwd is None or not side or not direction:
             continue
         ts = _row_ts(row, idx)
         if ts is None:
             continue
+        hedef_ts = ts
+        iv_sn = _ARALIK_SN.get(cell(row, "interval").lower())
+        h_raw = cell(row, "horizon_bars")
+        if iv_sn is not None and h_raw:
+            try:
+                h_i = int(h_raw)
+            except ValueError:
+                h_i = 0
+            if h_i >= 1:
+                hedef_ts = ts + timedelta(seconds=h_i * iv_sn)
         side_ret = fwd if side == direction else -fwd
-        out.append((ts, p, 1 if side_ret > 0 else 0))
+        out.append((ts, p, 1 if side_ret > 0 else 0, hedef_ts))
     return out
+
+
+def _load_pairs(source: str, tail_n: int = DEFAULT_TAIL_N) -> list[tuple[datetime, float, int]]:
+    """predictions_log.csv'nin son `tail_n` (ham) satırından (ts, p, y) üçlüleri.
+
+    `source`: 'pwin' | 'neural'. Etiketleme mantığı `learning.update_from_predictions`'daki İLE
+    AYNIDIR (KOPYALANDI, import EDİLMEDİ):
+        side_ret = fwd_ret_pct if pwin_side == direction else -fwd_ret_pct
+        y = 1 if side_ret > 0 else 0
+    Yalnız `resolved_at` dolu VE != 'UNRESOLVABLE' satırlar sayılır. Kolonlar (örn. neural_pwin)
+    şemada yoksa boş liste döner (çökme yok). Sıralama BURADA YAPILMAZ — `evaluate_source`'ın
+    sorumluluğudur (zaman-sıralı bölme tek bir yerde, tekrar riski olmadan)."""
+    return [(ts, p, y) for ts, p, y, _ in _load_pairs_with_horizon(source, tail_n)]
+
+
+_ASIL_LOAD_PAIRS = _load_pairs
 
 
 def _ts_range(rows: list[tuple[datetime, float, int]]) -> list[str | None]:
@@ -220,7 +261,9 @@ def _ts_range(rows: list[tuple[datetime, float, int]]) -> list[str | None]:
 
 
 def _round(x: float | None, nd: int = 4) -> float | None:
-    return round(x, nd) if isinstance(x, int | float) else None
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+        return None
+    return round(float(x), nd)
 
 
 def _fmt(x: float | None, spec: str = "+.4f") -> str:
@@ -241,12 +284,49 @@ def evaluate_source(source: str, method: str = "platt", *, split: float = DEFAUL
     brier_raw, brier_cal, ece_raw, ece_cal, delta_brier, delta_ece, improved (bool),
     verdict (Türkçe cümle), calibrator (learning.fit_calibrator çıktısı — kalıcılık için),
     bins_raw/bins_cal (OOS güvenilirlik kovaları, ham/kalibre)."""
-    triples = _load_pairs(source, tail_n)
-    triples.sort(key=lambda t: t[0])   # ZAMANA GÖRE sırala — zaman serisi, rastgele bölme YASAK
-    n = len(triples)
+    # Tur-166 (12O-6): split=NaN `int(n * nan)` ile ValueError atıyordu; split ∉ (0,1) bölmeyi
+    # dejenere eder (tüm satır fit ya da tüm satır OOS). Geçersiz bölme bir ÖLÇÜM değildir.
+    sp_ok = not isinstance(split, bool)
+    if sp_ok:
+        try:
+            sp_f = float(split)
+        except (TypeError, ValueError):
+            sp_ok = False
+        else:
+            sp_ok = math.isfinite(sp_f) and 0.0 < sp_f < 1.0
+    if not sp_ok:
+        return {"kaynak": source, "method": method, "n_fit": 0, "n_oos": 0,
+                "fit_range": [None, None], "oos_range": [None, None],
+                "durum": "YETERSIZ", "gerekce": f"geçersiz split={split}",
+                "verdict": f"[{source}/{method}] ÖLÇÜLEMEDİ (geçersiz split={split}) — "
+                          "kalibratör üretilmedi."}
+    split = sp_f
+    if isinstance(min_n, bool) or not isinstance(min_n, int) or min_n < 1:
+        min_n = 1
+    rows4 = _load_pairs_with_horizon(source, tail_n)
+    rows4.sort(key=lambda t: t[0])   # ZAMANA GÖRE sırala — zaman serisi, rastgele bölme YASAK
+    # Tur-204 (BULGU-204-22): "son 5.000 satır" tek seanstı (27 sembol × her dakika) → küme-t tanımsız kalıp hüküm hep
+    # "tabanı yenmiyor" çıkıyordu. Pencere learning ile aynı: son `AI_LEARNING_SEANS` seans.
+    seans_k = learning._resolve_seans()
+    if seans_k > 0:
+        gunler_tum = sorted({r[0].date() for r in rows4})[-seans_k:]
+        rows4 = [r for r in rows4 if gunler_tum and r[0].date() >= gunler_tum[0]]
+    n = len(rows4)
     cut = int(n * split)
-    fit_rows = triples[:cut]
-    oos_rows = triples[cut:]
+    # Tur-131 (BULGU-131-Y3, Gemini 4. denetim): kesim satır sayısından → aynı `bar_ts`li çok-sembollü parti fit ile
+    # OOS arasına bölünüyordu (aynı barın sonucu iki tarafta). Kesim bar sınırına kaydırılır.
+    while 0 < cut < n and rows4[cut][0] == rows4[cut - 1][0]:
+        cut += 1
+    raw_fit = rows4[:cut]
+    oos_rows4 = rows4[cut:]
+    # Tur-200 (17Y-11a): çok-barlı ufuklarda OOS başlangıcından sonra gerçekleşen etiketleri fit'ten çıkar.
+    if oos_rows4:
+        oos_bas = oos_rows4[0][0]
+        fit_rows4 = [r for r in raw_fit if r[3] <= oos_bas]
+    else:
+        fit_rows4 = raw_fit
+    fit_rows = [(ts, p, y) for ts, p, y, _ in fit_rows4]
+    oos_rows = [(ts, p, y) for ts, p, y, _ in oos_rows4]
     n_fit, n_oos = len(fit_rows), len(oos_rows)
     fit_pairs = [(p, y) for _, p, y in fit_rows]
     oos_pairs = [(p, y) for _, p, y in oos_rows]
@@ -257,7 +337,11 @@ def evaluate_source(source: str, method: str = "platt", *, split: float = DEFAUL
     }
 
     reasons: list[str] = []
-    if n_oos < min_n:
+    if n == 0:
+        gerekce = kaynak_yok_gerekce(source, tail_n)
+        return {**base, "durum": "YETERSIZ", "gerekce": gerekce, "kaynak_yok": True,
+                "verdict": f"[{source}/{method}] ÖLÇÜLEMEDİ ({gerekce}) — kalibratör üretilmedi."}
+    if n_oos == 0 or n_oos < min_n:
         reasons.append(f"n_oos={n_oos} < min_n={min_n}")
     fit_classes = {y for _, y in fit_pairs}
     if len(fit_classes) < 2:
@@ -295,8 +379,16 @@ def evaluate_source(source: str, method: str = "platt", *, split: float = DEFAUL
     # Tabana karşı: BİLGİ testi — eşleştirilmiş Brier farkı ANLAMLI ölçüde negatif olmalı.
     # Tabana karşı ECE ARANMAZ (sabit tahminci ECE'de yapısı gereği ~0; kategori hatası
     # olurdu — gerekçe: learning.paired_brier_t docstring'i).
-    taban_fark, taban_t = learning.paired_brier_t(cal_pairs, base_pairs)
-    taban_yener = bool(taban_t is not None and taban_t < -T_ESIK)
+    # Tur-131 (BULGU-131-Y3): t GÜN kümeli (30 eşzamanlı sembol bağımsız değildir; satır t'si ≈√30 şişiyordu).
+    gunler = [str(t[0].date()) if hasattr(t[0], "date") else str(t[0])[:10] for t in oos_rows]
+    taban_fark, taban_t = learning.paired_brier_t(cal_pairs, base_pairs, kumeler=gunler)
+    # Tur-132 (BULGU-132-Y17): fark ile t aynı yönde olmalı (savunma katmanı; `paired_brier_t` artık tutarlı).
+    esik = learning.t_esigi(gunler)
+    if esik is None:
+        gerekce = f"OOS yalnız {len(set(gunler))} seans < {learning.MIN_KUME} — tabana karşı anlamlılık sınanamaz"
+        return {**base, "durum": "YETERSIZ", "gerekce": gerekce,
+                "verdict": f"[{source}/{method}] ÖLÇÜLEMEDİ ({gerekce}) — kalibratör üretilmedi, 'iyileşti' iddiası yok."}
+    taban_yener = bool(taban_t is not None and taban_t < -esik and taban_fark is not None and taban_fark < 0)
     improved = bool(ham_yener and taban_yener)
 
     if improved:
@@ -310,7 +402,7 @@ def evaluate_source(source: str, method: str = "platt", *, split: float = DEFAUL
         verdict = (f"[{source}/{method}] ham'ı yeniyor ama SABİT TABANI YENMİYOR: Brier "
                   f"{_fmt(brier_raw, '.4f')}→{_fmt(brier_cal, '.4f')} vs TABAN "
                   f"{_fmt(brier_base, '.4f')}; eşleştirilmiş fark {_fmt(taban_fark, '+.5f')} "
-                  f"(t={_fmt(taban_t, '.2f')}, eşik −{T_ESIK}) — ACI DERS #9: kazanç bilgi "
+                  f"(t={_fmt(taban_t, '.2f')}, eşik −{_fmt(esik, '.2f')}) — ACI DERS #9: kazanç bilgi "
                   "değil, taban orana BÜZÜLME. Kalibratör önerilmez.")
     else:
         verdict = (f"[{source}/{method}] OOS'ta iyileşme YOK/karışık: Brier "
@@ -323,7 +415,7 @@ def evaluate_source(source: str, method: str = "platt", *, split: float = DEFAUL
             "brier_base": _round(brier_base), "base_rate": _round(base_rate),
             "ece_raw": _round(ece_raw), "ece_cal": _round(ece_cal),
             "delta_brier": _round(delta_brier), "delta_ece": _round(delta_ece),
-            "taban_brier_fark": _round(taban_fark, 5), "taban_t": _round(taban_t, 2),
+            "taban_brier_fark": _round(taban_fark, 5), "taban_t": _round(taban_t, 2), "t_esik": _round(esik, 3),
             "ham_yener": ham_yener, "taban_yener": taban_yener,
             "improved": improved, "verdict": verdict,
             "bins_raw": learning.reliability_bins(oos_pairs),
@@ -450,18 +542,22 @@ def calibration_report() -> str:
             # Hangi ayakta düştüğünü SÖYLE: "iyileşmedi" ile "iyileşti ama tabanı geçemedi"
             # taban tabana farklı okumalardır (ACI DERS #9). En iyi denemenin sayılarını bas.
             denemeler = [d for d in (e.get("denemeler") or []) if isinstance(d, dict)]
-            en_iyi = min(denemeler, key=lambda d: d.get("brier_cal") or 9.9) if denemeler else {}
+            # Tur-131 (BULGU-131-Y3): `or 9.9` kusursuz 0,0 Brier'i en KÖTÜ skor sayıyordu.
+            en_iyi = (min(denemeler, key=lambda d: (d["brier_cal"] if d.get("brier_cal") is not None else 9.9))
+                      if denemeler else {})
             if en_iyi.get("ham_yener"):
                 lines.append(
                     f"  {source}: KAPI_GECILEMEDI — kalibrasyon ham'ı düzeltiyor (Brier "
                     f"{_fmt(en_iyi.get('brier_raw'), '.4f')}→{_fmt(en_iyi.get('brier_cal'), '.4f')}, "
                     f"ECE {_fmt(en_iyi.get('ece_raw'), '.4f')}→{_fmt(en_iyi.get('ece_cal'), '.4f')}) "
                     f"ama SABİT TABANI ({_fmt(en_iyi.get('brier_base'), '.4f')}) yenmiyor: "
-                    f"t={_fmt(en_iyi.get('taban_t'), '.2f')} > −{T_ESIK}. ACI DERS #9 — kazanç "
+                    f"t={_fmt(en_iyi.get('taban_t'), '.2f')} > −{_fmt(en_iyi.get('t_esik') or T_ESIK, '.2f')}. ACI DERS #9 — kazanç "
                     "bilgi değil, taban orana büzülme; kalibratör kaydedilmedi.")
             else:
                 lines.append(f"  {source}: KAPI_GECILEMEDI — hiçbir method HEM Brier HEM ECE'de "
                             "OOS'ta iyileşmedi; kalibratör kaydedilmedi.")
+        elif durum == "YETERSIZ" and str(e.get("not") or "").startswith(KAYNAK_YOK):
+            lines.append(f"  {source}: ÖLÇÜLEMEDİ — kaynak yazılmıyor ({e.get('not')}).")
         elif durum == "YETERSIZ":
             lines.append(f"  {source}: YETERSIZ örneklem — OOS'ta ölçülemedi "
                         f"({e.get('not', '?')}).")

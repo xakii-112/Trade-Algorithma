@@ -25,8 +25,10 @@ def _yaz(kok, ad: str, kb: int = 1):
 
 
 def test_eski_karar_logu_aday(tmp_path):
+    """Tur-188 (BULGU-188-2): karar günlüğü YALNIZ açık `karar_days` ile silme adayıdır; varsayılan (0) asla."""
     _yaz(tmp_path, "decision_log_2026_06_01.txt")
-    ad = lr.adaylar(tmp_path, days=30, today=BUGUN)
+    assert lr.adaylar(tmp_path, days=30, today=BUGUN, karar_days=0) == []
+    ad = lr.adaylar(tmp_path, days=30, today=BUGUN, karar_days=30)
     assert [a.yol.name for a in ad] == ["decision_log_2026_06_01.txt"]
 
 
@@ -54,6 +56,23 @@ def test_bugun_ve_dun_dokunulmaz(tmp_path):
 def test_hedef_disi_dosyalar_asla_secilmez(tmp_path, ad):
     _yaz(tmp_path, ad)
     assert lr.adaylar(tmp_path, days=0, today=BUGUN) == []
+
+
+def test_loguru_zaman_damgali_ve_eski_islem_gunlukleri_secilir(tmp_path):
+    """2026-12-16: retention bu iki deseni görmediği için 117 MB birikmişti."""
+    for ad in ("hub.2026-06-01_16-28-04_739578.log", "system.2026-06-02_14-37-23_110004.log",
+               "trade_log_20260601_212135.txt", "hub.2026-07-20_10-00-00_1.log",
+               "trade_log.txt", "hub_server.err.prev.log", "backtest_sweep_2015_2026.json"):
+        _yaz(tmp_path, ad)
+    adlar = {a.yol.name for a in lr.adaylar(tmp_path, days=30, today=BUGUN)}
+    assert adlar == {"hub.2026-06-01_16-28-04_739578.log", "system.2026-06-02_14-37-23_110004.log",
+                     "trade_log_20260601_212135.txt"}
+
+
+def test_gece_gorevi_log_saklamayi_kosar():
+    from pathlib import Path
+    ps = (Path(__file__).resolve().parents[1] / "forward-harness.ps1").read_text(encoding="utf-8-sig")
+    assert "-m nihai.log_retention --apply" in ps
 
 
 def test_tarama_ciktisi_addaki_tarihten_secilir(tmp_path):
@@ -95,7 +114,7 @@ def test_olmayan_dizin_bos_doner(tmp_path):
 def test_varsayilan_kuru_kosudur(tmp_path):
     """EN ÖNEMLİ TEST: apply verilmedikçe hiçbir dosya kaybolmaz."""
     p = _yaz(tmp_path, "decision_log_2026_06_01.txt")
-    ozet = lr.purge(tmp_path, days=30, today=BUGUN)          # apply YOK
+    ozet = lr.purge(tmp_path, days=30, today=BUGUN, karar_days=30)   # apply YOK
     assert ozet["apply"] is False
     assert ozet["aday"] == 1 and ozet["silinen"] == 0
     assert p.exists()                                         # dosya duruyor
@@ -104,7 +123,7 @@ def test_varsayilan_kuru_kosudur(tmp_path):
 def test_apply_ile_silinir(tmp_path):
     p = _yaz(tmp_path, "decision_log_2026_06_01.txt", kb=4)
     korunan = _yaz(tmp_path, "decision_log_2026_07_26.txt")
-    ozet = lr.purge(tmp_path, days=30, apply=True, today=BUGUN)
+    ozet = lr.purge(tmp_path, days=30, apply=True, today=BUGUN, karar_days=30)
     assert ozet["silinen"] == 1 and ozet["bayt"] >= 4096
     assert not p.exists()
     assert korunan.exists()
@@ -123,6 +142,6 @@ def test_kilitli_dosya_islemi_durdurmaz(tmp_path, monkeypatch):
         return gercek(self, *a, **k)
 
     monkeypatch.setattr(lr.Path, "unlink", kilitli)
-    ozet = lr.purge(tmp_path, days=30, apply=True, today=BUGUN)
+    ozet = lr.purge(tmp_path, days=30, apply=True, today=BUGUN, karar_days=30)
     assert ozet["silinen"] == 1
     assert len(ozet["hatalar"]) == 1 and "06_01" in ozet["hatalar"][0]

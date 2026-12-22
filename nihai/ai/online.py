@@ -91,27 +91,45 @@ def _log_loss(p: np.ndarray, y: np.ndarray) -> np.ndarray:
 # 1) ADWIN — veriden pencere seçen sürüklenme dedektörü
 # ---------------------------------------------------------------------------
 def adwin(values: ArrayLike, delta: float = _ADWIN_DELTA,
-          max_window: int = _ADWIN_MAX_WINDOW) -> dict | None:
+          max_window: int = _ADWIN_MAX_WINDOW, *, value_range: float | None = None) -> dict | None:
     """ADWIN (ADaptive WINdowing, Bifet & Gavaldà 2007) — sürüklenme tespiti + pencere seçimi.
 
     Her yeni gözlemde pencere W tüm (W₀|W₁) bölünmelerinde sınanır; ortalamalar
-        |μ₀ − μ₁| ≥ ε_cut = √(2σ²_W·ln(2/δ')/m) + 2·ln(2/δ')/(3m),   m = (1/n₀ + 1/n₁)⁻¹
+        |μ₀ − μ₁| ≥ ε_cut = √(2σ²_W·ln(2/δ')/m) + 2·R·ln(2/δ')/(3m),   m = (1/n₀ + 1/n₁)⁻¹
     kadar ayrışıyorsa W₀ (ESKİ kısım) ATILIR ve o nokta bir DEĞİŞİM olarak kaydedilir. δ'
     Bonferroni düzeltmesidir (δ/ln n) — bu yüzden yanlış-alarm oranı δ ile sınırlıdır.
 
-    `page_hinkley`'e üstünlüğü: eşik/pencere ELDE ayarlanmaz, ölçek-bağımsızdır (varyansı
-    kullanır) ve değişimden SONRA pencere kendini küçültür → tahminci hızla yeni rejime
+    R (Bernstein terimindeki değer ARALIĞI): `value_range` verilirse o (a-priori sınır — ör. 0/1
+    isabet serisi ve oranlar için 1,0; δ garantisi tam), verilmezse PENCERENİN KENDİ aralığı
+    max−min (nedensel; tüm serinin aralığı eşikte look-ahead olurdu — garanti yaklaşıktır).
+    Tur-127 (BULGU-127-22): R eskiden sabit 1,0'dı → girdi [0,1] varsayılıyordu ve docstring'in
+    "ölçek-bağımsız" iddiası yanlıştı: günlük getiride (σ=0,005) 4σ'lık rejim kırılması (−0,01 → +0,01,
+    200 bar) HİÇ yakalanmıyor, aynı seri ×100'de yakalanıyordu. Şimdi adwin(c·x) == adwin(x).
+    Pencere sabitse (R_W = 0) bölme sınanmaz: ε = 0 iken |μ₀−μ₁| ≥ 0 her zaman doğru olurdu.
+
+    `page_hinkley`'e üstünlüğü: eşik/pencere ELDE ayarlanmaz, ölçek-bağımsızdır (varyans + pencere
+    aralığı) ve değişimden SONRA pencere kendini küçültür → tahminci hızla yeni rejime
     uyarlanır. Zayıflığı: O(W) maliyet (bkz. `_ADWIN_MAX_WINDOW`).
 
     Dönüş: {'n','drift_detected','n_drifts','change_points','final_window','final_mean',
     'window_sizes'} · kısa/NaN/geçersiz δ → None."""
     x = _clean_1d(values, min_len=2)
+    if isinstance(delta, bool) or isinstance(max_window, bool) or isinstance(value_range, bool):
+        return None
     try:
         d = float(delta)
-        cap = int(max_window)
-    except (TypeError, ValueError):
+        if isinstance(max_window, float):
+            if not (math.isfinite(max_window) and float(max_window).is_integer()):
+                return None
+            cap = int(max_window)
+        else:
+            cap = int(max_window)
+        r_sabit = None if value_range is None else float(value_range)
+    except (TypeError, ValueError, OverflowError):
         return None
     if x is None or not (0.0 < d < 1.0) or cap < 2 * _ADWIN_MIN_SUB:
+        return None
+    if r_sabit is not None and not (math.isfinite(r_sabit) and r_sabit > 0.0):
         return None
 
     # Pencere Python listesi DEĞİL, numpy tamponu üzerinde [start, end) dilimidir
@@ -138,10 +156,18 @@ def adwin(values: ArrayLike, delta: float = _ADWIN_DELTA,
         n = end - start
         if n >= 2 * _ADWIN_MIN_SUB:
             arr = buf[start:end]
-            var_w = float(np.var(arr))
+            # Tur-161/Tur-200 (17O-10b): hem 1e308 taşmasını hem 1e-170 alt-taşmasını önler.
+            max_abs = float(np.max(np.abs(arr)))
+            scale = max_abs if (math.isfinite(max_abs) and max_abs > 0.0) else 1.0
+            arr_s = arr / scale
+            r_s = (float(r_sabit) / scale) if r_sabit is not None else float(arr_s.max() - arr_s.min())
+            if not math.isfinite(r_s) or r_s <= 0.0:  # sabit pencere / tanımsız aralık → bölme yok
+                sizes[i] = end - start
+                continue
+            var_s = float(np.var(arr_s))
             delta_prime = d / max(math.log(max(n, 2)), 1e-12)
             log_term = math.log(2.0 / delta_prime)
-            csum = np.cumsum(arr)
+            csum = np.cumsum(arr_s)
             total = float(csum[-1])
             # Tüm kesme noktaları vektörel olarak sınanır (döngüsüz — O(W) ama sabit çarpanı
             # küçük). j = sol parçanın uzunluğu.
@@ -152,7 +178,7 @@ def adwin(values: ArrayLike, delta: float = _ADWIN_DELTA,
                 mu0 = csum[j - 1] / n0
                 mu1 = (total - csum[j - 1]) / n1
                 m_harm = 1.0 / (1.0 / n0 + 1.0 / n1)
-                eps = np.sqrt(2.0 * var_w * log_term / m_harm) + 2.0 * log_term / (3.0 * m_harm)
+                eps = np.sqrt(2.0 * var_s * log_term / m_harm) + 2.0 * r_s * log_term / (3.0 * m_harm)
                 hit = np.abs(mu0 - mu1) >= eps
                 if np.any(hit):
                     cut = int(j[np.argmax(hit)])       # en ESKİ geçerli kesme
@@ -160,13 +186,18 @@ def adwin(values: ArrayLike, delta: float = _ADWIN_DELTA,
                     change_points.append(int(i))
         sizes[i] = end - start
     final = np.array(buf[start:end], dtype=float)
+    f_mean = None
+    if final.size:
+        f_scale = max(1.0, float(np.max(np.abs(final))))
+        cand_mean = f_scale * float(np.mean(final / f_scale))
+        f_mean = cand_mean if math.isfinite(cand_mean) else None
     return {
         "n": int(x.size),
         "drift_detected": bool(change_points),
         "n_drifts": len(change_points),
         "change_points": change_points,
         "final_window": int(final.size),
-        "final_mean": float(np.mean(final)) if final.size else None,
+        "final_mean": f_mean,
         "window_sizes": sizes,
     }
 
@@ -174,27 +205,48 @@ def adwin(values: ArrayLike, delta: float = _ADWIN_DELTA,
 # ---------------------------------------------------------------------------
 # 2) Hedge / fixed-share — çevrimiçi uzman birleştirme
 # ---------------------------------------------------------------------------
+def _grup_baslari(gruplar: list | None, n: int) -> list[int] | None:
+    """Ardışık eşit anahtarların başlangıç konumları (gruplar None → her satır ayrı). Uzunluk uyuşmazsa None."""
+    if gruplar is None:
+        return list(range(n))
+    if len(gruplar) != n:
+        return None
+    return [i for i in range(n) if i == 0 or gruplar[i] != gruplar[i - 1]]
+
+
 def running_base_rate(outcomes: ArrayLike, prior: float = 0.5,
-                      prior_weight: float = 2.0) -> np.ndarray | None:
+                      prior_weight: float = 2.0, gruplar: list | None = None) -> np.ndarray | None:
     """KOŞAN taban oranı — t anındaki tahmin yalnız t'den ÖNCEKİ sonuçların (Laplace
     düzeltmeli) ortalamasıdır: (Σy_{<t} + prior·w) / (t + w).
 
     Bu, projedeki tüm kalibrasyon/birleştirme kapılarının kıyas tabanıdır (ACI DERS #9) ve
-    NEDENSELDİR — ilk gözlemde prior'a eşittir, geleceği hiç görmez. Geçersiz → None."""
+    NEDENSELDİR — ilk gözlemde prior'a eşittir, geleceği hiç görmez. Geçersiz → None.
+
+    `gruplar` (Tur-204, BULGU-204-22): satırın karar barı. Aynı barın 27 sembolü AYNI ANDA sonuçlanır; satır satır
+    güncelleme bir sembolün sonucunu aynı barın diğer sembolüne sızdırıyordu. Verilirse grup içi satırlar yalnız önceki
+    grupları görür (None → eski davranış, bit-denk)."""
     y = _binary_outcomes(outcomes)
+    if isinstance(prior, bool) or isinstance(prior_weight, bool):
+        return None
     try:
         p0, w0 = float(prior), float(prior_weight)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if y is None or not (0.0 <= p0 <= 1.0) or w0 <= 0:
+    if y is None or not (math.isfinite(p0) and 0.0 <= p0 <= 1.0) or not (math.isfinite(w0) and w0 > 0.0):
         return None
     csum = np.concatenate([[0.0], np.cumsum(y)[:-1]])
     idx = np.arange(y.size, dtype=float)
+    baslar = _grup_baslari(gruplar, y.size)
+    if baslar is None:
+        return None
+    if gruplar is not None and baslar:
+        tekrar = np.repeat(baslar, np.diff([*baslar, y.size]))
+        csum, idx = csum[tekrar], idx[tekrar]
     return np.asarray((csum + p0 * w0) / (idx + w0), dtype=float)
 
 
 def hedge_combine(expert_preds: ArrayLike, outcomes: ArrayLike, eta: float = 1.0,
-                  share: float = 0.0, include_base: bool = True) -> dict | None:
+                  share: float = 0.0, include_base: bool = True, gruplar: list | None = None) -> dict | None:
     """Üstel ağırlıklı uzman birleştirme (Hedge / Vovk toplama) + opsiyonel FIXED-SHARE.
 
     Her adımda:
@@ -211,21 +263,24 @@ def hedge_combine(expert_preds: ArrayLike, outcomes: ArrayLike, eta: float = 1.0
     ACI DERS #9'un bu modüldeki karşılığı. Kayıp ölçüsü LOG-KAYIP'tır (uygun/proper skor).
 
     Dönüş: {'combined','weights','final_weights','loss_combined','loss_experts','best_expert',
-    'regret','vs_base','n','n_experts'} · uyumsuz/kısa/NaN/aralık dışı → None."""
+    'regret','vs_base','n','n_experts'} · uyumsuz/kısa/NaN/aralık dışı → None.
+    `gruplar`: aynı barın satırları tek adımdır — ağırlık ancak grup bitince güncellenir (bkz. `running_base_rate`)."""
     preds = _clean_2d(expert_preds, min_rows=1, min_cols=1)
     y = _binary_outcomes(outcomes)
+    if isinstance(eta, bool) or isinstance(share, bool):
+        return None
     try:
         eta_f, share_f = float(eta), float(share)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if preds is None or y is None or preds.shape[0] != y.size:
         return None
-    if not (eta_f > 0) or not (0.0 <= share_f <= 1.0):
+    if not (math.isfinite(eta_f) and eta_f > 0.0) or not (math.isfinite(share_f) and 0.0 <= share_f <= 1.0):
         return None
     if np.any(preds < 0.0) or np.any(preds > 1.0):
         return None
     if include_base:
-        base = running_base_rate(y)
+        base = running_base_rate(y, gruplar=gruplar)
         if base is None:
             return None
         preds = np.column_stack([preds, base])
@@ -242,10 +297,19 @@ def hedge_combine(expert_preds: ArrayLike, outcomes: ArrayLike, eta: float = 1.0
     row_min = loss_mat.min(axis=1)
     exp_step = np.exp(-eta_f * (loss_mat - row_min.reshape(-1, 1)))   # kaydırma: taşma koruması
     uniform = np.full(k, 1.0 / k)
-    for t in range(n):
-        weights_hist[t] = w
-        combined[t] = float(np.dot(w, preds[t]))
-        w = w * exp_step[t]
+    baslar = _grup_baslari(gruplar, n)
+    if baslar is None:
+        return None
+    for t, son in zip(baslar, [*baslar[1:], n], strict=True):
+        if son - t == 1:
+            weights_hist[t] = w
+            combined[t] = float(np.dot(w, preds[t]))
+            w = w * exp_step[t]
+        else:
+            weights_hist[t:son] = w
+            combined[t:son] = preds[t:son] @ w
+            toplam = loss_mat[t:son].sum(axis=0)
+            w = w * np.exp(-eta_f * (toplam - toplam.min()))
         total = float(np.sum(w))
         w = uniform.copy() if total <= 0 or not math.isfinite(total) else w / total
         if share_f > 0:
@@ -294,10 +358,19 @@ class FTRLProximal:
     loss_sum: float = field(default=0.0, init=False)
 
     def __post_init__(self) -> None:
+        if isinstance(self.n_features, bool) or not isinstance(self.n_features, int) or self.n_features < 1:
+            raise ValueError("n_features >= 1 tam sayı olmalı")
+        if any(isinstance(v, bool) for v in (self.alpha, self.beta, self.l1, self.l2)):
+            raise ValueError("alpha/beta/l1/l2 bool olamaz")
         f = int(self.n_features)
-        if f < 1:
-            raise ValueError("n_features >= 1 olmalı")
-        if self.alpha <= 0 or self.beta < 0 or self.l1 < 0 or self.l2 < 0:
+        try:
+            prm = (float(self.alpha), float(self.beta), float(self.l1), float(self.l2))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("alpha/beta/l1/l2 sayısal olmalı") from exc
+        # Tur-131 (BULGU-131-O7, Gemini 4. denetim): `nan <= 0` False → alpha=NaN kabul edilip ağırlıklar ilk
+        # güncellemede NaN/0'da donuyordu (predict sabit 0,5).
+        if (not all(math.isfinite(v) for v in prm)
+                or self.alpha <= 0 or self.beta < 0 or self.l1 < 0 or self.l2 < 0):
             raise ValueError("alpha>0, beta/l1/l2 >= 0 olmalı")
         self.n_features = f
         self._z = np.zeros(f + 1, dtype=float)      # son eleman = bias (sabit terim)
@@ -308,9 +381,15 @@ class FTRLProximal:
         FTRL'nin tanımı budur). Son eleman bias'tır."""
         sign = np.sign(self._z)
         w = np.zeros_like(self._z)
-        active = np.abs(self._z) > self.l1
-        denom = (self.beta + np.sqrt(self._n[active])) / self.alpha + self.l2
-        w[active] = -(self._z[active] - sign[active] * self.l1) / denom
+        active = np.isfinite(self._z) & np.isfinite(self._n) & (self._n >= 0.0) & (np.abs(self._z) > self.l1)
+        if not np.any(active):
+            return w
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            denom = (self.beta + np.sqrt(self._n[active])) / self.alpha + self.l2
+            nz = np.isfinite(denom) & (denom > 0.0)
+            idx = np.flatnonzero(active)[nz]
+            vals = -(self._z[idx] - sign[idx] * self.l1) / denom[nz]
+        w[idx] = np.where(np.isfinite(vals), vals, 0.0)
         return w
 
     def _sigmoid(self, xa: np.ndarray, w: np.ndarray) -> float:
@@ -318,6 +397,8 @@ class FTRLProximal:
         yeniden türetilen (saklanmayan) bir büyüklüktür; aynı adımda iki kez hesaplamak
         saf israftı (bkz. `_step`)."""
         z = float(np.dot(w[:-1], xa) + w[-1])
+        if not math.isfinite(z):
+            return 0.5
         return float(1.0 / (1.0 + math.exp(-max(-35.0, min(35.0, z)))))
 
     def predict_one(self, x: ArrayLike) -> float | None:
@@ -327,30 +408,33 @@ class FTRLProximal:
             return None
         return self._sigmoid(xa, self.weights())
 
-    def _step(self, xa: np.ndarray, yf: float) -> tuple[float, float]:
-        """Doğrulanmış tek örnek → (p, loss) ve durum güncellemesi. `weights()` BİR KEZ.
+    def _step(self, xa: np.ndarray, yf: float) -> tuple[float, float, bool]:
+        """Doğrulanmış tek örnek → (p, loss, guncellendi) ve durum güncellemesi. `weights()` BİR KEZ.
 
-        Tur-33 optimizasyonu: eskiden `fit_stream` örnek başına `predict_one`ı İKİ kez
-        çağırıyordu (bir kez kendisi, bir kez `update_one`ın içinden) ve `update_one` ayrıca
-        kendi `weights()`ini alıyordu → örnek başına **3× `weights()`** (her biri ~6 dizi
-        ayırır) + 2× sigmoid. Aritmetik değişmedi, yalnız tekrar kaldırıldı: çıktı bit-denk.
-        """
+        Tur-159 (10Y-12): g² taşması `inf * 0.0 = nan` üzerinden `_z` ve `_n`'yi kalıcı zehirleyip özellik
+        ağırlıklarını kilitliyordu; sonlu olmayan aday adım yazılmadan korunur."""
         w = self.weights()
         p = self._sigmoid(xa, w)
         loss = float(_log_loss(np.array([p]), np.array([yf]))[0])
         full_x = np.concatenate([xa, [1.0]])
-        g = (p - yf) * full_x
-        g2 = g * g
-        sigma = (np.sqrt(self._n + g2) - np.sqrt(self._n)) / self.alpha
-        self._z += g - sigma * w
-        self._n += g2
+        with np.errstate(over="ignore", invalid="ignore"):
+            g = (p - yf) * full_x
+            g2 = g * g
+            sigma = (np.sqrt(self._n + g2) - np.sqrt(self._n)) / self.alpha
+            step_w = np.where(w != 0.0, sigma * w, 0.0)
+            yeni_z = self._z + g - step_w
+            yeni_n = self._n + g2
+        if not (np.all(np.isfinite(yeni_z)) and np.all(np.isfinite(yeni_n))):
+            return p, loss, False
+        self._z = yeni_z
+        self._n = yeni_n
         self.n_seen += 1
         self.loss_sum += loss
-        return p, loss
+        return p, loss, True
 
     def update_one(self, x: ArrayLike, y: float) -> float | None:
         """Tek örnekle güncelle; ÖNCE tahmin edip (prequential) log-kaybı döndürür.
-        Geçersiz girdi → None ve durum DEĞİŞMEZ (kısmi güncelleme yok)."""
+        Geçersiz / taşan girdi → None ve durum DEĞİŞMEZ (kısmi güncelleme yok)."""
         xa = _clean_1d(x, min_len=1)
         if xa is None or xa.size != self.n_features:
             return None
@@ -360,7 +444,8 @@ class FTRLProximal:
             return None
         if yf not in (0.0, 1.0):
             return None
-        return self._step(xa, yf)[1]
+        _p, loss, ok = self._step(xa, yf)
+        return loss if ok else None
 
     def fit_stream(self, x: ArrayLike, y: ArrayLike) -> dict | None:
         """Bir diziyi SIRAYLA işler (tek geçiş, prequential "test-then-train").
@@ -374,7 +459,7 @@ class FTRLProximal:
         for i in range(ya.size):
             # Girdi `_clean_2d` ile zaten sonlu ve doğru genişlikte; satır başına ikinci
             # bir doğrulama turu gereksizdi.
-            preds[i], losses[i] = self._step(xm[i], float(ya[i]))
+            preds[i], losses[i], _ = self._step(xm[i], float(ya[i]))
         w = self.weights()
         return {"preds": preds, "losses": losses, "mean_loss": float(np.mean(losses)),
                 "n": int(ya.size), "nonzero": int(np.sum(w != 0.0)), "weights": w}

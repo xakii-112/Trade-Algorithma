@@ -135,10 +135,46 @@ def _gun(piyasa: str) -> int:
     return P.PIYASALAR.get(piyasa, {}).get("gun", 252)
 
 
-def egitim_maskesi(tarih: pd.DatetimeIndex, yil: int, etiket_gun: int) -> np.ndarray:
-    """Etiketi `yil` başından ÖNCE bilinen satırlar: t + etiket_gun iş günü < yıl başı (takvim
-    yaklaşığı: etiket_gun × 7/5 + 3 gün tampon; tatiller etiketi yalnız GECİKTİRİR → güvenli taraf)."""
-    sinir = pd.Timestamp(f"{yil}-01-01") - pd.Timedelta(days=int(etiket_gun * 7 / 5) + 3)
+def grup_anahtari(P: pd.DataFrame) -> np.ndarray | None:
+    """Havuz panelinde satırın serisi (piyasa, sembol) — etiket ufku SERİ İÇİNDE bar sayılarak bulunur."""
+    if "sembol" not in P.columns:
+        return None
+    pz = P["piyasa"].astype(str).to_numpy() if "piyasa" in P.columns else np.full(len(P), "")
+    return np.char.add(np.char.add(pz.astype(str), "|"), P["sembol"].astype(str).to_numpy().astype(str))
+
+
+def etiket_sonu(tarih: pd.DatetimeIndex, gruplar: np.ndarray, etiket_gun: int) -> np.ndarray:
+    """Her satırın etiketinin dayandığı SON barın tarihi: aynı serideki (grup) `etiket_gun` bar sonrası. Seri
+    sonunda (etiket henüz yok) NaT."""
+    t = pd.DatetimeIndex(tarih).to_numpy()
+    sira = np.lexsort((t, gruplar))
+    g_s, t_s = gruplar[sira], t[sira]
+    son = np.full(len(t), np.datetime64("NaT"), dtype=t.dtype)
+    ileri = np.arange(len(t)) + int(etiket_gun)
+    gecerli = ileri < len(t)
+    ayni = np.zeros(len(t), dtype=bool)
+    ayni[gecerli] = g_s[ileri[gecerli]] == g_s[gecerli]
+    sonuc_s = np.full(len(t), np.datetime64("NaT"), dtype=t.dtype)
+    sonuc_s[ayni] = t_s[ileri[ayni]]
+    son[sira] = sonuc_s
+    return son
+
+
+def egitim_maskesi(tarih: pd.DatetimeIndex, yil: int, etiket_gun: int,
+                   gruplar: np.ndarray | None = None) -> np.ndarray:
+    """Etiketi `yil` başından ÖNCE bilinen satırlar: t + etiket_gun BAR < yıl başı.
+
+    Tur-134 (BULGU-134-K8, Gemini 6. denetim): sınır takvim yaklaşığıydı (etiket_gun × 7/5 + 3 gün = 33 gün); Aralık'ta
+    ≥ 2 tatili olan piyasalarda (XETRA, B3, UK, TSE; 2018-12-05 yaslı NYSE) t + 21/22 bar doğrudan test yılının Ocak
+    ayına taşıyordu — gerçek önbellekte 760 `yA` + 280 `rv21` eğitim satırı test yılına sızdı. `gruplar` (seri
+    anahtarı) verilirse etiket sonu seri içinde BAR sayılarak bulunur (kesin) — araştırma çağıranlarının hepsi verir.
+    Verilmezse ESKİ takvim formülü BİT-DENK kalır: kilitli σ_ML21 ileri sınaması (`ileri_sigma_ml21`, ön-kayıt
+    2026-09-26) bu yolu kullanır ve ön-kayıtlı tarif değiştirilemez (sızıntı payı orada belgelidir)."""
+    bas = pd.Timestamp(f"{yil}-01-01")
+    if gruplar is not None:
+        son = etiket_sonu(tarih, np.asarray(gruplar), etiket_gun)
+        return np.asarray(~pd.isna(son) & (son < np.datetime64(bas)))
+    sinir = bas - pd.Timedelta(days=int(etiket_gun * 7 / 5) + 3)
     return np.asarray(tarih < sinir)
 
 
@@ -154,7 +190,7 @@ def trend_tahmin(P: pd.DataFrame) -> pd.DataFrame:
         P[k] = np.nan
     ok = (P[A_OZ].notna().all(axis=1) & np.isfinite(P[A_OZ]).all(axis=1)).to_numpy()
     for yil in TEST_YILLARI:
-        tr = ok & P["yA"].notna().to_numpy() & egitim_maskesi(P.index, yil, ILERI + 1)
+        tr = ok & P["yA"].notna().to_numpy() & egitim_maskesi(P.index, yil, ILERI + 1, grup_anahtari(P))
         te = ok & np.asarray(P.index.year == yil)
         if tr.sum() < 5000 or te.sum() == 0:
             continue
@@ -254,7 +290,7 @@ def vol_tahmin(P: pd.DataFrame, modeller: dict | None = None) -> pd.DataFrame:
     hedef = np.log(P["r2_ileri"].to_numpy() + EPS)
     ok = P[B_OZ].notna().all(axis=1).to_numpy() & np.isfinite(P[B_OZ].to_numpy()).all(axis=1)
     for yil in TEST_YILLARI:
-        tr = ok & np.isfinite(hedef) & egitim_maskesi(P.index, yil, 1)
+        tr = ok & np.isfinite(hedef) & egitim_maskesi(P.index, yil, 1, grup_anahtari(P))
         te = ok & np.asarray(P.index.year == yil)
         if tr.sum() < 5000 or te.sum() == 0:
             continue
@@ -328,7 +364,9 @@ def sigma_degerlendir(P: pd.DataFrame, bas: str, son: str) -> dict:
         gun = _gun(pz)
         seri: dict[str, list[pd.Series]] = {k: [] for k in ("kural_ewma", "kural_ml", "sabit_ewma", "sabit_ml")}
         for _s, g0 in gp.groupby("sembol", sort=False):
-            sig_ml = np.sqrt(P.loc[P["sembol"] == _s, "ml_f"])      # σ̄ tüm ÖNCEKİ ML öngörülerinden
+            # Tur-134 (BULGU-134-O2): sorgu `piyasa` süzgeci taşımıyordu → ABD ile ABD_izleme'de ortak 7 sembol yinelenen
+            # tarih indeksi kurup `.reindex` "duplicate labels" ile çöküyordu.
+            sig_ml = np.sqrt(P.loc[(P["sembol"] == _s) & (P["piyasa"] == pz), "ml_f"])   # σ̄ tüm ÖNCEKİ ML öngörülerinden
             sbar_ml = sig_ml.expanding(min_periods=63).mean()
             olcek_ml = np.minimum(sbar_ml / sig_ml, 2.0).reindex(g0.index)
             g = g0[np.isfinite(olcek_ml.to_numpy()) & np.isfinite(g0["olcek"].to_numpy())]

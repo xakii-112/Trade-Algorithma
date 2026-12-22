@@ -43,31 +43,44 @@ def test_verdict_no_data():
     assert v["hit_rate"] is None
 
 
+# Tur-112 (BULGU-112-3): `verdict` gece raporunun hükmüyle AYNI kuralı uygular (örneklem ≥500 çözüm + ≥10 gün +
+# Wilson %95 GA). Eski testler n=100-200'de etiket bekliyordu — o örneklemde %53 isabetin GA'sı [0,43-0,63]'tür ve
+# "zayıf-pozitif" iddiası gürültüydü. Eşik testleri artık kapıyı geçen örneklemde koşar.
+_K = {"resolved": 5000, "days_span": 30}
+
+
 def test_verdict_no_edge_near_coinflip():
-    v = pt.verdict({"resolved": 200, "hit_rate": 0.51})
-    assert v["label"] == "NO_EDGE"          # edge 0.01 < 0.03
+    v = pt.verdict({**_K, "hit_rate": 0.51})
+    assert v["label"] == "NO_EDGE"          # edge 1pp < 3pp
     assert v["edge_pp"] == 1.0
 
 
 def test_verdict_weak_positive():
-    v = pt.verdict({"resolved": 200, "hit_rate": 0.60})
+    v = pt.verdict({**_K, "hit_rate": 0.60})
     assert v["label"] == "WEAK_POSITIVE"
     assert v["edge_pp"] == 10.0
     assert v["hit_rate"] == 0.60
 
 
 def test_verdict_inverted():
-    v = pt.verdict({"resolved": 200, "hit_rate": 0.40})
+    v = pt.verdict({**_K, "hit_rate": 0.40})
     assert v["label"] == "INVERTED"         # isabet <%50 → ters yön
     assert v["edge_pp"] == 10.0
 
 
 def test_verdict_edge_boundary_is_strict():
-    # edge tam 0.03 → NO_EDGE DEĞİL (eşik katı '<'): 0.53 → WEAK_POSITIVE, 0.47 → INVERTED,
-    # 0.52 (edge 0.02) → NO_EDGE.
-    assert pt.verdict({"resolved": 100, "hit_rate": 0.53})["label"] == "WEAK_POSITIVE"
-    assert pt.verdict({"resolved": 100, "hit_rate": 0.47})["label"] == "INVERTED"
-    assert pt.verdict({"resolved": 100, "hit_rate": 0.52})["label"] == "NO_EDGE"
+    # edge tam 3pp → NO_EDGE DEĞİL (eşik katı '<'): 0.53 → WEAK_POSITIVE, 0.47 → INVERTED, 0.52 (2pp) → NO_EDGE.
+    assert pt.verdict({**_K, "hit_rate": 0.53})["label"] == "WEAK_POSITIVE"
+    assert pt.verdict({**_K, "hit_rate": 0.47})["label"] == "INVERTED"
+    assert pt.verdict({**_K, "hit_rate": 0.52})["label"] == "NO_EDGE"
+
+
+def test_verdict_kucuk_orneklemde_kenar_iddia_etmez():
+    """Tur-112: eski pano hükmü n=100'de %53'ü WEAK_POSITIVE, %47'yi INVERTED basıyordu."""
+    assert pt.verdict({"resolved": 100, "days_span": 30, "hit_rate": 0.53})["label"] == "INSUFFICIENT"
+    assert pt.verdict({"resolved": 600, "days_span": 30, "hit_rate": 0.53})["label"] == "NO_EDGE"   # GA 0,5'i içerir
+    assert pt.verdict({"resolved": 5000, "hit_rate": 0.60})["label"] == "INSUFFICIENT"              # süre bilinmiyor
+    assert pt.verdict({"resolved": 5000, "hit_rate": 0.60}, days_span=30)["label"] == "WEAK_POSITIVE"
 
 
 # --------------------------------------------------- C1: tz-aware kayıt / tz-naive çözüm

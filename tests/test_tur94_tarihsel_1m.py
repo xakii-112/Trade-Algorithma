@@ -74,7 +74,10 @@ def test_orta_capa_seans_sinirinda_satir_yok():
     from nihai.execution.prediction_tracker import _pos_map
     pm = _pos_map(df)
     assert b.taraf_getirisi(df, pm, 2, "LONG") is None                  # sonraki bar ertesi gün
-    assert b.taraf_getirisi(df, pm, 2, "LONG", capa="kapanis_i") is not None
+    # Tur-128 (BULGU-128-61): ufuk içinde HİÇ bar yoksa (seansın son barı) satır kendi kapanışıyla (0 dk) çözülmez —
+    # eskiden kapanis_i çapası sıfır getirili (beraberlik = ıska) bir satır üretiyordu.
+    assert b.taraf_getirisi(df, pm, 2, "LONG", capa="kapanis_i") is None
+    assert b.taraf_getirisi(df, pm, 0, "LONG", capa="kapanis_i") is not None     # ufuk içinde bar var
     with pytest.raises(ValueError):
         b.taraf_getirisi(df, pm, 0, "LONG", capa="kotasyon")
 

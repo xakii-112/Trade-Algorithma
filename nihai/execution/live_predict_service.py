@@ -19,6 +19,7 @@ DÜRÜST ÇERÇEVE (live_predict.py ile aynı):
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import threading
 import time
@@ -42,6 +43,7 @@ from nihai.signals.strategy import (
     _SharedIndicators,
     ema,
     generate_signal,
+    is_quant_label,
     last_valid,
     vote,
 )
@@ -207,7 +209,7 @@ def _load_calibration(interval: str | None = None) -> list | None:
 
 def _apply_calibration(points: list | None, confidence: float) -> float | None:
     """Ham güveni gerçekleşen-isabet olasılığına eşle (parçalı-doğrusal interpolasyon)."""
-    if not points:
+    if not points or not math.isfinite(confidence):  # Tur-161 (11O-8): NaN/Inf güven clamp'lenmez
         return None
     if confidence <= points[0][0]:
         return points[0][1]
@@ -428,6 +430,11 @@ def _signal_pwin(sig, gate, df) -> tuple[float | None, str | None]:
     """
     md = getattr(sig, "metadata", None) or {}
     side = _candidate_side(sig)
+    # Tur-134 (BULGU-134-K11): meta kapı quant sinyalinde KAPSAM DIŞIDIR (BULGU-97-4: TA özellikleriyle eğitilen model
+    # quant adayına dağılım-dışı p_win≈0 basar). K11 onarımıyla quant adayları yeniden doğduğundan, aşağıdaki
+    # `gate.probability` yedeği o doymuş değeri pwin kolonuna yazıp kanıt döngüsünü (gate_sim / kalibrasyon) kirletirdi.
+    if is_quant_label(md.get("strategy")):
+        return None, side
     if sig.action in (SignalAction.LONG, SignalAction.SHORT):
         p = md.get("meta_p_win")
         if p is None:
@@ -435,11 +442,27 @@ def _signal_pwin(sig, gate, df) -> tuple[float | None, str | None]:
                 p = gate.probability(df, sig)
             except Exception:
                 p = None
-        return (None if p is None else float(p)), side
+        return _sonlu_ya_da_none(p), side
     p = md.get("meta_p_win")
     if p is not None:
-        return float(p), side
+        return _sonlu_ya_da_none(p), side
     return None, None
+
+
+def _sonlu_ya_da_none(x: object) -> float | None:
+    """Tur-135 (BULGU-135-8Y5, Gemini 8. denetim): NaN `pwin` satıra ve `/api/predictions` yanıtına aynen geçip
+    HTTP 500 veriyordu (`live_predict._run` aynı değeri None'a çekiyordu; bu kopya atlanmıştı)."""
+    try:
+        f = float(x)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _sonlu_ya_da_sifir(x: object) -> float:
+    """`float(x or 0.0)` NaN'ı GEÇİRİR (bool(nan) is True) → stop/target/rr/quality için sonlu değilse 0 (= "yok")."""
+    f = _sonlu_ya_da_none(x)
+    return 0.0 if f is None else f
 
 
 def _symbols() -> list[str]:
@@ -480,6 +503,9 @@ class PredictionService:
         # Tur-84: sembol → (ET işlem günü, seans açılışı | None, çekim anı). Açılış gün içinde SABİTTİR
         # → sembol başına günde bir 1d çekimi; başarısız çekim kısa süre (`_ACILIS_NEG_TTL`) bekletilir.
         self._acilis_memo: dict[str, tuple[date, float | None, float]] = {}
+        # Tur-134 (BULGU-134-K11): sembol → (ET günü, KAPANMIŞ günlük barlar | None, geçerlilik sonu). quant_trend kararı
+        # günlüktür → sembol başına günde bir 1d çekimi; eksik/başarısız çekim kısa süre (`_ACILIS_NEG_TTL`) bekletilir.
+        self._gunluk_memo: dict[str, tuple[date, Any, float]] = {}
         # #4 hesaplama: ağır işi (generate_signal + HTF + gösterge) bar başına bir kez yap.
         self._sig_cache: dict[str, dict] = {}   # symbol -> {ts, sig, e20..adx, htf_dir, day_open}
         # Döngü-başı bağlam (tüm sembollerde ortak): piyasa-geneli rejim + açık/kapalı.
@@ -553,13 +579,39 @@ class PredictionService:
         self._acilis_memo[symbol] = (gun, o, time.monotonic())
         return o
 
+    def _gunluk_kapanmis(self, symbol: str, bar_ts):
+        """Tur-134 (BULGU-134-K11, Gemini 7. denetim): quant_trend için KAPANMIŞ günlük barlar (canlı tarama
+        `main._gunluk_barlar` ve `/api/analyze` ile aynı kaynak). Eksik çerçeve (< _QUANT_MIN_BAR) ya da hata yalnız
+        `_ACILIS_NEG_TTL` saklanır, sonra yeniden istenir (BULGU-109-3 dersi)."""
+        from nihai.data.market_calendar import kapanmis_gunluk
+        from nihai.signals.quant import CANLI_GUNLUK_BAR, MIN_BAR
+        try:
+            gun = _et_gunu(bar_ts)
+        except Exception:
+            return None
+        hit = self._gunluk_memo.get(symbol)
+        if hit and hit[0] == gun and time.monotonic() < hit[2]:
+            return hit[1]
+        df = None
+        try:
+            assert self._provider is not None
+            df = kapanmis_gunluk(self._provider.get_bars(symbol, "1d", lookback_bars=CANLI_GUNLUK_BAR))
+        except Exception as e:
+            logger.debug(f"[predict] {symbol} günlük barlar okunamadı: {e}")
+        tam = df is not None and not getattr(df, "empty", True) and len(df) >= MIN_BAR
+        self._gunluk_memo[symbol] = (gun, df, time.monotonic() + (86400.0 if tam else _ACILIS_NEG_TTL))
+        return df
+
     def _bar_context(self, symbol: str, df) -> dict:
         """#4 — bar başına BİR kez hesaplanan ağır bağlam (generate_signal + HTF + gösterge).
         last_bar_ts değişene kadar cache'ten servis edilir; her döngüde yeniden hesaplanmaz."""
         assert self._provider is not None   # _run() bunu set ettikten sonra çağrılır
         ts = str(df.index[-1])
         hit = self._sig_cache.get(symbol)
-        if hit and hit.get("ts") == ts:
+        # Tur-131 (BULGU-131-M7, Gemini 4. denetim): önbellek yalnız `ts` ile anahtarlıydı → seans KAPALI iken
+        # önbelleğe giren son bar, seans açılınca aynı `ts` ile geldiğinde gölge kasaların `isle` adımı hiç koşmuyordu
+        # (o barın kararı kasalara hiç ulaşmıyordu). Kasa adımı koşmamış bir önbellek girdisi seans açıkken yenilenir.
+        if hit and hit.get("ts") == ts and (hit.get("_golge_islendi") or self._cycle_market_open is not True):
             return hit
         close = df["close"]
         # HTF (üst zaman dilimi) trend yönü — #3. Ağ çağrısı; bar başına bir kez.
@@ -576,12 +628,22 @@ class PredictionService:
         # Tur-7 önbelleği bar başına BİR kez kurulur ve üç tüketiciye de o geçer;
         # `_SharedIndicators` aynı fonksiyonları aynı argümanlarla çağırır → bit-denk.
         shared = _SharedIndicators(df)
-        sig = generate_signal(symbol, df, shared=shared, live_interval=self.interval)
+        # Tur-134 (BULGU-134-K11, Gemini 7. denetim): aktif strateji quant_trend iken `df_daily` geçilmiyordu → 1m barla
+        # her çağrı `WAIT (QUANT_GUNLUK_BAR_GEREKLI)`; 2026-09-24 → 12-03 arası 158.016 ardışık satırın tamamı WAIT oldu,
+        # aday doğmadığı için pwin/nöral/AI kolonları ve gece kalibrasyonları (n=0) 71 gün durdu. Canlı tarama (`main.py`)
+        # ve `/api/analyze` (Tur-106 BULGU-106-27) günlük barları geçiyordu; kardeş servis atlanmıştı.
+        from nihai.runtime_strategy import apply as _strateji_sec
+        strateji = _strateji_sec()
+        df_gunluk = self._gunluk_kapanmis(symbol, df.index[-1]) if strateji == "quant_trend" else None
+        sig = generate_signal(symbol, df, shared=shared, strategy_mode=strateji, live_interval=self.interval,
+                              df_daily=df_gunluk)
         adx_series = shared.adx_series()
         ctx = {
             "ts": ts,
             "sig": sig,
-            "last_close": float(close.iloc[-1]),
+            # Tur-157 (BULGU-157-O4, Gemini 9. nesil): son bar kapanışı NaN gelince `price`/`bar_close`/`chg_pct` NaN
+            # yazılıyordu (`float(x or 0)` NaN'ı geçirir). Son SONLU kapanış; hiç yoksa 0 (= ölçülemedi, gölge yön kurulmaz).
+            "last_close": _sonlu_ya_da_sifir(_last_valid(close)),
             "e20": _last_valid(shared.ema(20)), "e50": _last_valid(shared.ema(50)),
             "r": _last_valid(shared.rsi14()), "a": _last_valid(shared.atr14()),
             "adx_v": _last_valid(adx_series), "htf_dir": htf_dir, "day_open": day_open,
@@ -647,8 +709,13 @@ class PredictionService:
         # `conf_bar` deftere yazılanla AYNI sayıdır (`_yon_guven` tek kaynak): köprü kasasının dondurulmuş kuralı onu okur.
         if self._cycle_market_open is True:
             from nihai.execution import golge_kasalar
+            prov = self._provider
             golge_kasalar.isle(symbol, df, shared,
-                               conf_bar=self._yon_guven(ctx, float(close.iloc[-1]))[1])
+                               conf_bar=self._yon_guven(ctx, cast("float", ctx["last_close"]))[1],  # Tur-161 (11O-8)
+                               # Tur-110 (BULGU-110-1): kesinti 220 barlık pencereyi aşarsa kasa imlece kadar telafi eder
+                               getir=(None if prov is None else
+                                      lambda iv, n, _s=symbol: prov.get_bars(_s, iv, lookback_bars=n)))
+        ctx["_golge_islendi"] = self._cycle_market_open is True
         self._sig_cache[symbol] = ctx
         return ctx
 
@@ -734,9 +801,17 @@ class PredictionService:
             except Exception:
                 live_price = bid = ask = 0.0
 
-        price = float(sig.price or last_close)
+        # Tur-134 (BULGU-134-M31, Gemini 7. denetim): `bool(nan)` True → `sig.price=NaN` `or` yedeğini atlayıp NaN fiyatı
+        # yayınlıyor, `/api/predictions` JSON serileştirmede HTTP 500 veriyordu. Sonlu-pozitif değilse son kapanış.
+        try:
+            _sp = float(sig.price) if sig.price is not None else 0.0
+        except (TypeError, ValueError):
+            _sp = 0.0
+        price = _sp if math.isfinite(_sp) and _sp > 0 else float(last_close)
         if live_price > 0:
-            spread = (ask - bid) / live_price if (bid > 0 and ask > 0) else 1.0
+            # Tur-128 (BULGU-128-80): ters (bid > ask) kotasyon negatif makasla eşiği geçip bozuk canlı fiyatı
+            # yayınlatıyordu → ters kotasyon "makas ölçülemez" (1,0) sayılır.
+            spread = (ask - bid) / live_price if (bid > 0 and ask > 0 and ask >= bid) else 1.0
             dev = abs(live_price - last_close) / last_close if last_close > 0 else 1.0
             if spread <= self._max_spread and dev <= self._max_dev:
                 price = live_price
@@ -833,10 +908,10 @@ class PredictionService:
             # `hit_bar` olarak ayrıştırır; yön becerisi ile uygulama maliyeti karışmasın.
             "bar_close": float(last_close or 0.0),
             "chg_pct": chg_pct,
-            "stop": float(sig.stop or 0.0),
-            "target": float(sig.target or 0.0),
-            "rr": float(sig.rr_ratio or 0.0),
-            "quality": float(sig.quality_score or 0.0),
+            "stop": _sonlu_ya_da_sifir(sig.stop),
+            "target": _sonlu_ya_da_sifir(sig.target),
+            "rr": _sonlu_ya_da_sifir(sig.rr_ratio),
+            "quality": _sonlu_ya_da_sifir(sig.quality_score),
             "pwin": pwin,
             "pwin_side": pwin_side,
             "meta_model_id": (sig.metadata.get("meta_model_id") or getattr(self._gate, "model_id", None)) if pwin is not None else None,
@@ -878,123 +953,137 @@ class PredictionService:
 
         try:
             while not self._stop.is_set():
-                from nihai.signals.model_promotion import policy_revision
-                gate = get_gate()
-                revision = policy_revision()
-                if gate is not self._gate or revision != getattr(self, "_policy_revision", None):
-                    self._gate = gate
-                    self._policy_revision = revision
-                    self._sig_cache.clear()
-                    meta_kind = gate.kind if gate.active else None
-                symbols = _symbols()
-                t0 = time.monotonic()
-                # Kalibrasyon eğrisi diskte tazelendiyse bu turdan itibaren geçerli olsun
-                # (Tur-28: 7/24 süreçte bayat eğri). Değişmediyse maliyet tek stat().
-                self._calib = _load_calibration(self.interval)
-                self._band = _load_band(self.interval)          # Tur-84: aynı tazelik sözleşmesi
-                # Döngü-başı ortak bağlam: piyasa açık/kapalı + piyasa-geneli rejim (#3).
                 try:
-                    self._cycle_market_open = bool(is_market_open())
-                except Exception:
-                    self._cycle_market_open = None
-                try:
-                    bench_df = self._provider.get_bars(self._bench, "1d", lookback_bars=220)
-                    self._cycle_regime = compute_regime(bench_df).regime
-                except Exception:
-                    self._cycle_regime = None
-                # BULGU-59-7: tur bağlamını SABİTLE (bir önceki turun tamamlanmış ölçümü
-                # + TTL'li çapraz varlık). `_track` kapalıyken hiç ödenmez.
-                if self._track:
-                    self._cycle_ctx = self._mkt_ctx.snapshot()
-                    self._cycle_ctx.update(self._cross_asset())
-                    self._cycle_bench_close = self._bench_series()
-                # PARALEL: 30 sembolü eşzamanlı hesapla (sıralı ~30×gecikme yerine ~1×).
-                rows: list[dict] = list(pool.map(_safe_row, symbols))
-                # BULGU-59-7: turu KAPAT — yalnız bu turda gerçekten yeni gözlem düştüyse
-                # (gösterge önbelleği yüzünden bu bar başına BİR kez olur; her ~20 sn'lik
-                # turda ilerletmek McClellan geçmişini sahte biçimde düzleştirirdi).
-                if self._track and self._mkt_ctx.pending():
-                    self._mkt_ctx.roll()
-                cycle_ms = int((time.monotonic() - t0) * 1000)
-
-                # #3 — kapalı-döngü kaydı: yönlü tahminleri bar başına bir kez diske yaz.
-                # Sadece piyasa açıkken (kapalıyken bar değişmez → dedup zaten engeller).
-                if self._track and self._cycle_market_open is not False:
+                    from nihai.signals.model_promotion import policy_revision
+                    gate = get_gate()
+                    revision = policy_revision()
+                    if gate is not self._gate or revision != getattr(self, "_policy_revision", None):
+                        self._gate = gate
+                        self._policy_revision = revision
+                        self._sig_cache.clear()
+                        meta_kind = gate.kind if gate.active else None
+                    symbols = _symbols()
+                    t0 = time.monotonic()
+                    # Kalibrasyon eğrisi diskte tazelendiyse bu turdan itibaren geçerli olsun
+                    # (Tur-28: 7/24 süreçte bayat eğri). Değişmediyse maliyet tek stat().
+                    self._calib = _load_calibration(self.interval)
+                    self._band = _load_band(self.interval)          # Tur-84: aynı tazelik sözleşmesi
+                    # Döngü-başı ortak bağlam: piyasa açık/kapalı + piyasa-geneli rejim (#3).
                     try:
-                        from nihai.execution.prediction_tracker import record
-                        record(rows, self.interval)
-                    except Exception as e:
-                        logger.debug(f"[predict] track kaydı atlandı: {e}")
-                for r in rows:
-                    r.pop("_feats", None)   # yalnız disk-log içindi; web/state'e taşınmaz
-                    r.pop("_neural", None)  # aynısı gölge p_win için (ANAYASA: karar yüzeyi değil)
-                    r.pop("_dirbar", None)  # aynısı gölge yön hipotezi için (Tur-20)
-                    r.pop("_dirlive", None)  # aynısı karşı (canlı) yön varyantı için (Tur-83)
-                    r.pop("_obs", None)     # aynısı gölge ölçüm paketi için (Tur-37)
-                    r.pop("_ai", None)      # aynısı iç AI verdikti için (Tur-38B)
+                        self._cycle_market_open = bool(is_market_open())
+                    except Exception:
+                        self._cycle_market_open = None
+                    try:
+                        bench_df = self._provider.get_bars(self._bench, "1d", lookback_bars=220)
+                        self._cycle_regime = compute_regime(bench_df).regime
+                    except Exception:
+                        self._cycle_regime = None
+                    # BULGU-59-7: tur bağlamını SABİTLE (bir önceki turun tamamlanmış ölçümü
+                    # + TTL'li çapraz varlık). `_track` kapalıyken hiç ödenmez.
+                    if self._track:
+                        self._cycle_ctx = self._mkt_ctx.snapshot()
+                        self._cycle_ctx.update(self._cross_asset())
+                        self._cycle_bench_close = self._bench_series()
+                    # PARALEL: 30 sembolü eşzamanlı hesapla (sıralı ~30×gecikme yerine ~1×).
+                    rows: list[dict] = list(pool.map(_safe_row, symbols))
+                    # BULGU-59-7: turu KAPAT — yalnız bu turda gerçekten yeni gözlem düştüyse
+                    # (gösterge önbelleği yüzünden bu bar başına BİR kez olur; her ~20 sn'lik
+                    # turda ilerletmek McClellan geçmişini sahte biçimde düzleştirirdi).
+                    if self._track and self._mkt_ctx.pending():
+                        self._mkt_ctx.roll()
+                    cycle_ms = int((time.monotonic() - t0) * 1000)
 
-                # Sırala: aksiyon (LONG/SHORT üstte) → P(win) → SEMBOL.
-                # TUR-47: üçüncü anahtar `-confidence` İDİ ve bu bir İDDİADIR ("yüksek güven
-                # önce bakılmayı hak eder"). Canlı defter tersini ölçtü: conf>=0.66 sınıfı
-                # isabet %43,95 ↔ conf<0.40 sınıfı %50,94 (n=63.237, z=+14,4; hem zaman hem
-                # sembol bölmesinde). Anahtar TERSİNE ÇEVRİLMEDİ (ACI DERS #3/#7: aleyhte
-                # kanıt kenar üretmez) — iddia KALDIRILDI. Sembol, sıralamayı deterministik
-                # tutan ama hiçbir şey iddia etmeyen tek eşit-güçlü anahtardır (boş bırakmak
-                # eşitlikte tabloyu her döngüde oynatırdı). SATIR KÜMESİ AYNI; yalnız
-                # pwin'i eşit/None olan satırların kendi arasındaki sırası değişir.
-                rows.sort(key=lambda r: (self._ORDER.get(r["action"], 9),
-                                         -(r["pwin"] if r["pwin"] is not None else -1.0),
-                                         r["symbol"]))
-                actionable = sum(1 for r in rows if r["action"] in ("LONG", "SHORT"))
-                ups = sum(1 for r in rows if r["direction"] == "+")
-                downs = sum(1 for r in rows if r["direction"] == "-")
-                confs = [r["confidence"] for r in rows if r["action"] not in ("NODATA", "ERROR")]
-                avg_conf = round(sum(confs) / len(confs), 3) if confs else 0.0
-                # Kalibre olasılık ortalaması = DÜRÜST başlık metriği (ham güven yanıltıcı).
-                # ~0.50'ye yakınsa pano bunu nötr/gri gösterir = "öngörü gücü yok".
-                cals = [r["prob_cal"] for r in rows if r.get("prob_cal") is not None]
-                avg_prob_cal = round(sum(cals) / len(cals), 3) if cals else None
-                market_open = self._cycle_market_open
+                    # #3 — kapalı-döngü kaydı: yönlü tahminleri bar başına bir kez diske yaz.
+                    # Sadece piyasa açıkken (kapalıyken bar değişmez → dedup zaten engeller).
+                    if self._track and self._cycle_market_open is not False:
+                        try:
+                            from nihai.execution.prediction_tracker import record
+                            record(rows, self.interval)
+                        except Exception as e:
+                            # Tur-188 (BULGU-188-5): kilit zaman aşımı artık `record` içinde bekletilir; buraya
+                            # düşen GERÇEK bir yazım hatasıdır → görünür olmalı (eskiden DEBUG'da kayboluyordu).
+                            logger.warning(f"[predict] track kaydı atlandı: {e}")
+                    for r in rows:
+                        r.pop("_feats", None)   # yalnız disk-log içindi; web/state'e taşınmaz
+                        r.pop("_neural", None)  # aynısı gölge p_win için (ANAYASA: karar yüzeyi değil)
+                        r.pop("_dirbar", None)  # aynısı gölge yön hipotezi için (Tur-20)
+                        r.pop("_dirlive", None)  # aynısı karşı (canlı) yön varyantı için (Tur-83)
+                        r.pop("_obs", None)     # aynısı gölge ölçüm paketi için (Tur-37)
+                        r.pop("_ai", None)      # aynısı iç AI verdikti için (Tur-38B)
 
-                with self._lock:
-                    self._rows = rows
-                    self._meta = {
-                        "updated": datetime.now().isoformat(timespec="seconds"),
-                        "source": src,
-                        "interval": self.interval,
-                        "refresh_sec": self.refresh,
-                        "meta_model": meta_kind,
-                        # Tur-44: `meta_model` yalnız MODEL ADIdır; kapının fiilen
-                        # üretip üretmediğini `meta_gate.durum` söyler (SUSUYOR =
-                        # model yüklü ama sorulan her soruda hata → pano bunu görmeli).
-                        "meta_gate": gate_health(),
-                        "symbols": len(rows),
-                        "actionable": actionable,
-                        "ups": ups,
-                        "downs": downs,
-                        "avg_confidence": avg_conf,
-                        "avg_prob_cal": avg_prob_cal,
-                        "cycle_ms": cycle_ms,
-                        "market_open": market_open,
-                        "regime": self._cycle_regime,
-                        "calibrated": self._calib is not None,
-                        # Aralığın YÜRÜYEN (örneklem-dışı) kapsaması — pano başlığı nominal %80'i
-                        # değil ölçülen sayıyı gösterir; aralık yoksa None.
-                        "band_coverage": ((self._band or {}).get("meta", {})
-                                          .get("yuruyen", {}).get("kapsama")),
-                        "htf_interval": self._htf_interval,
-                        "stream": _find_stream_status(self._provider),
-                        "error": None,
-                    }
+                    # Sırala: aksiyon (LONG/SHORT üstte) → P(win) → SEMBOL.
+                    # TUR-47: üçüncü anahtar `-confidence` İDİ ve bu bir İDDİADIR ("yüksek güven
+                    # önce bakılmayı hak eder"). Canlı defter tersini ölçtü: conf>=0.66 sınıfı
+                    # isabet %43,95 ↔ conf<0.40 sınıfı %50,94 (n=63.237, z=+14,4; hem zaman hem
+                    # sembol bölmesinde). Anahtar TERSİNE ÇEVRİLMEDİ (ACI DERS #3/#7: aleyhte
+                    # kanıt kenar üretmez) — iddia KALDIRILDI. Sembol, sıralamayı deterministik
+                    # tutan ama hiçbir şey iddia etmeyen tek eşit-güçlü anahtardır (boş bırakmak
+                    # eşitlikte tabloyu her döngüde oynatırdı). SATIR KÜMESİ AYNI; yalnız
+                    # pwin'i eşit/None olan satırların kendi arasındaki sırası değişir.
+                    # Tur-134 (BULGU-134-M31): Tur-132 M15 NaN pwin sırasını `live_predict.py`'de düzeltti, bu kopya
+                    # atlanmıştı (NaN Timsort'un zayıf-sıra aksiyomunu kırar). Ortak anahtar `_pwin_sirasi`.
+                    from nihai.execution.live_predict import _pwin_sirasi
+                    rows.sort(key=lambda r: (self._ORDER.get(r["action"], 9),
+                                             -_pwin_sirasi(r["pwin"]),
+                                             r["symbol"]))
+                    actionable = sum(1 for r in rows if r["action"] in ("LONG", "SHORT"))
+                    ups = sum(1 for r in rows if r["direction"] == "+")
+                    downs = sum(1 for r in rows if r["direction"] == "-")
+                    confs = [r["confidence"] for r in rows if r["action"] not in ("NODATA", "ERROR")]
+                    avg_conf = round(sum(confs) / len(confs), 3) if confs else 0.0
+                    # Kalibre olasılık ortalaması = DÜRÜST başlık metriği (ham güven yanıltıcı).
+                    # ~0.50'ye yakınsa pano bunu nötr/gri gösterir = "öngörü gücü yok".
+                    cals = [r["prob_cal"] for r in rows if r.get("prob_cal") is not None]
+                    avg_prob_cal = round(sum(cals) / len(cals), 3) if cals else None
+                    market_open = self._cycle_market_open
 
-                # Periyot ≈ refresh olsun: bekleme = refresh - geçen hesap süresi.
-                elapsed = time.monotonic() - t0
-                # Tur-58: aynı sayı `/metrics`e de gitsin — tahmin döngüsü gecikmesi
-                # yalnız `snapshot()`ta duruyordu ve dışarıdan izlenemiyordu.
-                with contextlib.suppress(Exception):
-                    from nihai.observability import record_loop
-                    record_loop("predict", elapsed)
-                self._stop.wait(max(0.5, self.refresh - elapsed))
+                    with self._lock:
+                        self._rows = rows
+                        self._meta = {
+                            "updated": datetime.now().isoformat(timespec="seconds"),
+                            "source": src,
+                            "interval": self.interval,
+                            "refresh_sec": self.refresh,
+                            "meta_model": meta_kind,
+                            # Tur-44: `meta_model` yalnız MODEL ADIdır; kapının fiilen
+                            # üretip üretmediğini `meta_gate.durum` söyler (SUSUYOR =
+                            # model yüklü ama sorulan her soruda hata → pano bunu görmeli).
+                            "meta_gate": gate_health(),
+                            "symbols": len(rows),
+                            "actionable": actionable,
+                            "ups": ups,
+                            "downs": downs,
+                            "avg_confidence": avg_conf,
+                            "avg_prob_cal": avg_prob_cal,
+                            "cycle_ms": cycle_ms,
+                            "market_open": market_open,
+                            "regime": self._cycle_regime,
+                            "calibrated": self._calib is not None,
+                            # Aralığın YÜRÜYEN (örneklem-dışı) kapsaması — pano başlığı nominal %80'i
+                            # değil ölçülen sayıyı gösterir; aralık yoksa None.
+                            "band_coverage": ((self._band or {}).get("meta", {})
+                                              .get("yuruyen", {}).get("kapsama")),
+                            "htf_interval": self._htf_interval,
+                            "stream": _find_stream_status(self._provider),
+                            "error": None,
+                        }
+
+                    # Periyot ≈ refresh olsun: bekleme = refresh - geçen hesap süresi.
+                    elapsed = time.monotonic() - t0
+                    # Tur-58: aynı sayı `/metrics`e de gitsin — tahmin döngüsü gecikmesi
+                    # yalnız `snapshot()`ta duruyordu ve dışarıdan izlenemiyordu.
+                    with contextlib.suppress(Exception):
+                        from nihai.observability import record_loop
+                        record_loop("predict", elapsed)
+                    self._stop.wait(max(0.5, self.refresh - elapsed))
+                except Exception as e:
+                    # Tur-131 (BULGU-131-H7, Gemini 4. denetim): döngü gövdesinde koruma yoktu → tek bir anlık hata
+                    # (OneDrive kilidi `PermissionError`, sağlayıcı istisnası) `predict-svc` thread'ini SESSİZCE ve
+                    # kalıcı öldürüyordu; gölge kasalar da durur, `meta.error` None kalırdı. Hata kaydedilir, tur atlanır.
+                    logger.error(f"[predict] döngü hatası (tur atlandı): {type(e).__name__}: {e}")
+                    with self._lock:
+                        self._meta = {**self._meta, "error": f"{type(e).__name__}: {e}"[:200]}
+                    self._stop.wait(max(0.5, float(self.refresh)))
         finally:
             pool.shutdown(wait=False)
 

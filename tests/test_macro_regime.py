@@ -17,7 +17,7 @@ import pytest
 
 from nihai.data import macro_regime as mr
 
-BUGUN = pd.Timestamp("2026-09-07")
+BUGUN = pd.Timestamp("2026-09-08")
 
 
 def _seri(tarihler: list[str], degerler: list[float], ad: str) -> pd.Series:
@@ -63,13 +63,13 @@ def test_net_likidite_walcl_yoksa_bos_doner(sahte_fred):
 # 2) Yayın gecikmesi ve gelecek satırları
 # ---------------------------------------------------------------------------
 def test_yayin_gecikmesi_indeksi_ileri_kaydirir(sahte_fred):
-    """SAHMREALTIME 35 gün gecikmelidir: 2026-08-01 gözlemi 2026-09-05'te bilinir."""
+    """SAHMREALTIME en çok 38 gün gecikir: 2026-08-01 gözlemi en geç 2026-09-08'de bilinir."""
     sahte_fred["SAHMREALTIME"] = _seri(["2026-07-01", "2026-08-01"], [0.03, -0.07],
                                        "SAHMREALTIME")
     gecikmeli = mr.sahm_gap(lag=True, today=BUGUN)
     ham = mr.sahm_gap(lag=False, today=BUGUN)
     assert str(ham.index[-1].date()) == "2026-08-01"
-    assert str(gecikmeli.index[-1].date()) == "2026-09-05"
+    assert str(gecikmeli.index[-1].date()) == "2026-09-08"
     assert gecikmeli["level"].iloc[-1] == pytest.approx(-0.07)   # değer aynı, tarih farklı
 
 

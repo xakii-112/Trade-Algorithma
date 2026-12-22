@@ -5,6 +5,7 @@ yalnız ölçer; hiçbir parametre sonuç görüldükten sonra değişmez.
 
     python -m research.ileri_kripto_yaris kilitle    # BİR KEZ: veri indir, geçmiş parmak izi + ön-kayıt özeti → kilit
     python -m research.ileri_kripto_yaris guncelle   # veri yenile → kilidi doğrula → deftere yeni ileri günleri EKLE → rapor
+    python -m research.ileri_kripto_yaris guncelle --en-az-gun 6   # gece görevi: defter 6 günden tazeyse atla
     python -m research.ileri_kripto_yaris rapor      # yalnız defterden rapor
 
 Kilit DAVRANIŞSALDIR: motor kodu değişse bile event_breakout'un 2018-01-01 → 2026-09-24 getirileri birebir aynı
@@ -15,8 +16,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -33,6 +38,34 @@ KAYIT_GUNU = pd.Timestamp("2026-09-25")      # ileri getiri = bu günden SONRA g
 IZ_BAS = pd.Timestamp("2018-01-01")          # geçmiş parmak izi penceresi: IZ_BAS … KAYIT_GUNU − 1 gün
 SON_KARAR = pd.Timestamp("2029-09-25")       # birincil karar günü (3 yıl); öncesi yalnız ARA rapor
 MALIYET, GUN, TOL = 0.001, 365, 1e-9
+
+
+# ── ön-kayıtlı motor sürümü ────────────────────────────────────────────────────────────────────────
+def _compute_rr_h5_oncesi(entry: float, stop: float, target: float, action) -> float:
+    """`strategy.compute_rr`'ın Tur-131 ÖNCESİ (kilit anındaki) davranışı: pozitif olmayan stop/hedef RR'ı sıfırlamaz.
+
+    Tur-131 (BULGU-131-H5) üretimde negatif hedefli SHORT'u (RR 0) reddeder; bu, kilitli geçmişte TEK bir SOL-USD
+    sinyalini değiştirdi (giriş 2595,94 · stop 4050,62 · hedef −313,43 → eskiden RR 2,0 ile açılıyordu) ve kilit
+    "SOL-USD/event_breakout: geçmiş getiriler değişti" dedi. Ön-kayıt §4: "Kod değişikliğiyse kod geri alınır (ya da
+    motorun o sürümü sınama için AYRI tutulur)". Üretim düzeltmesi geri alınmaz; sınama motoru bu kopyayı kullanır.
+    Kilit sessizce yeniden oluşturulmadı."""
+    if getattr(action, "value", action) == "LONG":
+        risk, reward = entry - stop, target - entry
+    else:
+        risk, reward = stop - entry, entry - target
+    if not (math.isfinite(risk) and math.isfinite(reward)) or risk <= 0:
+        return 0.0
+    return reward / risk
+
+
+@contextmanager
+def _onkayit_motoru() -> Iterator[None]:
+    """`event_breakout` motorunu kilit anındaki RR kuralıyla koşturur (yalnız bu sınamanın süreci içinde, geçici).
+    Tur-136: boyut da kilit anındaki gibi kayma öncesi açılışla (`backtest.onkayit_boyutu`, BULGU-136-O4)."""
+    from nihai.execution import backtest as B
+    from nihai.signals import strategy as S
+    with mock.patch.object(S, "compute_rr", _compute_rr_h5_oncesi), B.onkayit_boyutu():
+        yield
 
 
 # ── strateji getirileri ────────────────────────────────────────────────────────────────────────────
@@ -62,7 +95,8 @@ def getiriler(bugun: pd.Timestamp) -> pd.DataFrame:
         df = K.hazirla(c)
         df = df[df.index < bugun]
         t0 = max(K.SICAK, int(np.searchsorted(df.index.values, np.datetime64(K.TEST_BAS))))
-        eb = K._algoritma_kos(c, df, t0, "event_breakout")
+        with _onkayit_motoru():                    # Tur-131: ön-kayıt §4 — kilit anındaki motor sürümü
+            eb = K._algoritma_kos(c, df, t0, "event_breakout")
         close = df["close"]
         g = pd.DataFrame({"al_tut": close.pct_change(), "ma10_50": ma10_50(close), "ma10_50_g1": ma10_50(close, 1),
                           "event_breakout": pd.Series(eb["r"].astype(float), pd.DatetimeIndex(eb["tarih"]))}).dropna()
@@ -139,8 +173,15 @@ def sharpe_farki(a: np.ndarray, b: np.ndarray, blok: int = 20, n: int = 2000, se
     bas = np.random.default_rng(seed).integers(0, T, size=(n, -(-T // blok)))
     idx = ((bas[:, :, None] + np.arange(blok)) % T).reshape(n, -1)[:, :T]
     d = _sharpe(a[idx]) - _sharpe(b[idx])
-    return {"fark": float(_sharpe(a) - _sharpe(b)), "q05": float(np.nanquantile(d, 0.05)),
-            "q95": float(np.nanquantile(d, 0.95)), "p_le0": float(np.nanmean(d <= 0))}
+    fark = float(_sharpe(a) - _sharpe(b))
+    # Tur-159 10K-4: `np.nan <= 0` False'tur → `nanmean(d <= 0)` NaN blokları "fark > 0" sayıp
+    # p_le0=0,0 uyduruyordu. Olasılık yalnız sonlu bloklardan ve en az yarısı sonluysa hesaplanır.
+    g = d[np.isfinite(d)]
+    p_le0 = (float(np.mean(g <= 0.0)) if (np.isfinite(fark) and g.size >= max(1, int(0.5 * n)))
+             else float("nan"))
+    q05 = float(np.quantile(g, 0.05)) if g.size else float("nan")
+    q95 = float(np.quantile(g, 0.95)) if g.size else float("nan")
+    return {"fark": fark, "q05": q05, "q95": q95, "p_le0": p_le0}
 
 
 def ew(defter: pd.DataFrame) -> pd.DataFrame:
@@ -162,8 +203,11 @@ def rapor(defter: pd.DataFrame, bugun: pd.Timestamp) -> str:
         eq = (1 + r).cumprod()
         a = nw_alfa(r.to_numpy(), E["al_tut"].to_numpy(), GUN) if st != "al_tut" else None
         alfa[st] = a["alfa_t"] if a else None
-        satir.append(f"{st:<16}{float(_sharpe(r.to_numpy())):>8.2f}{eq.iloc[-1] ** (1 / yil) - 1:>9.1%}"
-                     f"{float((1 - eq / eq.cummax()).max()):>7.1%}{alfa[st] if alfa[st] is not None else float('nan'):>8.2f}")
+        # Tur-159 10K-4: iflas eden (≤0) özkaynakta kesirli üs karmaşık/NaN üretir → −%100.
+        cagr = -1.0 if eq.iloc[-1] <= 0 else float(eq.iloc[-1] ** (1 / yil) - 1)
+        satir.append(f"{st:<16}{float(_sharpe(r.to_numpy())):>8.2f}{cagr:>9.1%}"
+                     f"{float(np.minimum(1 - eq / np.maximum(eq.cummax(), 1.0), 1.0).max()):>7.1%}"   # Tur-132 M7
+                     f"{alfa[st] if alfa[st] is not None else float('nan'):>8.2f}")
     if len(E) < 60:
         return "\n".join(satir + ["(60 günden kısa: fark testi ve alfa anlamsız, yalnız betimsel)"])
     d = sharpe_farki(E["ma10_50"].to_numpy(), E["event_breakout"].to_numpy())
@@ -172,8 +216,11 @@ def rapor(defter: pd.DataFrame, bugun: pd.Timestamp) -> str:
     if bugun < SON_KARAR:
         satir.append(f"ARA RAPOR — ön-kayıt gereği karar YOK (birincil karar {SON_KARAR.date()}).")
         return "\n".join(satir)
-    h1 = ("ma10_50 KAZANDI" if d["p_le0"] < 0.05 else "event_breakout KAZANDI" if d["p_le0"] > 0.95
-          else "AYIRT EDİLEMEDİ")
+    if not (np.isfinite(d["fark"]) and np.isfinite(d["p_le0"])):
+        h1 = "ölçülemedi"   # Tur-159 10K-4: NaN karşılaştırmaları "AYIRT EDİLEMEDİ"ye sessizce düşmesin
+    else:
+        h1 = ("ma10_50 KAZANDI" if d["p_le0"] < 0.05 else "event_breakout KAZANDI" if d["p_le0"] > 0.95
+              else "AYIRT EDİLEMEDİ")
     satir.append(f"KARAR H1: {h1}")
     for st in ("ma10_50", "event_breakout"):
         t = alfa[st]
@@ -220,6 +267,23 @@ def guncelle() -> int:
     return 0
 
 
+def taze_mi(en_az_gun: float, defterler: list[Path] | None = None) -> bool:
+    """`--en-az-gun N` (2026-12-16, gece görevi haftalık): defterin son yazımından N gün geçmediyse True → `guncelle`
+    atlanır. Defter yoksa ya da N<=0 ise False (çalış). Ön-kayıt kuralını değiştirmez; yalnız ne sıklıkla koşulacağını."""
+    if not en_az_gun or en_az_gun <= 0:
+        return False
+    import time
+    zamanlar = [p.stat().st_mtime for p in (defterler if defterler is not None else [DEFTER]) if p.exists()]
+    return bool(zamanlar) and (time.time() - max(zamanlar)) < en_az_gun * 86400
+
+
+def _en_az_gun(argv: list[str]) -> float:
+    import argparse
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--en-az-gun", type=float, default=0.0, help="defter bu kadar gün içinde yazıldıysa atla")
+    return float(ap.parse_known_args(argv[1:])[0].en_az_gun)
+
+
 if __name__ == "__main__":
     from nihai.console import ensure_utf8_stdout
     ensure_utf8_stdout()
@@ -227,6 +291,9 @@ if __name__ == "__main__":
     if komut == "kilitle":
         kilitle()
     elif komut == "guncelle":
+        if taze_mi(_en_az_gun(sys.argv)):
+            print(f"atlandı: defter son {_en_az_gun(sys.argv):g} günde yazıldı")
+            raise SystemExit(0)
         raise SystemExit(guncelle())
     else:
         print(rapor(defter_oku(), _bugun()))

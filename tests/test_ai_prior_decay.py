@@ -44,6 +44,8 @@ def _izole(tmp_path, monkeypatch):
     monkeypatch.delenv("AI_PRIOR_DECAY", raising=False)
     monkeypatch.delenv("AI_PRIOR_HALF_LIFE_DAYS", raising=False)
     monkeypatch.delenv("AI_PRIOR_SIDE", raising=False)
+    # Tur-113: öğrenme penceresi son 20 SEANS; bu dosyanın konusu zaman ağırlığıdır (aylar süren fikstürler) → pencere yok.
+    monkeypatch.setenv("AI_LEARNING_SEANS", "0")
     return tmp_path
 
 
@@ -147,9 +149,15 @@ def test_age_weight_gelecek_damgasi_yasi_sifira_kirpilir():
 # 3) Ağırlıklı ≠ ağırlıksız — yön doğru (eski dilim kazanan / yeni dilim kaybeden)
 # =============================================================================
 def test_strategies_decayed_yon_dogru_eski_kazanan_yeni_kaybeden():
-    eski, yeni = "2026-01-01T00:00:00", "2026-07-01T00:00:00"   # ~181 gün, half-life=30
-    rows = [_row("LONG", "1", resolved=eski, bar_ts=eski) for _ in range(40)]
-    rows += [_row("LONG", "0", resolved=yeni, bar_ts=yeni) for _ in range(40)]
+    # Tur-111/113: her satır kendi karar barında VE kendi seansında (aynı seansta 40 satır = tek küme → tasarım etkisi
+    # 40, aralık doğru biçimde 0,5'e genişler; bu test zaman ağırlığının YÖNÜNÜ sınar, kümelenmeyi değil).
+    def _gun(bas: datetime, i: int) -> str:
+        return (bas + timedelta(days=i)).isoformat()
+
+    rows = [_row("LONG", "1", resolved=_gun(datetime(2026, 1, 1), i), bar_ts=_gun(datetime(2026, 1, 1), i))
+            for i in range(40)]
+    rows += [_row("LONG", "0", resolved=_gun(datetime(2026, 6, 1), i), bar_ts=_gun(datetime(2026, 6, 1), i))
+             for i in range(40)]
     _write_log(rows)
     st = learning.update_from_predictions(tail_n=500)
 
@@ -181,7 +189,7 @@ def test_beta_posterior_drift_shrink_ci_genisler_lo95_dusar():
                                                                          0.0 / learning.DRIFT_SHRINK)
 
 
-def test_update_from_predictions_drift_shrink_bayragi_ve_etkin_n_yariya_iner():
+def test_update_from_predictions_drift_shrink_bayragi_ve_etkin_n_yariya_iner(monkeypatch):
     # drift YOK — tüm satırlar aynı bar_ts (yaş=0 → ağırlık=1.0, ham=etkin)
     rows = [_row("LONG", "1") for _ in range(60)]
     _write_log(rows)
@@ -193,7 +201,12 @@ def test_update_from_predictions_drift_shrink_bayragi_ve_etkin_n_yariya_iner():
     assert g["loss"] == pytest.approx(0.0)
 
     # drift VAR (test_ai_learning.py::test_retrain_candidate_true_drift_tetiklenince deseni)
-    rows2 = [_row("LONG", "1") for _ in range(70)] + [_row("LONG", "0") for _ in range(70)]
+    # Tur-113: sürüklenme SEANS düzeyinde sınanır → 20 seans × 7 satır, ilk 10 seans isabet, son 10 ıska. Yarılanma
+    # çok uzun tutulur (yaş ≤ 19 gün → ağırlık ≥ 0,9987): bu testin konusu shrink'in ETKİN n'i yarıya indirmesidir.
+    monkeypatch.setenv("AI_PRIOR_HALF_LIFE_DAYS", "10000")
+    rows2 = [_row("LONG", "1" if g < 10 else "0", resolved=f"2026-07-{1 + g:02d}T15:00:00",
+                  bar_ts=f"2026-07-{1 + g:02d}T14:{i:02d}:00")
+             for g in range(20) for i in range(7)]
     _write_log(rows2)
     st2 = learning.update_from_predictions(tail_n=500)
     assert st2["drift"]["drift"] is True
@@ -201,9 +214,9 @@ def test_update_from_predictions_drift_shrink_bayragi_ve_etkin_n_yariya_iner():
     assert g2["drift_shrink_uygulandi"] is True
     # ham toplam 140 (ağırlık=1.0 her satırda) → shrink sonrası etkin n YARIYA iner
     assert g2["n_ham"] == 140
-    assert g2["n"] == pytest.approx(140.0 / learning.DRIFT_SHRINK)
-    assert g2["win"] == pytest.approx(70.0 / learning.DRIFT_SHRINK)
-    assert g2["loss"] == pytest.approx(70.0 / learning.DRIFT_SHRINK)
+    assert g2["n"] == pytest.approx(140.0 / learning.DRIFT_SHRINK, rel=3e-3)
+    assert g2["win"] == pytest.approx(70.0 / learning.DRIFT_SHRINK, rel=3e-3)
+    assert g2["loss"] == pytest.approx(70.0 / learning.DRIFT_SHRINK, rel=3e-3)
 
 
 # =============================================================================
@@ -293,8 +306,9 @@ def test_ayristirilamayan_damga_n_unparsed_artar_agirlikli_sayima_girmez():
     _write_log(rows)
     st = learning.update_from_predictions(tail_n=500)
     assert st["n_unparsed"] == 3
-    assert st["strategies"]["GLOBAL"]["n"] == 8          # ağırlıksız sayım ETKİLENMEDİ
-    assert st["strategies_decayed"]["GLOBAL"]["n_ham"] == 5   # yalnız parse-edilebilenler
+    # Tur-113: damgası okunamayan satır bir seansa yerleştirilemez → HİÇBİR sayıma girmez (eskiden ağırlıksıza giriyordu)
+    assert st["strategies"]["GLOBAL"]["n"] == 5
+    assert st["strategies_decayed"]["GLOBAL"]["n_ham"] == 5
 
 
 def test_hicbir_satir_parse_edilemezse_strategies_decayed_bos_cokmez():
@@ -303,7 +317,7 @@ def test_hicbir_satir_parse_edilemezse_strategies_decayed_bos_cokmez():
     st = learning.update_from_predictions(tail_n=500)   # çökmemeli
     assert st["n_unparsed"] == 4
     assert st["strategies_decayed"] == {}
-    assert st["strategies"]["GLOBAL"]["n"] == 4          # ağırlıksız yine sağlam
+    assert st["strategies"] == {} and st["note"]          # Tur-113: seanssız satır sayılmaz; prior nötr kalır
 
 
 # =============================================================================
@@ -436,11 +450,16 @@ def test_resolve_prior_decay_enabled_tanimsizken_kapali(monkeypatch):
 # YALNIZ env açıkken tüketilir
 # =============================================================================
 def test_uctan_uca_gercek_log_decay_acikken_kararin_prior_kaynagini_degistirir(monkeypatch):
-    eski, yeni = "2026-01-01T00:00:00", "2026-07-01T00:00:00"
-    rows = [_row("LONG", "1", resolved=eski, bar_ts=eski) for _ in range(220)]
-    rows += [_row("LONG", "0", resolved=yeni, bar_ts=yeni) for _ in range(220)]
+    # Tur-111/113: satırlar ayrı karar barlarında ve ayrı seanslarda (kümelenme bu testin konusu değil; bkz. test_tur111)
+    def _gun(bas: datetime, i: int) -> str:
+        return (bas + timedelta(days=i)).isoformat()
+
+    rows = [_row("LONG", "1", resolved=_gun(datetime(2025, 6, 1), i), bar_ts=_gun(datetime(2025, 6, 1), i))
+            for i in range(220)]
+    rows += [_row("LONG", "0", resolved=_gun(datetime(2026, 1, 1), i), bar_ts=_gun(datetime(2026, 1, 1), i))
+             for i in range(220)]
     _write_log(rows)
-    st = learning.update_from_predictions()   # varsayılan tail_n=5000, 440 satırı kapsar
+    st = learning.update_from_predictions()   # dosya fikstürü pencereyi kapatır (AI_LEARNING_SEANS=0)
     monkeypatch.setattr(learning, "load_state", lambda: st)
 
     monkeypatch.delenv("AI_PRIOR_DECAY", raising=False)

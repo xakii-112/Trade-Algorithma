@@ -1,3 +1,6 @@
+# Üst sınırlar: sınanmış sürümler (bkz. constraints.txt)
+-c constraints.txt
+
 # Veri ve hesaplama
 yfinance>=0.2.40
 lxml>=5.0                   # yfinance earnings_dates HTML parsing (Madde 26)

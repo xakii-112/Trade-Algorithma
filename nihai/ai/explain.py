@@ -81,7 +81,7 @@ def permutation_importance(model: Any, X: ArrayLike, y: ArrayLike, seed: int = 4
     hesaplanamıyorsa → `[]` (SPEC bölüm 0 madde 7: bozuk VERİ → zararsız değer, istisna yok).
     Determinizm: aynı `seed` + aynı veri → bit-bit aynı sıralama (SPEC bölüm 0 madde 6)."""
     try:
-        X_arr = np.asarray(X, dtype=float)
+        X_arr = np.array(X, dtype=float, copy=True)
         y_arr = np.asarray(y)
     except (TypeError, ValueError):
         return []
@@ -137,14 +137,61 @@ def _resolve_torch_model(neural_model: Any) -> Any:
     atıflarını ortalamak MATEMATİKSEL olarak farklı bir nicelik olurdu (ve tamlık aksiyomu
     üye-başına tanımlıdır). Temsilî üye açıklanır — bu, sessizce None dönmekten (açıklama
     yeteneğini topluluk seçince kaybetmekten) dürüst biçimde daha iyidir."""
-    members = getattr(neural_model, "members", None)
-    if isinstance(members, list) and members:
-        return _resolve_torch_model(members[0])
-    inner = getattr(neural_model, "_model", None)
-    return inner if inner is not None else neural_model
+    return _sarmalayici_zinciri(neural_model)[1]
 
 
-def _torch_forward_scalar(model: Any, x: Any) -> Any:
+def _sarmalayici_zinciri(neural_model: Any) -> tuple[list[Any], Any]:
+    """(dış→iç sarmalayıcılar, en içteki model). Tur-131 (BULGU-131-B7, Gemini 4. denetim): eskiden `._model` TEK
+    kat açılıyordu → `CapacityModel("deep_mlp")._model` bir `NeuralCapacity`dir (asıl modül onun `._model`ı) ve IG ile
+    rollout HER ZAMAN None dönüyordu. Artık zincir nn.Module'e ya da `_model`sız nesneye dek açılır (en çok 8 kat)."""
+    zincir: list[Any] = []
+    obj = neural_model
+    for _ in range(8):
+        members = getattr(obj, "members", None)
+        if isinstance(members, list) and members:
+            zincir.append(obj)
+            obj = members[0]
+            continue
+        if TORCH_AVAILABLE and isinstance(obj, torch.nn.Module):
+            break
+        inner = getattr(obj, "_model", None)
+        if inner is None:
+            break
+        zincir.append(obj)
+        obj = inner
+    return zincir, obj
+
+
+def _zincir_attr(neural_model: Any, ad: str) -> Any:
+    """`ad` özniteliğini EN İÇTEKİ sarmalayıcıdan dışa doğru arar (μ/σ/sıcaklık NeuralCapacity'dedir)."""
+    zincir, _ = _sarmalayici_zinciri(neural_model)
+    for z in reversed([neural_model, *zincir]):
+        try:
+            v = getattr(z, ad, None)
+        except Exception:  # noqa: BLE001 — garip __getattr__
+            v = None
+        if v is not None:
+            return v
+    return None
+
+
+def _infer_kilidi() -> Any:
+    import sys as _sys
+    _nmod = _sys.modules.get("nihai.ai.neural")
+    return getattr(_nmod, "INFER_LOCK", None) if _nmod is not None else None
+
+
+def _standartlastir(neural_model: Any, x: np.ndarray) -> np.ndarray:
+    """`NeuralCapacity.predict_proba` ile AYNI eğitim μ/σ standartlaştırması (şekil tutmazsa x olduğu gibi)."""
+    mu = _zincir_attr(neural_model, "_feat_mu")
+    sd = _zincir_attr(neural_model, "_feat_sigma")
+    if mu is not None and sd is not None and np.shape(mu) == x.shape and np.shape(sd) == x.shape:
+        sd_g = np.where(np.asarray(sd, dtype=float) > 1e-12, np.asarray(sd, dtype=float), 1.0)
+        return (x - np.asarray(mu, dtype=float)) / sd_g
+    return x
+
+
+def _torch_forward_scalar(model: Any, x: Any, temperature: float = 1.0) -> Any:
     """model(x) çıktısını TEK skaler-hedef tensöre indirger: dict çıktı ise 'direction'
     anahtarı (neural.py DeepMLP/QuantTransformer çok-görevli sözleşmesi — buraya import
     edilmeden, yalnız anahtar adı VARSAYIMI olarak bilinir) yoksa sözlükteki ilk değer;
@@ -153,7 +200,7 @@ def _torch_forward_scalar(model: Any, x: Any) -> Any:
     if isinstance(out, dict):
         out = out.get("direction", next(iter(out.values())))
     if out.ndim == 2 and out.shape[-1] >= 2:
-        out = torch.softmax(out, dim=-1)[:, 1]
+        out = torch.softmax(out / max(1e-3, float(temperature or 1.0)), dim=-1)[:, 1]
     elif out.ndim == 2 and out.shape[-1] == 1:
         out = out[:, 0]
     return out.reshape(-1)
@@ -185,39 +232,72 @@ def integrated_gradients(neural_model: Any, x_row: ArrayLike, baseline: ArrayLik
         return None
     if x_arr.size == 0 or not np.all(np.isfinite(x_arr)):
         return None
-    base_arr = (np.zeros_like(x_arr) if baseline is None
-                else np.asarray(baseline, dtype=float).reshape(-1))
+    try:
+        # Tur-131 (BULGU-131-B7): sayısal olmayan baseline fail-soft None yerine ValueError fırlatıyordu.
+        base_arr = (np.zeros_like(x_arr) if baseline is None
+                    else np.asarray(baseline, dtype=float).reshape(-1))
+    except (TypeError, ValueError):
+        return None
     if base_arr.shape != x_arr.shape or not np.all(np.isfinite(base_arr)):
         return None
 
-    feature_names = list(getattr(neural_model, "feature_names", []) or [])
+    feature_names = list(_zincir_attr(neural_model, "feature_names") or [])
     if len(feature_names) != x_arr.size:
         feature_names = [f"f{i}" for i in range(x_arr.size)]
 
-    n_steps = max(1, int(steps))
-    was_training = bool(getattr(torch_model, "training", False))
+    # Tur-130 (BULGU-130-30, Gemini 3. denetim): `NeuralCapacity.predict_proba` girdiyi eğitim μ/σ'sıyla
+    # STANDARTLAŞTIRIR, modelin AYGITINA taşır, logitleri `temperature`la böler ve INFER_LOCK alır. IG bunların
+    # hiçbirini yapmadan ham x'i CPU tensörü olarak iç modele veriyordu → gerçek p 0,484 iken IG çıktısı 1,000 ve
+    # tamamen dağılım-dışı atıflar. Artık aynı yol: standartlaştırma (atıflar yine HAM özellik birimiyle çarpılan
+    # standart uzay gradyanıdır — tamlık aksiyomu korunur), sıcaklık, aygıt ve kilit. `baseline` verilmezse NÖTR
+    # nokta eğitim ORTALAMASIDIR (standart uzayda 0); ham sıfır vektörü ölçekli özelliklerde dağılım dışıdır.
+    x_std = _standartlastir(neural_model, x_arr)
+    if x_std is not x_arr:
+        base_arr = np.zeros_like(x_arr) if baseline is None else _standartlastir(neural_model, base_arr)
+        x_arr = x_std
+    sicaklik = float(_zincir_attr(neural_model, "temperature") or 1.0)
+    kilit = _infer_kilidi()
     try:
+        aygit = next(torch_model.parameters()).device
+    except Exception:  # noqa: BLE001 — parametresiz/çıplak çağrılabilir
+        aygit = torch.device("cpu")
+
+    if isinstance(steps, bool) or (isinstance(steps, float) and not float(steps).is_integer()):
+        return None
+    try:
+        n_steps = max(1, int(steps))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    was_training = bool(getattr(torch_model, "training", False))
+    from contextlib import nullcontext
+    try:
+        (kilit or nullcontext()).__enter__()
         if hasattr(torch_model, "eval"):
             torch_model.eval()
-        x_t = torch.tensor(x_arr, dtype=torch.float32)
-        b_t = torch.tensor(base_arr, dtype=torch.float32)
-        alphas = torch.linspace(0.0, 1.0, n_steps + 1).reshape(-1, 1)
+        x_t = torch.tensor(x_arr, dtype=torch.float32, device=aygit)
+        b_t = torch.tensor(base_arr, dtype=torch.float32, device=aygit)
+        alphas = torch.linspace(0.0, 1.0, n_steps + 1, device=aygit).reshape(-1, 1)
         # interp YENİ bir LEAF tensör olmalı (detach + requires_grad_) — b_t/x_t'nin kendisi
         # grad izlemiyor; autograd.grad bu yüzden doğrudan interp'e göre türev alabilsin diye.
         interp = (b_t + alphas * (x_t - b_t)).detach().requires_grad_(True)  # (steps+1, n_f)
-        out = _torch_forward_scalar(torch_model, interp)  # (steps+1,) — satır-bağımsız model varsayımı
+        out = _torch_forward_scalar(torch_model, interp, sicaklik)  # (steps+1,) — satır-bağımsız model varsayımı
         grads = torch.autograd.grad(out.sum(), interp)[0]  # (steps+1, n_f)
         avg_grads = ((grads[:-1] + grads[1:]) / 2.0).mean(dim=0)  # trapez ortalaması
-        attributions = ((x_t - b_t) * avg_grads).detach().numpy()
+        attributions = ((x_t - b_t) * avg_grads).detach().cpu().numpy()
         with torch.no_grad():
-            base_out = float(_torch_forward_scalar(torch_model, b_t.reshape(1, -1))[0])
-            input_out = float(_torch_forward_scalar(torch_model, x_t.reshape(1, -1))[0])
+            base_out = float(_torch_forward_scalar(torch_model, b_t.reshape(1, -1), sicaklik)[0])
+            input_out = float(_torch_forward_scalar(torch_model, x_t.reshape(1, -1), sicaklik)[0])
     except Exception as e:  # noqa: BLE001 — herhangi bir torch/şekil hatası fail-soft None
         logger.debug(f"[ai.explain] integrated_gradients hata: {e}")
         return None
     finally:
         if was_training and hasattr(torch_model, "train"):
             torch_model.train()
+        if kilit is not None:
+            try:
+                kilit.__exit__(None, None, None)
+            except RuntimeError:
+                pass
 
     attr_map = {name: round(float(v), 6)
                 for name, v in zip(feature_names, attributions, strict=True)}
@@ -266,6 +346,15 @@ def attention_rollout(neural_model: Any, x_row: ArrayLike) -> dict | None:
         return None
     if x_arr.size == 0 or not np.all(np.isfinite(x_arr)):
         return None
+    # Tur-131 (BULGU-131-B7): IG'ye Tur-130'da gelen korumalar rollout'a gelmemişti — ham ölçekli girdi (eğitim
+    # μ/σ'sı uygulanmadan → dağılım-dışı dikkat), CPU tensörü (CUDA modelde RuntimeError → None) ve INFER_LOCK'suz
+    # eval()/hook (paylaşılan modelde predict_proba ile yarış). Artık predict_proba ile aynı yol.
+    x_arr = _standartlastir(neural_model, x_arr.reshape(-1)).reshape(1, -1)
+    try:
+        aygit = next(torch_model.parameters()).device
+    except Exception:  # noqa: BLE001 — parametresiz/çıplak çağrılabilir
+        aygit = torch.device("cpu")
+    kilit = _infer_kilidi()
 
     captured: list[Any] = []
     handles: list[Any] = []
@@ -281,39 +370,51 @@ def attention_rollout(neural_model: Any, x_row: ArrayLike) -> dict | None:
             captured.append(output[1].detach())
 
     was_training = bool(getattr(torch_model, "training", False))
+    if kilit is not None:
+        kilit.acquire()
     try:
-        for m in torch_model.modules():
-            if isinstance(m, torch.nn.MultiheadAttention):
-                handles.append(m.register_forward_pre_hook(_pre_hook, with_kwargs=True))
-                handles.append(m.register_forward_hook(_fwd_hook))
-        if not handles:
-            return None  # transformer değil (MultiheadAttention alt-modülü yok)
-        if hasattr(torch_model, "eval"):
-            torch_model.eval()
-        with torch.no_grad():
-            torch_model(torch.tensor(x_arr, dtype=torch.float32))
-    except Exception as e:  # noqa: BLE001 — hook/forward hatası fail-soft None
-        logger.debug(f"[ai.explain] attention_rollout hata: {e}")
-        return None
+        try:
+            for m in torch_model.modules():
+                if isinstance(m, torch.nn.MultiheadAttention):
+                    handles.append(m.register_forward_pre_hook(_pre_hook, with_kwargs=True))
+                    handles.append(m.register_forward_hook(_fwd_hook))
+            if not handles:
+                return None  # transformer değil (MultiheadAttention alt-modülü yok)
+            if hasattr(torch_model, "eval"):
+                torch_model.eval()
+            with torch.no_grad():
+                torch_model(torch.tensor(x_arr, dtype=torch.float32, device=aygit))
+        except Exception as e:  # noqa: BLE001 — hook/forward hatası fail-soft None
+            logger.debug(f"[ai.explain] attention_rollout hata: {e}")
+            return None
+        finally:
+            for h in handles:
+                h.remove()
+            if was_training and hasattr(torch_model, "train"):
+                torch_model.train()
     finally:
-        for h in handles:
-            h.remove()
-        if was_training and hasattr(torch_model, "train"):
-            torch_model.train()
+        if kilit is not None:
+            kilit.release()
 
     if not captured:
         return None
-    seq_len = captured[0].shape[-1]
-    eye = torch.eye(seq_len).unsqueeze(0)
-    rollout = None
-    for a in captured:  # forward çağrı sırası = katman 1→L (hook'lar bu sırada tetiklenir)
-        a_hat = a + eye
-        a_hat = a_hat / a_hat.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-        rollout = a_hat if rollout is None else torch.bmm(a_hat, rollout)
-    assert rollout is not None
-    cls_row = rollout[0, 0, :].detach().numpy()  # (seq_len,) — pozisyon-0'ın aldığı toplam ağırlık
+    try:
+        captured = [a.cpu() for a in captured]
+        seq_len = captured[0].shape[-1]
+        if any(a.ndim != 3 or a.shape[1] != seq_len or a.shape[2] != seq_len for a in captured):
+            return None
+        eye = torch.eye(seq_len).unsqueeze(0)
+        rollout = None
+        for a in captured:  # forward çağrı sırası = katman 1→L (hook'lar bu sırada tetiklenir)
+            a_hat = a + eye
+            a_hat = a_hat / a_hat.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            rollout = a_hat if rollout is None else torch.bmm(a_hat, rollout)
+        assert rollout is not None
+        cls_row = rollout[0, 0, :].detach().numpy()  # (seq_len,) — pozisyon-0'ın aldığı toplam ağırlık
+    except (RuntimeError, ValueError, IndexError):
+        return None
 
-    feature_names = list(getattr(neural_model, "feature_names", []) or [])
+    feature_names = list(_zincir_attr(neural_model, "feature_names") or [])
     n_extra = seq_len - len(feature_names)
     if feature_names and n_extra >= 1:
         # QuantTransformer sözleşmesi (neural.py): [CLS] + 3×[SCALE] + n_features.
@@ -361,7 +462,8 @@ def conformal_calibrate(p_cal: ArrayLike, y_cal: ArrayLike, alpha: float = 0.1) 
         return None
     pairs: list[tuple[float, float]] = []
     for pf, yf in zip(p_arr.tolist(), y_arr.tolist(), strict=True):
-        if pf == pf and yf in (0.0, 1.0):  # NaN guard + ikili etiket şartı
+        # Tur-130 (BULGU-130-30): `pf == pf` ±inf'i geçiriyordu; olasılık [0,1] dışında olamaz.
+        if math.isfinite(pf) and 0.0 <= pf <= 1.0 and yf in (0.0, 1.0):
             pairs.append((float(pf), float(yf)))
     n = len(pairs)
     if n < 1:
@@ -384,12 +486,18 @@ def conformal_interval(p: float, calib: dict | None) -> tuple[float, float] | No
     kalibrasyon KAPIYI SESSİZCE DEVRE DIŞI bırakır, yanlış-güvenli sıkılaştırma üretmez)."""
     if not isinstance(calib, dict):
         return None
+    q_raw = calib.get("q_hat")
+    if isinstance(p, bool) or isinstance(q_raw, bool):
+        return None
     try:
         pf = float(p)
-        qf = float(calib.get("q_hat"))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+        qf = float(q_raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
         return None
-    if not (pf == pf and qf == qf):  # NaN guard
+    # Tur-130 (BULGU-130-30): `pf == pf` ±inf'i geçiriyordu ve p [0,1] dışındayken lo yalnız alttan, hi yalnız
+    # üstten kırpıldığı için TERS aralık çıkıyordu (p 1,5 → (1,4; 1,0); p inf → (inf; 1,0)). Olasılık olmayan p ya da
+    # negatif/sonsuz q_hat → None (kapı pasif kalır, yanlış-güvenli sıkılaştırma üretilmez).
+    if not (math.isfinite(pf) and math.isfinite(qf)) or not (0.0 <= pf <= 1.0) or qf < 0.0:
         return None
     lo = max(0.0, pf - qf)
     hi = min(1.0, pf + qf)
@@ -452,11 +560,15 @@ def decision_card(decision_dict: dict, attributions: list[dict] | dict | None = 
         except (TypeError, ValueError, IndexError):
             conformal_note = "conformal aralık okunamadı (bozuk girdi)."
         else:
-            conformal_flag = lo <= 0.5 <= hi
-            conformal_note = (
-                f"conformal aralık [{lo:.3f}, {hi:.3f}]: " +
-                ("0.5'i KAPSIYOR — kararsız." if conformal_flag
-                 else "0.5'i kapsamıyor — yön ayrımı istatistiksel olarak destekli."))
+            if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+                conformal_flag = None
+                conformal_note = "conformal aralık geçersiz/sonlu değil — yön ayrımı desteklenemez."
+            else:
+                conformal_flag = lo <= 0.5 <= hi
+                conformal_note = (
+                    f"conformal aralık [{lo:.3f}, {hi:.3f}]: " +
+                    ("0.5'i KAPSIYOR — kararsız." if conformal_flag
+                     else "0.5'i kapsamıyor — yön ayrımı istatistiksel olarak destekli."))
 
     card = {
         "symbol": symbol, "strategy": strategy, "action": action,

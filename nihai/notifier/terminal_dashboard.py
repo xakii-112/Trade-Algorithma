@@ -91,8 +91,9 @@ def _flat_panel(state: PortfolioState, iv_rank: float | None = None,
     body.add_row("Toplam Deger (NLV)", f"{state.equity + state.open_pnl:,.2f} USD "
                                        f"(gerceklesmis {state.equity:,.2f})")
     body.add_row("Buying Power (Reg T)", f"{state.equity * 2:,.2f} USD")
-    body.add_row("Gunluk Net PnL", f"{state.daily_pnl:+,.2f} USD "
-                                    f"({state.daily_pnl/state.equity*100:+.2f}%)")
+    # Tur-134 (BULGU-134-H9q, Gemini 6. denetim): sıfır özkaynakta ZeroDivisionError ile canlı terminal panosu çöküyordu.
+    _gun_pct = f"{state.daily_pnl / state.equity * 100:+.2f}%" if state.equity else "—"
+    body.add_row("Gunluk Net PnL", f"{state.daily_pnl:+,.2f} USD ({_gun_pct})")
     body.add_row("Gunluk Risk Durumu", f"{daily_status} ({daily_limit_txt})")
     body.add_row("Portfoy Maruziyeti",
                  f"{len(state.open_positions)} / {CONFIG.portfolio.max_open_positions} pozisyon | "

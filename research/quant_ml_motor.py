@@ -122,7 +122,7 @@ def sigma21_tahmin(P: pd.DataFrame, havuz: np.ndarray) -> pd.DataFrame:
     ok_b, ok_h = _ok(P, QM.B_OZ), _ok(P, HAR_OZ)
     yil = np.asarray(P.index.year)
     for y in QM.TEST_YILLARI:
-        tr = havuz & np.isfinite(hedef) & QM.egitim_maskesi(P.index, y, ILERI + 1)
+        tr = havuz & np.isfinite(hedef) & QM.egitim_maskesi(P.index, y, ILERI + 1, QM.grup_anahtari(P))
         for ad, oz, ok, model in (("f_ml21", QM.B_OZ, ok_b, _gbm()), ("f_har21", HAR_OZ, ok_h, LinearRegression())):
             m = tr & ok
             te = ok & (yil == y)
@@ -143,7 +143,7 @@ def meta_tahmin(P: pd.DataFrame, havuz: np.ndarray) -> pd.DataFrame:
     ok = _ok(P, META_OZ) & uzun
     yil = np.asarray(P.index.year)
     for y in QM.TEST_YILLARI:
-        tr = havuz & ok & P["yA"].notna().to_numpy() & QM.egitim_maskesi(P.index, y, ILERI + 1)
+        tr = havuz & ok & P["yA"].notna().to_numpy() & QM.egitim_maskesi(P.index, y, ILERI + 1, QM.grup_anahtari(P))
         te = ok & (yil == y)
         if tr.sum() < 5000 or not te.any():
             continue
@@ -350,7 +350,7 @@ def rapor(kull: list[tuple[str, str]]) -> dict:
                 sa, sb = m.get("sharpe"), b["ewma"].get("sharpe")
                 m["d_sharpe"] = round(sa - sb, 3) if sa is not None and sb is not None else None
                 m["memmel"] = memmel_z(a, taban)
-                m["fark_ort"] = QK.fark_t(a, taban)
+                m["fark_ort"] = QK.fark_t(a, taban, gun)
                 b[ad] = m
             blok[pen] = b
         karne["piyasalar"][pz] = blok

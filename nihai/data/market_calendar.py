@@ -16,7 +16,23 @@ from zoneinfo import ZoneInfo
 import exchange_calendars as xcals
 
 ET = ZoneInfo("America/New_York")
-NYSE = xcals.get_calendar("XNYS")
+# Tur-142 (BULGU-142-1): `xcals.get_calendar("XNYS")` varsayılanı yalnız [bugün − 20 yıl, bugün + 1 yıl] aralığını kurar
+# (2026-12-06'da son seans 2027-12-06). Aralık dışı her sorgu `KeyError`/`DateOutOfBounds` atıyor ve çağıranlar onu
+# fail-soft yakalayıp sessizce düşürüyordu: 1 yıldan uzak opsiyon vadeleri (LEAPS) `api_quant._expiry_years`te `None` →
+# Opsiyon Akışı paneli o vadeyi hiç göstermiyordu; 2006 öncesi günlük seri `data_health`te takvimsiz kurala, makro
+# panelin seans ızgarası 2006-12-06'da kesiliyordu. Tatil kuralları kural tabanlıdır, ufku genişletmek veriye dayanmaz.
+TAKVIM_BAS = "1990-01-02"
+TAKVIM_ILERI_YIL = 4
+
+
+def _nyse_takvimi():
+    import pandas as pd
+    bugun = pd.Timestamp(datetime.now(tz=ET).date())
+    return xcals.get_calendar("XNYS", start=TAKVIM_BAS,
+                              end=(bugun + pd.DateOffset(years=TAKVIM_ILERI_YIL)).strftime("%Y-%m-%d"))
+
+
+NYSE = _nyse_takvimi()
 
 # Madde 5 — açılış ilk 5 dk anormal etiketlenir
 OPENING_VOLATILITY_WINDOW = timedelta(minutes=5)
@@ -55,6 +71,26 @@ def is_market_open(dt: datetime | None = None) -> bool:
         return False
 
 
+def _bar_gunu(ts):
+    """Bar indeks öğesinden takvim günü (NaT → None). 00:00 UTC düz tarih etiketi sayılır; diğer TZ-aware
+    damgalar NYSE tarihine (ET) çevrilir (`position_manager._gun_tarihleri` ile aynı sözleşme)."""
+    if ts is None:
+        return None
+    try:
+        import pandas as pd
+        if pd.isna(ts):
+            return None
+        tzinfo = getattr(ts, "tzinfo", None)
+        if tzinfo is not None:
+            t_utc = ts.tz_convert("UTC") if hasattr(ts, "tz_convert") else ts.astimezone(ZoneInfo("UTC"))
+            if t_utc.hour == 0 and t_utc.minute == 0 and t_utc.second == 0:
+                return t_utc.date()
+            return (ts.tz_convert(ET) if hasattr(ts, "tz_convert") else ts.astimezone(ET)).date()
+        return ts.date()
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 def kapanmis_gunluk(df, dt: datetime | None = None):
     """Günlük bar serisinden seans AÇIKKEN oluşmakta olan BUGÜN barını at (Madde 3'ün 1d hâli).
 
@@ -62,11 +98,46 @@ def kapanmis_gunluk(df, dt: datetime | None = None):
     gün içi aralıklarda). Canlı quant günlük seriyi ET günü başına BİR kez önbelleğe aldığı için günün kararı ilk
     çekim anındaki fiyata donuyordu — süreç başlatma saatine bağlı — ve ölçülen kuraldan (karar T−1 kapanışında,
     giriş T'de; Tur-101) sembol-günlerin %5,35'inde ayrışıyordu. Kapanıştan sonra bugünün barı kapanmıştır, korunur.
-    Etiket günün kendisidir (Alpaca 04:00 UTC = 00:00 ET; hub saat dilimsiz verir)."""
+    Etiket günün kendisidir (Alpaca 04:00 UTC = 00:00 ET; hub saat dilimsiz verir).
+
+    Tur-137 (BULGU-137-1): kural yalnız SEANS AÇIKKEN uygulanıyordu; seans ÖNCESİNDE (08:41 ET = proje-ac'ın olağan TR
+    16:41 açılışı) sağlayıcı bugün tarihli bir bar döndürürse (REST'in seans öncesi işlemlerden kurduğu kısmi gün) o bar
+    "kapanmış gün" sayılıyor ve `main._gunluk_barlar` / tahmin servisi onu BÜTÜN ET GÜNÜ önbellekte tutuyordu → günün
+    quant kararı seans öncesi fiyatına donar, T−1 kuralı bozulur. D tarihli bir bar D'nin seans kapanışından önce
+    tamamlanmış OLAMAZ: bugünün bir seans günü olduğu her durumda kapanıştan önceki an "oluşuyor"dur. Seans günü
+    olmayan tarihte (hafta sonu/tatil) eski davranış (dokunulmaz). Seans içi ve kapanış sonrası davranış BİT-DENK."""
     dt_et = _et(dt)
-    if df is None or len(df) == 0 or not is_market_open(dt_et):
+    if df is None or len(df) == 0:
         return df
-    return df.iloc[:-1] if df.index[-1].date() >= dt_et.date() else df
+    son_gun = _bar_gunu(df.index[-1])
+    if son_gun is not None and son_gun < dt_et.date():
+        return df
+    bugun = dt_et.date()
+    # Tur-157 (BULGU-157-O5) + Tur-159 (10O-3): NaT indekste çökmez; TZ-aware damga ET tarihine eşlenir.
+    kapanis = None if is_market_open(dt_et) else _seans_kapanisi(dt_et)
+    olusan = is_market_open(dt_et) or (kapanis is not None and dt_et < kapanis)
+    j = len(df)
+    while j > 0:
+        d = _bar_gunu(df.index[j - 1])
+        if d is None:
+            j -= 1
+            continue
+        if d > bugun or (olusan and d == bugun):
+            j -= 1
+        else:
+            break
+    return df if j == len(df) else df.iloc[:j]
+
+
+def _seans_kapanisi(dt_et: datetime) -> datetime | None:
+    """`dt_et` gününün NYSE seans kapanışı (ET, tz-aware); o gün seans yoksa None."""
+    try:
+        gun = dt_et.date().isoformat()
+        if not NYSE.is_session(gun):
+            return None
+        return NYSE.session_close(gun).to_pydatetime().astimezone(ET)
+    except Exception:  # noqa: BLE001 — takvim aralığı dışı → eski davranış
+        return None
 
 
 def ilk_bar_ani(hedef):
@@ -93,8 +164,20 @@ def in_opening_volatility_window(dt: datetime | None = None) -> bool:
 
 
 def past_moc_cutoff(dt: datetime | None = None) -> bool:
-    """Madde 33 — kapanışa yakın yeni giriş yapılmaz."""
+    """Madde 33 — kapanışa yakın yeni giriş yapılmaz: kesim = o günün GERÇEK kapanışı − 10 dk.
+
+    Tur-127 (BULGU-127-30): kesim sabit 15:50'ydi → NYSE yarım günlerinde (13:00 kapanış: Şükran Günü
+    ertesi Cuma, Noel/Bağımsızlık arifesi) 12:55'te `can_enter = (True, 'OK')`, yani kural o günlerde hiç
+    çalışmıyordu. Normal günde 16:00 − 10 dk = 15:50 → BİT-DENK. Takvim okunamazsa eski sabite düşülür."""
     dt_et = _et(dt)
+    try:
+        gun = dt_et.date().isoformat()
+        if NYSE.is_session(gun):
+            kapanis = NYSE.schedule.loc[gun]["close"].to_pydatetime().astimezone(ET)
+            return dt_et >= kapanis - (datetime.combine(dt_et.date(), time(16, 0))
+                                       - datetime.combine(dt_et.date(), MOC_CUTOFF))
+    except Exception:  # noqa: BLE001 — takvim hatası kuralı kapatmasın: sabit kesime düş
+        pass
     return dt_et.time() >= MOC_CUTOFF
 
 
@@ -172,6 +255,32 @@ def local_session_window(dt: datetime | None = None) -> dict | None:
     }
 
 
+def dst_kapsayan_pencere(yil: int | None = None) -> dict | None:
+    """Yaz ve kış saati YEREL seans pencerelerinin birleşimi (Tur-109, BULGU-109-2).
+
+    `local_session_window` bugünün penceresini verir; ondan kurulan görev tetiği bir sonraki DST geçişinde bir saat
+    kayar ve yeniden kayıt ister (Tur-58'den beri yılda iki elle adım; 1 Kas 2026'da atlandı). İki rejimin
+    pencerelerini kapsayan tetik + koşucunun kendi seans kapısı geçişi kalıcı çözer: TR'de 16:30 başlangıç, 7,5 saat
+    (yaz 16:30-23:00 · kış 17:30-00:00). Ocak/Temmuz'un ilk normal işlem günü temsilci alınır (yarım gün değil)."""
+    yil = yil or datetime.now(ET).year
+    pencereler = []
+    for ay in (1, 7):
+        for gun in range(10, 28):
+            w = local_session_window(datetime(yil, ay, gun, 12, 0))
+            if w is not None and w["duration_hours"] >= 6.5:
+                pencereler.append(w)
+                break
+    if len(pencereler) < 2:
+        return None
+
+    def _dk(s: str) -> int:
+        return int(s[:2]) * 60 + int(s[3:5])
+
+    bas = min(_dk(w["open_local"]) for w in pencereler)
+    son = max(_dk(w["open_local"]) + w["duration_hours"] * 60 for w in pencereler)
+    return {"at": f"{bas // 60:02d}:{bas % 60:02d}", "duration_hours": (son - bas) / 60.0}
+
+
 def main() -> None:
     import argparse
 
@@ -182,7 +291,15 @@ def main() -> None:
     ap.add_argument("--duration", action="store_true", help="yalnız seans uzunluğunu bas (saat)")
     ap.add_argument("--kalan-sn", action="store_true",
                     help="seans açıksa kapanışa kalan saniye (tam sayı), kapalıysa -1 (gece görevinin seans kapısı)")
+    ap.add_argument("--dst-kapsayan", action="store_true",
+                    help='yaz+kış saatini birlikte kapsayan yerel tetik: "HH:MM SAAT" (gölge görev kaydı; Tur-109)')
     a = ap.parse_args()
+    if a.dst_kapsayan:
+        p = dst_kapsayan_pencere()
+        if p is None:
+            raise SystemExit(1)
+        print(f"{p['at']} {p['duration_hours']:.2f}")
+        return
     if a.kalan_sn:
         kalan = session_remaining()
         print(-1 if kalan is None else max(1, int(kalan.total_seconds())))

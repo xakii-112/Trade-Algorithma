@@ -67,7 +67,9 @@ def build_variation(name: str, strategy_mode: str, initial_equity: float) -> Var
     store = StateStore(path=base / "state.json")
     portfolio = store.load_or_init(initial_equity)
     risk_mgr = RiskManager(portfolio)
-    pmgr = PositionManager(portfolio, SlippageModel())
+    # Tur-156: varsayılan False oldu; duo'nun eski davranışı (kapanışları paylaşılan canlı defterlere yazar) aynen
+    # korunur — ayrı bir varyasyon defterine yönlendirmek ayrı bir karardır (TUR156 raporu, açık kalem).
+    pmgr = PositionManager(portfolio, SlippageModel(), record_logs=True)
     rehydrated = pmgr.rehydrate_trackers()
     if rehydrated:
         logger.info(f"[duo:{name}] {rehydrated} açık pozisyon tracker'ı yeniden kuruldu")
@@ -156,6 +158,8 @@ def run_duo(once: bool = False) -> None:
 
 if __name__ == "__main__":
     ensure_utf8_stdout()   # Tur-24: yönlendirilmiş stdout'ta cp1254 çökmesini önle
+    from nihai.execution.main import dosya_logunu_bagla
+    dosya_logunu_bagla()   # Tur-188 (BULGU-188-3): main artık sink'i içe aktarmada bağlamıyor
     ap = argparse.ArgumentParser(description="İki strateji varyasyonu — paylaşımlı havuz A/B")
     ap.add_argument("--once", action="store_true", help="tek tur çalış (test)")
     args = ap.parse_args()

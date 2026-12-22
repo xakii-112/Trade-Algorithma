@@ -10,6 +10,8 @@ Token boşsa modül sessizce no-op çalışır.
 from __future__ import annotations
 
 import json
+import math
+import re
 import threading
 import time
 from datetime import datetime
@@ -34,12 +36,28 @@ _http = net.shared_client
 _EVENT_LOCK = threading.Lock()
 
 
+def _json_sonlu_temizle(obj: object) -> object:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_sonlu_temizle(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_sonlu_temizle(v) for v in obj]
+    return obj
+
+
 def _event(kind: str, **fields) -> None:
     try:
+        from nihai.atomic_io import dosya_kilidi
         path = DATA_DIR / "telegram_status.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        with _EVENT_LOCK, path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"kind": kind, "at": time.time(), **fields}, ensure_ascii=False) + "\n")
+        payload = {"kind": kind, "at": time.time(), **fields}
+        try:
+            satir = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            satir = json.dumps(_json_sonlu_temizle(payload), ensure_ascii=False, allow_nan=False)
+        with _EVENT_LOCK, dosya_kilidi(path, bekle=5.0), path.open("a", encoding="utf-8") as stream:
+            stream.write(satir + "\n")
     except OSError as exc:
         logger.warning(f"[telegram] durum kaydedilemedi: {type(exc).__name__}")
 
@@ -67,8 +85,14 @@ def status(*, probe: bool = False) -> dict:
             continue
     latest = {e["kind"]: e for e in events if isinstance(e, dict) and "kind" in e}
     poll = latest.get("poll")
+    poll_at = poll.get("at") if isinstance(poll, dict) else None
+    poll_ok = bool(
+        poll and poll.get("ok")
+        and isinstance(poll_at, (int, float)) and not isinstance(poll_at, bool)
+        and math.isfinite(poll_at) and (time.time() - float(poll_at)) < 90
+    )
     return {"enabled": is_enabled(), "probe": latest.get("probe"), "last_send": latest.get("send"),
-            "poll": poll, "poll_fresh": bool(poll and poll.get("ok") and time.time() - poll["at"] < 90),
+            "poll": poll, "poll_fresh": poll_ok,
             "commands": [e for e in events if e.get("kind") == "command"][-20:],
             "templates": {"test": "Nihai Algoritma web paneli: test bildirimi.",
                           "signal": "SİNYAL: SEMBOL — eylem, fiyat, hedef, stop, R:R, kalite",
@@ -79,12 +103,54 @@ def is_enabled() -> bool:
     return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
 
 
-def _post(text: str) -> bool:
+_KACIS_GERI = re.compile(r"\\([_*`\[])")
+
+
+def _duz_metin(text: str) -> str:
+    """Markdown kaçışlarını geri al (düz metin kipinde ters bölüler görünmesin)."""
+    return _KACIS_GERI.sub(r"\1", str(text))
+
+
+def _ayristirma_hatasi(response) -> bool:
+    """Telegram 400 'can't parse entities' — Markdown varlık hatası."""
+    if response.status_code != 400:
+        return False
     try:
-        response = _http().post(_API, json={
-            "chat_id": TELEGRAM_CHAT_ID, "text": text,
+        return "parse" in str(response.json().get("description", "")).lower()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+_MAX_TELEGRAM_LEN = 4096
+
+
+def _kirp_telegram(metin: str, limit: int = _MAX_TELEGRAM_LEN) -> str:
+    s = str(metin)
+    if len(s) <= limit:
+        return s
+    ek = "\n… (kısaltıldı)"
+    return s[: max(0, limit - len(ek))].rstrip("\\") + ek
+
+
+def _post(text: str) -> bool:
+    # Tur-130 (BULGU-130-18, Gemini 3. denetim): `md_kac` yalnız iki yola eklenmişti; `/beyin` (KAPI_GECILEMEDI),
+    # `/devam` (MANUEL_TEST), bilinmeyen komut (`/foo_bar`), istisna metinleri, günlük özet etiketleri (NO_EDGE) ve
+    # LLM metni hâlâ tek alt çizgiyle HTTP 400 alıp SESSİZCE düşüyordu. Tek tek kaçışlamak her yeni metinde aynı
+    # hatayı tekrar ettirir → TESLİM GARANTİSİ burada: Markdown ayrıştırma hatasında mesaj bir kez DÜZ METİN olarak
+    # yeniden gönderilir (biçim kaybolur, uyarı kaybolmaz). Tur-186 (14O-1): >4096 karakter 400 limiti korunur.
+    try:
+        api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        parca = _kirp_telegram(text)
+        response = _http().post(api_url, json={
+            "chat_id": TELEGRAM_CHAT_ID, "text": parca,
             "parse_mode": "Markdown", "disable_web_page_preview": True,
         }, timeout=10)
+        if _ayristirma_hatasi(response):
+            _event("send", ok=False, status_code=400, markdown_hatasi=True)
+            response = _http().post(api_url, json={
+                "chat_id": TELEGRAM_CHAT_ID, "text": _kirp_telegram(_duz_metin(text)),
+                "disable_web_page_preview": True,
+            }, timeout=10)
         payload = response.json()
         ok = response.status_code == 200 and bool(payload.get("ok"))
         _event("send", ok=ok, status_code=response.status_code)
@@ -95,23 +161,36 @@ def _post(text: str) -> bool:
         return False
 
 
-def send(text: str) -> None:
+def send(text: str, *, bekle: bool = False) -> bool | None:
     """Fire-and-forget: ağ çağrısı arka plan daemon thread'inde — ana tarama
-    döngüsü Telegram yavaş/erişilemez olsa bile bloke olmaz (timeout 10 sn idi)."""
+    döngüsü Telegram yavaş/erişilemez olsa bile bloke olmaz (timeout 10 sn idi).
+
+    `bekle=True` (Tur-130, BULGU-130-55): EŞZAMANLI gönderir ve sonucu döner — çağıran süreç hemen çıkacaksa
+    (`daily_summary --send` CLI'ı) daemon thread süreçle birlikte ölüp HTTPS isteği hiç tamamlanmıyordu."""
     if not is_enabled():
-        return
+        return None
+    if bekle:
+        return _post(text)
     threading.Thread(target=_post, args=(text,), daemon=True).start()
+    return None
 
 
 def _post_photo(image: bytes, caption: str) -> bool:
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
     try:
+        cap = _kirp_telegram(caption, 1024)
         response = _http().post(
             url,
-            data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption, "parse_mode": "Markdown"},
+            data={"chat_id": TELEGRAM_CHAT_ID, "caption": cap, "parse_mode": "Markdown"},
             files={"photo": ("chart.png", image, "image/png")},
             timeout=20,
         )
+        if _ayristirma_hatasi(response):     # Tur-130 (BULGU-130-18): LLM alt yazısı grafiği düşürmesin
+            _event("send", ok=False, status_code=400, markdown_hatasi=True, photo=True)
+            response = _http().post(
+                url, data={"chat_id": TELEGRAM_CHAT_ID, "caption": _kirp_telegram(_duz_metin(caption), 1024)},
+                files={"photo": ("chart.png", image, "image/png")}, timeout=20,
+            )
         ok = response.status_code == 200 and bool(response.json().get("ok"))
         _event("send", ok=ok,
                status_code=response.status_code, photo=True)
@@ -132,7 +211,7 @@ def send_photo(image: bytes, caption: str = "") -> None:
 def notify_signal(symbol: str, action: str, price: float, rr: float, quality: float,
                   reasons: str = "", stop: float | None = None,
                   target: float | None = None, hedef_nominal: bool = False) -> None:
-    lines = [f"📡 *SİNYAL: {symbol}*",
+    lines = [f"📡 *SİNYAL: {md_kac(symbol)}*",
              f"Eylem: `{action}` @ `{price:.2f}`"]
     if stop is not None and target is not None:
         # Tur-106 (BULGU-106-28): quant / trailing kipinde pozisyon sabit hedefte KAPANMAZ (çıkış izleyen stop);
@@ -141,14 +220,44 @@ def notify_signal(symbol: str, action: str, price: float, rr: float, quality: fl
         lines.append(f"🎯 {etiket}: `{target:.2f}`  |  🛑 Stop: `{stop:.2f}`")
     lines.append(f"R:R: `{rr:.2f}` | Kalite: `{quality:.2f}`")
     if reasons:
-        lines.append(reasons)
+        lines.append(md_kac(reasons))
     lines.append(f"_{datetime.now():%H:%M:%S}_")
     send("\n".join(lines))
 
 
-def notify_alert(level: str, text: str) -> None:
-    icon = {"INFO": "ℹ️", "WARN": "⚠️", "ERROR": "🚨", "CRIT": "🔴"}.get(level, "•")
-    send(f"{icon} *{level}*\n{text}\n_{datetime.now():%H:%M:%S}_")
+def md_kac(metin: str) -> str:
+    """Telegram (eski) Markdown'da serbest metni KAÇIŞLAR: ``_ * ` [`` önüne ters bölü.
+
+    Tur-128 (BULGU-128-66, Gemini 3. tur): `parse_mode="Markdown"` iken serbest metindeki tek sayıda alt çizgi
+    (`DTE_GUARD_NO_QUOTE`, `predictions_log`, `META_P0.55` …) varlık ayrıştırmasını bozup Telegram'ın HTTP 400
+    döndürmesine, yani kapanış/kritik uyarının SESSİZCE düşmesine yol açıyordu."""
+    out = str(metin)
+    # Tur-130 (BULGU-130-18): eski Markdown'da ters bölü KAÇIŞLANAMAZ — `\\` iki ters bölü olarak görünüyor ve
+    # Windows yollarını bozuyordu. Yalnız dört varlık karakteri kaçışlanır.
+    for ch in ("_", "*", "`", "["):
+        out = out.replace(ch, "\\" + ch)
+    return out
+
+
+def notify_alert(level: str, text: str, *, bekle: bool = False) -> None:
+    """`bekle=True`: gönderim EŞZAMANLI (çağıran süreç hemen çıkacaksa — ör. deadman `sys.exit`; daemon thread
+    süreçle birlikte ölüp HTTPS isteği hiç tamamlanmıyordu, Tur-128)."""
+    icon = {"INFO": "ℹ️", "WARN": "⚠️", "ERROR": "🚨", "CRIT": "🔴", "KRITIK": "🔴"}.get(level, "•")
+    mesaj = f"{icon} *{md_kac(level)}*\n{md_kac(text)}\n_{datetime.now():%H:%M:%S}_"
+    # Tur-195 (R1): Telegram boşken KRİTİK uyarı masaüstüne (Windows bildirimi) düşer; yerel kanal fail-soft.
+    try:
+        from nihai.notifier import yerel_bildirim
+        if bekle:
+            yerel_bildirim.gonder(level, text, telegram_acik=is_enabled())
+        else:
+            yerel_bildirim.gonder_arka_planda(level, text, telegram_acik=is_enabled())
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[telegram] yerel bildirim atlandı: {type(e).__name__}")
+    if bekle:
+        if is_enabled():
+            _post(mesaj)
+        return
+    send(mesaj)
 
 
 def heartbeat() -> None:
@@ -244,17 +353,36 @@ class CommandListener:
     def _loop(self) -> None:
         logger.info(f"[telegram] komut dinleyici başladı ({len(self.handlers)} komut)")
         while not self._stop.is_set():
-            for upd in _get_updates(self._offset):
-                self._offset = upd["update_id"] + 1
-                msg = upd.get("message") or {}
-                if str(msg.get("chat", {}).get("id")) != self.chat_id:
-                    continue                              # yetkisiz kaynak
-                cmd, arg = parse_command(msg.get("text", ""))
-                if cmd:
-                    _event("command", command=cmd, argument=(arg or "")[:40])
-                reply = self.dispatch(msg.get("text", ""))
-                if reply:
-                    send(reply)
+            try:
+                updates = _get_updates(self._offset)
+            except Exception as e:
+                logger.warning(f"[telegram] güncelleme döngüsü hatası: {e}")
+                self._stop.wait(1.0)
+                continue
+            for upd in updates:
+                try:
+                    if not isinstance(upd, dict):
+                        continue
+                    uid = upd.get("update_id")
+                    if isinstance(uid, int) and not isinstance(uid, bool):
+                        self._offset = max(self._offset, uid + 1)
+                    msg = upd.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    chat = msg.get("chat")
+                    if not isinstance(chat, dict) or str(chat.get("id")) != self.chat_id:
+                        continue                              # yetkisiz kaynak
+                    text = msg.get("text")
+                    if not isinstance(text, str):
+                        text = ""
+                    cmd, arg = parse_command(text)
+                    if cmd:
+                        _event("command", command=cmd, argument=(arg or "")[:40])
+                    reply = self.dispatch(text)
+                    if reply:
+                        send(reply)
+                except Exception as e:
+                    logger.warning(f"[telegram] mesaj işleme hatası: {e}")
             self._stop.wait(1.0)
 
     def start(self) -> None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import subprocess
@@ -301,6 +302,10 @@ def test_snapshot_copy_and_dotenv_empty_credentials(tmp_path, monkeypatch):
 
 def test_time_inventory_contains_events_and_unpatched_sources():
     inventory = replay.time_inventory()
-    assert sum("event_calendar:" in item for item in inventory["patched"]) == 13
+    # Tur-127: olay takviminin 8 `date.today()` çağrısı `_bugun_et()` → `market_calendar.now_et_naive()`'e taşındı;
+    # replay `market_calendar.now_et`'i zaten simüle saate yamalar → kapsam daralmadı, envanter 13 → 5.
+    assert sum("event_calendar:" in item for item in inventory["patched"]) == 5
+    from nihai.data import event_calendar
+    assert "now_et_naive" in inspect.getsource(event_calendar._bugun_et)
     assert any("main:" in item and "time_mod.time" in item for item in inventory["patched"])
     assert any("alpaca_history:" in item for item in inventory["deviation"])

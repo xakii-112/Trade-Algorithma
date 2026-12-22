@@ -40,6 +40,7 @@ from nihai.config import DATA_DIR
 # kök conftest.py NIHAI_DATA_DIR'ı tmp'ye yönlendirdiğinden DATA_DIR zaten test-güvenlidir).
 SEMANTIC_MEMORY_FILE = DATA_DIR / "ai_semantic_memory.jsonl"
 _LOCK = threading.Lock()
+_KONSOLIDE_KILIDI = threading.Lock()   # Tur-130: oku-karar-ekle kritik bölgesi (_LOCK'u içeride _append_atomic alır)
 
 # Tek-geçişli kümeleme eşiği: z-normalize RMS uzaklığı bu değerin ALTINDAKİ epizotlar aynı
 # kümeye katılır (episodic.similar_episodes'daki z-norm RMS ile AYNI ölçek/matematik —
@@ -53,9 +54,14 @@ def _utc_now_iso() -> str:
 
 def _std(vals: list[float]) -> float:
     """Popülasyon standart sapması (ddof=0; episodic.py'deki stats hesabıyla aynı formül)."""
+    if not vals:
+        return 0.0
     m = sum(vals) / len(vals)
-    var = sum((v - m) ** 2 for v in vals) / len(vals)
-    return math.sqrt(var)
+    mx = max((abs(v - m) for v in vals), default=0.0)
+    if not math.isfinite(mx) or mx <= 0.0:
+        return 0.0
+    var = sum(((v - m) / mx) ** 2 for v in vals) / len(vals)
+    return mx * math.sqrt(var)
 
 
 def _centroid(eps: list[episodic.Episode]) -> dict[str, float]:
@@ -73,15 +79,23 @@ def _z_rms_distance(a: dict[str, float], b: dict[str, float],
     """İki özellik-sözlüğü arası z-normalize RMS uzaklığı (episodic.similar_episodes'daki
     "rms" metriğiyle AYNI matematik), YALNIZ ortak anahtarlar üstünde. Ortak anahtar yoksa
     sonsuz (kıyaslanamaz — asla aynı kümeye zorlanmaz)."""
-    shared = [kk for kk in a if kk in b]
+    shared = [
+        kk for kk in a
+        if kk in b
+        and isinstance(a[kk], (int, float)) and not isinstance(a[kk], bool) and math.isfinite(float(a[kk]))
+        and isinstance(b[kk], (int, float)) and not isinstance(b[kk], bool) and math.isfinite(float(b[kk]))
+    ]
     if not shared:
         return math.inf
-    acc = 0.0
+    diffs: list[float] = []
     for kk in shared:
         m, sd = stats.get(kk, (0.0, 0.0))
-        sd = sd if sd > 1e-12 else 1.0
-        acc += ((a[kk] - m) / sd - (b[kk] - m) / sd) ** 2
-    return math.sqrt(acc / len(shared))
+        sd = sd if (math.isfinite(sd) and sd > 1e-12) else 1.0
+        d = (float(a[kk]) - m) / sd - (float(b[kk]) - m) / sd
+        if not math.isfinite(d):
+            return math.inf
+        diffs.append(d)
+    return math.hypot(*diffs) / math.sqrt(len(diffs))
 
 
 def _cluster_episodes(episodes: list[episodic.Episode]) -> list[list[episodic.Episode]]:
@@ -143,9 +157,16 @@ def _summarize_cluster(cluster: list[episodic.Episode], ts: str) -> dict:
 
 
 def _idempotency_key(rec: dict) -> tuple:
-    """İdempotens anahtarı: (pattern, n, isabet). Aynı üçlü zaten dosyadaysa yeni satır
-    EKLENMEZ (spec §3.7: "aynı girdiyle 2. koşu satır eklemez")."""
-    return (rec.get("pattern"), rec.get("n"), rec.get("isabet"))
+    """İdempotens anahtarı: (pattern, n, isabet, özellik merkezi). Aynı dörtlü zaten dosyadaysa yeni satır
+    EKLENMEZ (spec §3.7: "aynı girdiyle 2. koşu satır eklemez").
+
+    Tur-130 (BULGU-130-24): anahtar merkezi İÇERMİYORDU → aynı (kind, tags) kovasında özellik uzayında tamamen
+    farklı iki küme aynı n ve isabette (canlıda ABSTAIN baskınlığıyla isabet hep None) ikincisi "zaten var"
+    sayılıp KALICI düşüyordu. Merkez 4 ondalığa yuvarlanmış, anahtar-sıralı demet olarak eklenir."""
+    merkez = rec.get("feature_centroid")
+    m = tuple(sorted((str(k), round(float(v), 4)) for k, v in merkez.items()
+                     if isinstance(v, (int, float)) and math.isfinite(float(v)))) if isinstance(merkez, dict) else ()
+    return (rec.get("pattern"), rec.get("n"), rec.get("isabet"), m)
 
 
 def _read_all_patterns() -> list[dict]:
@@ -197,32 +218,52 @@ def consolidate(days: int = 90, min_cluster: int = 5) -> dict:
     Dönüş: {'n_episodes','clusters_found','clusters_qualifying','clusters_written',
     'clusters_skipped_existing'} — KARAR-DIŞI: bir kenar/performans iddiası içermez,
     yalnız hafıza konsolidasyonunun hacmini raporlar (ACI DERS #3/#4 disiplini)."""
-    episodes = [ep for ep in episodic.recent_episodes(days=days, limit=10_000) if ep.features]
+    empty = {
+        "n_episodes": 0,
+        "clusters_found": 0,
+        "clusters_qualifying": 0,
+        "clusters_written": 0,
+        "clusters_skipped_existing": 0,
+    }
+    if isinstance(days, bool) or isinstance(min_cluster, bool):
+        return empty
+    try:
+        d_val = int(days)
+        mc_val = int(min_cluster)
+    except (TypeError, ValueError, OverflowError):
+        return empty
+    if d_val <= 0:
+        return empty
+    d_val = min(d_val, 365_000)
+    mc_val = max(1, mc_val)
+    episodes = [ep for ep in episodic.recent_episodes(days=d_val, limit=10_000) if ep.features]
     clusters = _cluster_episodes(episodes)
-    min_cluster = max(1, int(min_cluster))
-    qualifying = [c for c in clusters if len(c) >= min_cluster]
+    qualifying = [c for c in clusters if len(c) >= mc_val]
 
-    existing_keys = {_idempotency_key(r) for r in _read_all_patterns()}
-    ts = _utc_now_iso()
-    new_lines: list[str] = []
-    written = 0
-    skipped = 0
-    for cluster in qualifying:
-        rec = _summarize_cluster(cluster, ts)
-        key = _idempotency_key(rec)
-        if key in existing_keys:
-            skipped += 1
-            continue
-        new_lines.append(json.dumps(rec, ensure_ascii=False))
-        existing_keys.add(key)
-        written += 1
+    # Tur-130 (BULGU-130-28): mevcut anahtarlar kilit DIŞINDA okunup yazım ayrı kilitte yapılıyordu → eşzamanlı iki
+    # koşu aynı satırı iki kez ekleyebilirdi. Okuma + karar + ekleme tek kritik bölgede.
+    with _KONSOLIDE_KILIDI:
+        existing_keys = {_idempotency_key(r) for r in _read_all_patterns()}
+        ts = _utc_now_iso()
+        new_lines: list[str] = []
+        written = 0
+        skipped = 0
+        for cluster in qualifying:
+            rec = _summarize_cluster(cluster, ts)
+            key = _idempotency_key(rec)
+            if key in existing_keys:
+                skipped += 1
+                continue
+            new_lines.append(json.dumps(rec, ensure_ascii=False))
+            existing_keys.add(key)
+            written += 1
 
-    if new_lines:
-        try:
-            _append_atomic(new_lines)
-        except OSError as e:
-            logger.warning(f"[ai.consolidate] {SEMANTIC_MEMORY_FILE.name} yazılamadı: {e}")
-            written, skipped = 0, skipped + len(new_lines)
+        if new_lines:
+            try:
+                _append_atomic(new_lines)
+            except OSError as e:
+                logger.warning(f"[ai.consolidate] {SEMANTIC_MEMORY_FILE.name} yazılamadı: {e}")
+                written, skipped = 0, skipped + len(new_lines)
 
     return {
         "n_episodes": len(episodes),
@@ -238,8 +279,21 @@ def semantic_recall(features: dict, k: int = 3) -> list[dict]:
     örüntü (spec §3.7). `SEMANTIC_MEMORY_FILE`'daki her kaydın `feature_centroid`'i ile
     z-normalize RMS uzaklığı (episodic.py'nin "rms" metriğiyle AYNI matematik) — en yakından
     en uzağa sıralı döner. Sorgu boş/sayısal değilse veya dosya boşsa/yoksa []."""
+    if isinstance(k, bool):
+        return []
+    try:
+        kf = float(k)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    if not math.isfinite(kf):
+        return []
+    k_int = int(kf)
+    if k_int <= 0:
+        return []
+    # Tur-131 (BULGU-131-B18): `vv == vv` yalnız NaN'ı eliyordu; ±inf uzaklığı inf yapıp dosya sırasındaki keyfi
+    # örüntüyü "en yakın" döndürüyordu (merkezlerde Tur-130'da isfinite vardı, sorguda yoktu).
     query = {str(kk): float(vv) for kk, vv in (features or {}).items()
-             if isinstance(vv, (int, float)) and not isinstance(vv, bool) and vv == vv}
+             if isinstance(vv, (int, float)) and not isinstance(vv, bool) and math.isfinite(vv)}
     if not query:
         return []
     patterns = _read_all_patterns()
@@ -252,7 +306,7 @@ def semantic_recall(features: dict, k: int = 3) -> list[dict]:
         if not isinstance(centroid, dict):
             continue
         for kk, vv in centroid.items():
-            if isinstance(vv, (int, float)):
+            if isinstance(vv, (int, float)) and not isinstance(vv, bool) and math.isfinite(float(vv)):
                 values.setdefault(kk, []).append(float(vv))
     stats = {kk: (sum(v) / len(v), _std(v)) for kk, v in values.items()}
 
@@ -261,15 +315,25 @@ def semantic_recall(features: dict, k: int = 3) -> list[dict]:
         centroid = rec.get("feature_centroid")
         if not isinstance(centroid, dict):
             continue
-        shared = [kk for kk in query if kk in centroid]
+        # Tur-130 (BULGU-130-24): bozuk kayıttaki sayı olmayan merkez değeri `float(...)`ta ValueError fırlatıp TÜM
+        # anımsamayı düşürüyordu → yalnız sonlu sayısal değerler.
+        shared = [kk for kk in query if kk in centroid and isinstance(centroid[kk], (int, float))
+                  and not isinstance(centroid[kk], bool) and math.isfinite(float(centroid[kk]))]
         if not shared:
             continue
-        acc = 0.0
+        diffs: list[float] = []
         for kk in shared:
             m, sd = stats.get(kk, (0.0, 0.0))
-            sd = sd if sd > 1e-12 else 1.0
+            sd = sd if (math.isfinite(sd) and sd > 1e-12) else 1.0
             cv = float(centroid[kk])
-            acc += ((query[kk] - m) / sd - (cv - m) / sd) ** 2
-        scored.append((rec, math.sqrt(acc / len(shared))))
+            d = (query[kk] - m) / sd - (cv - m) / sd
+            if not math.isfinite(d):
+                diffs = []
+                break
+            diffs.append(d)
+        if diffs:
+            dist = math.hypot(*diffs) / math.sqrt(len(shared))
+            if math.isfinite(dist):
+                scored.append((rec, dist))
     scored.sort(key=lambda t: t[1])
-    return [rec for rec, _ in scored[:k]]
+    return [rec for rec, _ in scored[:k_int]]

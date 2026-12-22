@@ -303,7 +303,11 @@ def test_zincir_seal_dogrulama_ve_kok_birlikte(tmp_path):
 # 8) Madde 242 — NTP saat kayması (sahte soketle, AĞSIZ)
 # ---------------------------------------------------------------------------
 def _sahte_ntp(monkeypatch, t2: float, t3: float, gonderildi: list | None = None):
-    """T2/T3'ü paketin DOĞRU ofsetlerine (32-47) yazan sahte NTP sunucusu."""
+    """T2/T3'ü paketin DOĞRU ofsetlerine (32-47) yazan sahte NTP sunucusu. Tur-130 (BULGU-130-32): geçerli bir
+    sunucu yanıtı gibi LI=0/VN=4/kip=4 + stratum 2 başlığı taşır ve istemcinin gönderme damgasını ORİJİN (24-31) olarak
+    yankılar — `clock_drift` artık bunları doğrular."""
+    istek: dict = {}
+
     class _S:
         def __init__(self, *a, **k):
             pass
@@ -312,11 +316,14 @@ def _sahte_ntp(monkeypatch, t2: float, t3: float, gonderildi: list | None = None
             pass
 
         def sendto(self, paket, adres):
+            istek["paket"] = bytes(paket)
             if gonderildi is not None:
                 gonderildi.append(adres)
 
         def recvfrom(self, n):
             buf = bytearray(48)
+            buf[0], buf[1] = 0x24, 2
+            buf[24:32] = istek.get("paket", bytes(48))[40:48]
             for ofs, t in ((32, t2), (40, t3)):
                 sec = int(t) + ac.NTP_EPOCH_DELTA
                 frac = int((t - int(t)) * 2 ** 32)
@@ -446,12 +453,16 @@ def test_form8949_uzun_vade_siniri_365_gunden_FAZLADIR(tmp_path):
     ortak = {"symbol": "MSFT", "asset_type": "stock", "side": "LONG",
              "entry_price": 100.0, "exit_price": 110.0, "quantity": 1,
              "realized_pnl": 10.0}
+    # Tur-128 (BULGU-128-68): IRS "bir yıldan FAZLA" — tutma süresi edinimin ertesi günü başlar; satış takvim
+    # yıldönümünden SONRA olmalı. Eski test 2024-01-01 → 2025-01-01'i (artık yılda 366 gün ama TAM yıldönümü) uzun
+    # sayıyordu; bu KISA vadedir (Rev. Rul. 66-7).
     p = _trades(tmp_path, [
-        {**ortak, "entry_time": "2024-01-01", "exit_time": "2025-01-01"},   # 366 gün
-        {**ortak, "entry_time": "2024-01-02", "exit_time": "2025-01-01"},   # 365 gün
+        {**ortak, "entry_time": "2024-01-01", "exit_time": "2025-01-02"},   # yıldönümünden 1 gün sonra → uzun
+        {**ortak, "entry_time": "2024-01-02", "exit_time": "2025-01-01"},   # 365 gün → kısa
+        {**ortak, "entry_time": "2024-01-01", "exit_time": "2025-01-01"},   # tam yıldönümü (366 gün) → kısa
     ])
     parts = [x["part"] for x in tr.build(p)["rows"]]
-    assert parts[0].startswith("II") and parts[1].startswith("I ")
+    assert parts[0].startswith("II") and parts[1].startswith("I ") and parts[2].startswith("I ")
 
 
 def test_form8949_1256_satirlari_AYRI_kovada(tmp_path):

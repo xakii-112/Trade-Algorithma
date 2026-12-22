@@ -14,6 +14,7 @@ yapılır.
 from __future__ import annotations
 
 import json
+import math
 import time
 
 import pandas as pd
@@ -69,7 +70,14 @@ def float_shares(symbol: str, *, allow_outstanding: bool = False,
     now = time.time()
     cache = _float_cache_read()
     hit = cache.get(sym)
-    if isinstance(hit, dict) and (now - float(hit.get("ts", 0))) < max_age_sec:
+    # Tur-130 (BULGU-130-65): bozuk `ts: None` `float(None)` TypeError atıyordu; ağ HATASI (yfinance 429) da "ölçüm
+    # yok" gibi 7 gün negatif önbellekleniyordu → hata kaydı yalnız kısa süre (1 sa) saklanır.
+    try:
+        hit_ts = float(hit.get("ts", 0)) if isinstance(hit, dict) else 0.0
+    except (TypeError, ValueError):
+        hit_ts = 0.0
+    omur = min(max_age_sec, 3600.0) if isinstance(hit, dict) and hit.get("hata") else max_age_sec
+    if isinstance(hit, dict) and (now - hit_ts) < omur:
         if hit.get("shares") is None:
             return None                      # NEGATİF sonuç da önbelleklenir (tekrar sorma)
         if hit.get("source") == "outstanding" and not allow_outstanding:
@@ -81,6 +89,7 @@ def float_shares(symbol: str, *, allow_outstanding: bool = False,
         return None          # önbellekte yok ve çekmek İSTENMEDİ → ölçüm yok
     shares: float | None = None
     source = "float"
+    hata = False
     try:
         import yfinance as yf
         info = yf.Ticker(sym).get_info() or {}
@@ -92,18 +101,23 @@ def float_shares(symbol: str, *, allow_outstanding: bool = False,
                 fv = float(v)
             except (TypeError, ValueError):
                 continue
-            if fv > 0:
+            if math.isfinite(fv) and fv > 0:     # Tur-130: `fv > 0` inf'i kabul ediyordu
                 shares, source = fv, src
                 break
     except Exception:                                            # noqa: BLE001
         shares = None
+        hata = True
 
-    cache[sym] = {"shares": shares, "source": source, "ts": now,
-                  "asof": time.strftime("%Y-%m-%d", time.localtime(now))}
+    # Tur-130 (BULGU-130-65): kilitsiz oku-değiştir-yaz yarışı (iki eşzamanlı ısıtma birbirinin kaydını siliyordu) →
+    # süreçler arası kilit altında dosyayı YENİDEN oku, yalnız bu sembolü güncelle, yaz.
     try:
-        from nihai.atomic_io import atomic_write_text
+        from nihai.atomic_io import atomic_write_text, dosya_kilidi
         _FLOAT_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(_FLOAT_CACHE, json.dumps(cache, ensure_ascii=False))
+        with dosya_kilidi(_FLOAT_CACHE):
+            cache = _float_cache_read()
+            cache[sym] = {"shares": shares, "source": source, "ts": now, "hata": hata,
+                          "asof": time.strftime("%Y-%m-%d", time.localtime(now))}
+            atomic_write_text(_FLOAT_CACHE, json.dumps(cache, ensure_ascii=False))
     except Exception:                                            # noqa: BLE001
         pass
     if shares is None or (source == "outstanding" and not allow_outstanding):
@@ -142,6 +156,45 @@ def main() -> None:
     print(f"[float] ok={res['ok']} ölçülemeyen={res['miss']}")
 
 
+def _gun_ici_mi(df: pd.DataFrame) -> bool:
+    """Seri gün içi barlardan mı oluşuyor? (tarih indeksi + son barlar arası ortanca aralık < 20 saat)"""
+    idx = df.index
+    if not isinstance(idx, pd.DatetimeIndex) or len(idx) < 2:
+        return False
+    fark = pd.Series(idx[-30:]).diff().dropna()
+    return bool(len(fark) and fark.median() < pd.Timedelta(hours=20))
+
+
+def _seans_ilk_bari(df: pd.DataFrame) -> bool:
+    """Gün içi seride son bar seansın İLK barı mı (önceki bar başka bir NYSE gününde)?"""
+    if not _gun_ici_mi(df):
+        return False
+    from nihai.data.market_calendar import _bar_gunu
+    g1, g0 = _bar_gunu(df.index[-1]), _bar_gunu(df.index[-2])
+    return g1 is not None and g0 is not None and g1 != g0
+
+
+def onceki_seans_kapanisi(df: pd.DataFrame) -> float | None:
+    """Son barın gününden ÖNCEKİ seansın kapanışı (Reg SHO Rule 201 referansı).
+
+    Tur-172 (BULGU-172-2): panel SSR'ı `df["close"].iloc[-2]`yi alıyordu — gün içi aralıkta bu önceki BARIN
+    kapanışıdır (1h'de bir saat önce), önceki günün değil. Günlük seride önceki bar zaten önceki seanstır.
+    Gün içi seride önceki güne ait bar yoksa None (ölçülemedi)."""
+    if df is None or len(df) < 2 or "close" not in df.columns:
+        return None
+    if not _gun_ici_mi(df):
+        v = float(df["close"].iloc[-2])
+        return v if math.isfinite(v) and v > 0 else None
+    from nihai.data.market_calendar import _bar_gunu
+    son = _bar_gunu(df.index[-1])
+    for i in range(len(df) - 2, -1, -1):
+        g = _bar_gunu(df.index[i])
+        if g is not None and son is not None and g < son:
+            v = float(df["close"].iloc[i])
+            return v if math.isfinite(v) and v > 0 else None
+    return None
+
+
 def halt_or_luld_guard(df: pd.DataFrame) -> tuple[bool, str]:
     """Olası halt veya LULD/anormal bar tespiti.
 
@@ -155,11 +208,13 @@ def halt_or_luld_guard(df: pd.DataFrame) -> tuple[bool, str]:
     if df is None or df.empty or len(df) < max(ms.halt_frozen_bars, 2):
         return False, "CLEAR"
 
-    closes = df["close"].astype(float)
-    vols = df["volume"].astype(float) if "volume" in df.columns else None
+    closes = pd.to_numeric(df["close"], errors="coerce").astype(float)
+    vols = pd.to_numeric(df["volume"], errors="coerce").astype(float) if "volume" in df.columns else None
 
-    # Donma / olası halt
+    # LULD / donma için son pencere sonluluk koruması
     tail = closes.iloc[-ms.halt_frozen_bars:]
+    if not bool(__import__("numpy").isfinite(tail.to_numpy(dtype=float)).all()):
+        return True, "BAR_NOT_FINITE"
     frozen_price = bool(tail.nunique() == 1)
     zero_vol = bool(vols is not None and (vols.iloc[-ms.halt_frozen_bars:] <= 0).all())
     if frozen_price and zero_vol:
@@ -168,8 +223,22 @@ def halt_or_luld_guard(df: pd.DataFrame) -> tuple[bool, str]:
     # LULD / anormal tek-bar hareketi
     prev = float(closes.iloc[-2])
     last = float(closes.iloc[-1])
-    if prev > 0:
-        move = abs(last - prev) / prev
+    # Tur-130 (BULGU-130-65): son kapanış NaN/inf iken hareket NaN çıkıp eşik karşılaştırması False → "CLEAR".
+    # Ölçülemeyen son bar temiz değildir.
+    if not (math.isfinite(prev) and math.isfinite(last)) or prev <= 0 or last <= 0:
+        return True, "BAR_NOT_FINITE"
+    # Tur-172 (BULGU-172-1): gün içi seride seansın İLK barı bir önceki GÜNÜN son barıyla kıyaslanıyordu → gece
+    # açılış boşluğu "tek bar hareketi" sayılıyordu. Ölçüldü (karar logu, 6 seans): 832 HALT_LULD engelinin TAMAMI
+    # 18:30–19:30 TR'de (1h barda ilk saat barının son bar olduğu pencere) → asıl boşluk saati (17:30–18:30)
+    # engellenmiyor, bir saat SONRA bir saat engelleniyordu. Boşluk LULD değildir: ilk barda referans barın kendi
+    # açılışıdır (bar içi hareket). Günlük seri ve tarih indeksi olmayan seri eski kuralla (kapanıştan kapanışa).
+    ref = prev
+    if _seans_ilk_bari(df) and "open" in df.columns:
+        acilis = float(df["open"].iloc[-1])
+        if math.isfinite(acilis) and acilis > 0:
+            ref = acilis
+    if ref > 0:
+        move = abs(last - ref) / ref
         if move >= ms.luld_move_pct:
             return True, f"LULD_ANOMALY_MOVE_{move*100:.1f}%"
 
@@ -181,9 +250,14 @@ def halt_or_luld_guard(df: pd.DataFrame) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 def ssr_active(prev_close: float, current_price: float) -> bool:
     """Dayanak önceki kapanışa göre eşik kadar (varsayılan %10) düştüyse SSR tetiklenir."""
-    if prev_close <= 0:
+    try:
+        prev = float(prev_close)
+        cur = float(current_price)
+    except (TypeError, ValueError):
         return False
-    drop = (prev_close - current_price) / prev_close
+    if not (math.isfinite(prev) and math.isfinite(cur)) or prev <= 0 or cur <= 0:
+        return False
+    drop = (prev - cur) / prev
     return drop >= CONFIG.regulation.ssr_trigger_drop_pct
 
 

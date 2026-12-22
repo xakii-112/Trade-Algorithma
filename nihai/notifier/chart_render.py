@@ -11,6 +11,7 @@ veya 'olması gereken fiyat' çizmez (o, web panonun /api/analyze işi). Veri yo
 from __future__ import annotations
 
 import io
+import math
 
 from loguru import logger
 
@@ -40,6 +41,7 @@ def render_price_png(symbol: str, *, interval: Interval = "1h", lookback: int = 
         matplotlib.use("Agg")          # GUI yok → daemon thread'de güvenli
         import matplotlib.dates as mdates
         import matplotlib.pyplot as plt
+        import numpy as np
 
         from nihai.signals.strategy import ema
 
@@ -49,7 +51,9 @@ def render_price_png(symbol: str, *, interval: Interval = "1h", lookback: int = 
         x = df.index
         last = float(close.iloc[-1])
         first = float(close.iloc[0])
-        chg = (last - first) / first * 100.0 if first else 0.0
+        if not (math.isfinite(last) and math.isfinite(first) and first > 0.0):
+            return None
+        chg = (last - first) / first * 100.0
         up = chg >= 0
         line_c = "#16c784" if up else "#ea3943"
 
@@ -76,7 +80,15 @@ def render_price_png(symbol: str, *, interval: Interval = "1h", lookback: int = 
 
         if "volume" in df.columns:
             vol = df["volume"].astype(float).fillna(0)
-            axv.bar(x, vol, color="#3b4252", width=0.8 * (x[1] - x[0]) if len(x) > 1 else 0.02)
+            # Tur-134 (BULGU-134-M9c, Gemini 6. denetim): genişlik yalnız ilk iki barın farkındandı → Cuma son saatten
+            # Pazartesi açılışa geçen seride her çubuk 66,5× geniş çizilip hacim paneli düz bloğa dönüyordu. Medyan aralık.
+            if len(x) > 1:
+                _ara = np.diff(mdates.date2num(x)) if not np.issubdtype(np.asarray(x).dtype, np.number) else np.diff(x)
+                _ara = _ara[_ara > 0]
+                _gen = 0.8 * float(np.median(_ara)) if _ara.size else 0.02
+            else:
+                _gen = 0.02
+            axv.bar(x, vol, color="#3b4252", width=_gen)
             axv.tick_params(labelleft=False)
         axv.set_ylabel("Hacim", color="#64748b", fontsize=7)
 

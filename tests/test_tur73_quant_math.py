@@ -433,7 +433,9 @@ def test_residual_momentum_analitik_ols_ve_momentum(k, skip):
     result = qm.residual_momentum(asset, passed_factors, lookback=n, skip=skip)
     assert result is not None
     expected_errors = errors[:-skip] if skip else errors
-    expected_sum = float(expected_errors.sum())
+    # Tur-127 (BULGU-127-19): kalıntı getiri u = r − F·β̂ = α̂ + e. Eski beklenti Σe idi — sabitli OLS'te
+    # skip=0 iken Σe ≡ 0 (bu test tam o özdeşliği "doğru" diye kilitliyordu: cos(2t)'nin toplamı 0).
+    expected_sum = float(expected_errors.sum()) + expected_errors.size * 0.0002
     expected_std = float(expected_errors.std(ddof=1))
     assert result["alpha"] == pytest.approx(0.0002, abs=1e-12)
     np.testing.assert_allclose(result["beta"], betas, atol=1e-12)

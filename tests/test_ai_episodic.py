@@ -135,8 +135,9 @@ def test_similar_episodes_bilinmeyen_metric_valueerror():
 
 
 def test_similar_episodes_cosine_regime_tag_epizotu_etiketsizden_ayirir():
-    """Aynı özelliklere sahip iki epizottan yalnız biri rejim-etiketi taşıyorsa, cosine
-    query'yi (etiketsiz) etiketsiz epizota daha yakın bulmalı — rms bu bilgiyi HİÇ kullanmaz."""
+    """Tur-130 (BULGU-130-33, Gemini 3. denetim): sorgunun rejim/sonuç bilgisi YOKTUR; epizot segmentleri yalnız
+    epizotun normunu büyütüp yönlü/etiketli epizotu cezalandırıyor, büyük normlu yanlış yönlü vektörü birebir aynı
+    yöndekinin önüne geçirebiliyordu. Kosinüs artık yalnız ortak özelliklerde → aynı özellikli iki epizot EŞİT uzak."""
     episodic.append_episode("gozlem", features={"x": 50.0, "y": 60.0, "z": 70.0})   # varyans için
     tagli = episodic.append_episode("gozlem", features={"x": 1.0, "y": 2.0, "z": 3.0}, tags=["up_mid"])
     etiketsiz = episodic.append_episode("gozlem", features={"x": 1.0, "y": 2.0, "z": 3.0})
@@ -147,10 +148,22 @@ def test_similar_episodes_cosine_regime_tag_epizotu_etiketsizden_ayirir():
     assert d_rms_tagli == pytest.approx(d_rms_etiketsiz)   # rms: fark yok
     d_cos_tagli = next(d for ep, d in cosine_sonuc if ep.id == tagli.id)
     d_cos_etiketsiz = next(d for ep, d in cosine_sonuc if ep.id == etiketsiz.id)
-    assert d_cos_etiketsiz < d_cos_tagli   # cosine: etiketsiz query'ye daha yakın
+    assert d_cos_etiketsiz == pytest.approx(d_cos_tagli)   # etiket sıralamayı BOZMAZ
 
 
-def test_similar_episodes_cosine_sonuc_bilgisini_kullanir():
+def test_cosine_buyuk_normlu_yanlis_yon_birebir_yonu_yenemez():
+    """Gemini'nin karşı örneği: cos 0,90 büyük normlu vektör, cos 1,00 küçük normlunun önüne geçiyordu."""
+    episodic.append_episode("gozlem", features={"a": 0.0, "b": 0.0, "c": 0.0})
+    birebir = episodic.append_episode("gozlem", features={"a": 2.0, "b": 0.0, "c": 0.0}, tags=["long_bias"])
+    yanlis = episodic.append_episode("gozlem", features={"a": 18.0, "b": 8.7, "c": 0.0}, tags=["long_bias"])
+    episodic.resolve_episode(birebir.id, {"win": True})
+    episodic.resolve_episode(yanlis.id, {"win": False})
+    sonuc = episodic.similar_episodes({"a": 4.0, "b": 0.0, "c": 0.0}, metric="cosine", k=3)
+    sira = [ep.id for ep, _d in sonuc]
+    assert sira.index(birebir.id) < sira.index(yanlis.id)
+
+
+def test_similar_episodes_cosine_sonuc_bilgisi_siralamayi_bozmaz():
     episodic.append_episode("gozlem", features={"x": 50.0, "y": 60.0, "z": 70.0})
     cozulmus = episodic.append_episode("gozlem", features={"x": 1.0, "y": 2.0, "z": 3.0})
     episodic.resolve_episode(cozulmus.id, {"win": True})
@@ -158,7 +171,8 @@ def test_similar_episodes_cosine_sonuc_bilgisini_kullanir():
     cosine_sonuc = episodic.similar_episodes({"x": 1.0, "y": 2.0, "z": 3.0}, metric="cosine", k=3)
     d_cozulmus = next(d for ep, d in cosine_sonuc if ep.id == cozulmus.id)
     d_cozulmemis = next(d for ep, d in cosine_sonuc if ep.id == cozulmemis.id)
-    assert d_cozulmemis < d_cozulmus   # query'nin sonucu da "bilinmiyor" — eşleşen taraf yakın
+    # Tur-130: sorgunun sonucu yoktur → çözülmüş epizot yalnız ÇÖZÜLDÜĞÜ İÇİN uzak görünmemeli.
+    assert d_cozulmemis == pytest.approx(d_cozulmus)
 
 
 # ---------------------------------------------------------------------------

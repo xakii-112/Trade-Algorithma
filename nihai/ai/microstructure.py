@@ -67,18 +67,30 @@ def _ols(x: np.ndarray, y: np.ndarray) -> dict | None:
     n, p = x.shape
     if n <= p + 1:
         return None
-    design = np.column_stack([np.ones(n), x])
+    # Tur-134 (BULGU-134-H6q, Gemini 6. denetim): belge "tekil tasarımda None" diyordu ama `lstsq` rank-eksik matriste
+    # hata atmaz, minimum-norm çözüm döndürür → sabit hacimde uydurma Kyle λ (0,0100), sabit RV'de r² = −15 veren HAR
+    # katsayıları çıkıyordu. Rank tam değilse katsayı UYDURULMAZ. İstisna: TAMAMEN SIFIR regresör (ör. sakin dönemde
+    # sıçrama serisi) hiçbir bilgi/katkı taşımaz → fitten çıkarılır, katsayısı 0 (eski minimum-norm sonucuyla aynı).
+    sifir = np.all(x == 0.0, axis=0)
+    if sifir.all():
+        return None
+    design = np.column_stack([np.ones(n), x[:, ~sifir]])
     try:
-        beta, *_ = np.linalg.lstsq(design, y, rcond=None)
+        beta_k, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
     except np.linalg.LinAlgError:
         return None
-    if not np.all(np.isfinite(beta)):
+    if int(rank) < design.shape[1] or not np.all(np.isfinite(beta_k)):
         return None
-    fitted = design @ beta
+    beta = np.zeros(p + 1)
+    beta[0] = beta_k[0]
+    beta[1:][~sifir] = beta_k[1:]
+    fitted = design @ beta_k
     resid = y - fitted
     ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    if ss_tot <= 1e-20 * max(float(np.sum(y * y)), 1e-300):
+        ss_tot = 0.0                     # yalnız yuvarlama gürültüsü → r² tanımsız (None), uydurulmaz
     ss_res = float(np.sum(resid ** 2))
-    dof = n - p - 1
+    dof = n - design.shape[1]
     return {
         "coef": np.asarray(beta[1:], dtype=float),
         "intercept": float(beta[0]),
@@ -95,7 +107,11 @@ def realized_variance(returns: ArrayLike) -> float | None:
     """RV = Σ r_i² — bar-içi log getirilerden gerçekleşen varyans (bir GÜN için o günün
     bar getirileri verilir). Kısa/NaN → None."""
     r = _clean_1d(returns, min_len=1)
-    return None if r is None else float(np.dot(r, r))
+    if r is None:
+        return None
+    with np.errstate(over="ignore", invalid="ignore"):
+        val = float(np.dot(r, r))
+    return val if math.isfinite(val) else None
 
 
 def bipower_variation(returns: ArrayLike) -> float | None:
@@ -109,7 +125,12 @@ def bipower_variation(returns: ArrayLike) -> float | None:
     if r is None:
         return None
     a = np.abs(r)
-    return float(_BV_SCALE * np.sum(a[1:] * a[:-1]))
+    # Tur-128 (BULGU-128-55): sonlu-örneklem çarpanı M/(M−1) (BNS 2004; ABD 2007) — M−1 çarpım terimi M getirinin
+    # varyansını ölçer. Eksikken saf difüzyonda E[BV]/E[RV] = (M−1)/M (M = 7'de 0,857) → %18 sahte sıçrama payı.
+    m = a.size
+    with np.errstate(over="ignore", invalid="ignore"):
+        val = float(_BV_SCALE * (m / (m - 1)) * np.sum(a[1:] * a[:-1]))
+    return val if math.isfinite(val) else None
 
 
 def jump_split(returns: ArrayLike) -> dict | None:
@@ -119,12 +140,14 @@ def jump_split(returns: ArrayLike) -> dict | None:
     <2 getiri → None."""
     rv = realized_variance(returns)
     bv = bipower_variation(returns)
-    if rv is None or bv is None:
+    if rv is None or bv is None or not (math.isfinite(rv) and math.isfinite(bv)):
         return None
     jump = max(rv - bv, 0.0)
     cont = rv - jump
-    return {"rv": rv, "bv": bv, "jump": jump, "continuous": cont,
-            "jump_share": float(jump / rv) if rv > 0 else 0.0}
+    jump_share = float(jump / rv) if rv > 0 else 0.0
+    if not all(math.isfinite(v) for v in (jump, cont, jump_share)):
+        return None
+    return {"rv": rv, "bv": bv, "jump": jump, "continuous": cont, "jump_share": jump_share}
 
 
 def two_scale_rv(prices: ArrayLike, k: int = 5) -> dict | None:
@@ -134,7 +157,8 @@ def two_scale_rv(prices: ArrayLike, k: int = 5) -> dict | None:
     Sorun: yüksek frekansta RV, gerçek oynaklık DEĞİL gürültü varyansını ölçer (n arttıkça
     RV → 2n·σ²_gürültü diverjansı). Çözüm: seyrek ızgarada K alt-örneklemin ortalaması
     (RV_avg) ile tam ızgara RV'sinin (RV_all) yanlılık düzeltilmiş farkı:
-        TSRV = (1 − n̄/n)⁻¹ · (RV_avg − (n̄/n)·RV_all)
+        TSRV = (RV_avg − (n̄/n)·RV_all) / ((k − 1)·n̄/n)      (Tur-128: sonlu örneklemde yansız; n̄ = n/k'da
+                                                              ZMA'nın (1 − n̄/n)⁻¹ düzeltmesine eşittir)
     Ayrıca gürültü varyansı σ²_gürültü ≈ RV_all/(2n) ile tahmin edilir — bu sayı tek başına
     "bu seri ne kadar makas gürültüsü taşıyor" sorusunun cevabıdır (ACI DERS #7 teşhisi).
 
@@ -165,7 +189,10 @@ def two_scale_rv(prices: ArrayLike, k: int = 5) -> dict | None:
     ratio = n_bar / n
     if ratio >= 1.0:
         return None
-    tsrv = (rv_avg - ratio * rv_all) / (1.0 - ratio)
+    # Tur-128 (BULGU-128-56): her alt-ızgara getirisi k temel artışı kapsar → E[RV_avg] = k·n̄/n·IV (uç kaybıyla kısa
+    # seride < IV). Gürültüsüz beklenti (k−1)·n̄/n·IV olduğundan yansız bölen budur; n̄ = n/k'da ZMA'nın (1 − n̄/n)
+    # düzeltmesine eşittir. Eski bölen kısa seride (n=15, k=5) IV'yi −%33 düşük tahmin ediyordu.
+    tsrv = (rv_avg - ratio * rv_all) / ((k_int - 1) * ratio)
     return {"tsrv": float(tsrv), "rv_all": rv_all, "rv_avg": rv_avg, "k": k_int, "n": n,
             "noise_var": float(rv_all / (2.0 * n)) if n > 0 else None}
 
@@ -259,6 +286,26 @@ def har_rv_fit(rv_series: ArrayLike, log_target: bool = False) -> dict | None:
     return res
 
 
+def _pos_int(v: object, lo: int = 1) -> int | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, np.integer)):
+        i = int(v)
+    elif isinstance(v, (float, np.floating)):
+        fv = float(v)
+        if not math.isfinite(fv) or not fv.is_integer():
+            return None
+        i = int(fv)
+    elif isinstance(v, (str, bytes, bytearray)):
+        try:
+            i = int(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        return None
+    return i if i >= lo else None
+
+
 def har_rv_forecast(model: dict, rv_history: ArrayLike, horizon: int = 1) -> float | None:
     """HAR ile h-adım ileri öngörü (yinelemeli: tahmin geçmişe eklenip yeniden beslenir).
 
@@ -271,15 +318,22 @@ def har_rv_forecast(model: dict, rv_history: ArrayLike, horizon: int = 1) -> flo
     intercept = model.get("intercept")
     if coef is None or intercept is None:
         return None
-    coef_arr = np.asarray(coef, dtype=float).reshape(-1)
+    try:
+        coef_arr = np.asarray(coef, dtype=float).reshape(-1)
+    except (TypeError, ValueError, OverflowError):
+        return None
     if coef_arr.size != 3 or not np.all(np.isfinite(coef_arr)):
         return None
-    try:
-        h = int(horizon)
-        b0 = float(intercept)
-    except (TypeError, ValueError):
+    if isinstance(horizon, bool) or isinstance(intercept, bool):
         return None
-    if h < 1:
+    h = _pos_int(horizon, lo=1)
+    if h is None:
+        return None
+    try:
+        b0 = float(intercept)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(b0):
         return None
     hist = _clean_1d(rv_history, min_len=HAR_MONTHLY)
     if hist is None or np.any(hist < 0):
@@ -303,9 +357,34 @@ def har_rv_forecast(model: dict, rv_history: ArrayLike, horizon: int = 1) -> flo
         return float(pred)
     sigma = model.get("resid_std")
     half_var = 0.0
-    if isinstance(sigma, (int, float)) and math.isfinite(float(sigma)):
-        half_var = 0.5 * float(sigma) ** 2
-    return float(math.exp(pred + half_var))
+    if isinstance(sigma, (int, float)) and not isinstance(sigma, bool) and math.isfinite(float(sigma)):
+        # Tur-131 (BULGU-131-O1, Gemini 4. denetim): h adımlı log-öngörü hatasının varyansı σ²·Σψ_k² (ψ = HAR'ın
+        # dürtü tepkisi, ψ₀ = 1); yalnız 1 adımlık σ² ekleniyordu → h > 1'de koşullu ortalama AŞAĞI yanlı. h = 1'de
+        # Σψ² = 1 → bit-denk.
+        try:
+            psi = [1.0]
+            imp = [0.0] * HAR_MONTHLY + [1.0]
+            for _ in range(h - 1):
+                x = (coef_arr[0] * imp[-1] + coef_arr[1] * float(np.mean(imp[-HAR_WEEKLY:]))
+                     + coef_arr[2] * float(np.mean(imp[-HAR_MONTHLY:])))
+                if not math.isfinite(x):
+                    return None
+                imp.append(float(x))
+                psi.append(float(x))
+            sig_f = float(sigma)
+            psi_sq = sum(p * p for p in psi)
+            half_var = 0.5 * (sig_f * sig_f) * float(psi_sq)
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(half_var):
+            return None
+    # Tur-132 (BULGU-132-M2, Gemini 5. denetim): persistence ≥ 1 modelde uzun ufukta pred + half_var > 709 →
+    # math.exp OverflowError (modülün "istisna yok → None" sözleşmesi). Sonlu olmayan/taşan öngörü ölçülemedi.
+    try:
+        out = math.exp(pred + half_var)
+    except OverflowError:
+        return None
+    return float(out) if math.isfinite(out) else None
 
 
 def har_cj_fit(rv_series: ArrayLike, jump_series: ArrayLike) -> dict | None:
@@ -359,8 +438,13 @@ def amihud_illiquidity(returns: ArrayLike, dollar_volume: ArrayLike,
     mask = v > 0
     if not np.any(mask):
         return None
-    ratio = np.abs(r[mask]) / v[mask] * sc
-    return {"illiq": float(np.mean(ratio)), "median": float(np.median(ratio)),
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        ratio = np.abs(r[mask]) / v[mask] * sc
+    illiq = float(np.mean(ratio))
+    med = float(np.median(ratio))
+    if not (math.isfinite(illiq) and math.isfinite(med)):
+        return None
+    return {"illiq": illiq, "median": med,
             "n_used": int(np.sum(mask)), "n_input": int(r.size)}
 
 
@@ -393,7 +477,7 @@ def roll_spread(prices: ArrayLike) -> dict | None:
     return {"spread": float(spread), "cov": cov, "positive_autocov": False, "n": int(p.size)}
 
 
-def corwin_schultz_spread(high: ArrayLike, low: ArrayLike) -> dict | None:
+def corwin_schultz_spread(high: ArrayLike, low: ArrayLike, close: ArrayLike | None = None) -> dict | None:
     """Corwin & Schultz (2012) YÜKSEK-DÜŞÜK makas tahmincisi — yalnız OHLC gerektirir
     (tick verisi YOK), bu yüzden bu projenin bar verisiyle doğrudan uygulanabilir.
 
@@ -416,6 +500,10 @@ def corwin_schultz_spread(high: ArrayLike, low: ArrayLike) -> dict | None:
     `spread` **None** ve `reliable=False` döner. Kırpılmış değer kaybolmaz
     (`spread_clipped`), ama varsayılan okuma artık uydurmuyor. `negative_share` alan
     uyumunun teşhisidir: günlük barda tipik olarak <%20, dejenere rejimde ~%50'ye koşar.
+
+    `close` verilirse makalenin GECELİK BOŞLUK düzeltmesi uygulanır (Tur-204, BULGU-204-5): dünkü kapanış bugünkü
+    aralığın dışındaysa bugünkü yüksek/düşük boşluk kadar kaydırılır. Düzeltmesiz iki günlük aralık gecelik
+    hareketi içerir ve makası aşağı çeker (gerçek %0,30 iken ham −%0,11).
     <2 bar / H<L / geçersiz → None."""
     h = _clean_1d(high, min_len=2)
     low_arr = _clean_1d(low, min_len=2)
@@ -425,12 +513,18 @@ def corwin_schultz_spread(high: ArrayLike, low: ArrayLike) -> dict | None:
         return None
     hl = np.log(h / low_arr) ** 2
     beta = hl[:-1] + hl[1:]
-    h2 = np.maximum(h[:-1], h[1:])
-    l2 = np.minimum(low_arr[:-1], low_arr[1:])
+    h_s, l_s = h[1:], low_arr[1:]
+    c = None if close is None else _clean_1d(close, min_len=2)
+    if c is not None and c.size == h.size and np.all(c > 0):
+        # Oranla kaydırma: β'daki ln(H/L) değişmez, düzeltilmiş düşük negatife inemez.
+        kat = np.where(l_s > c[:-1], c[:-1] / l_s, np.where(h_s < c[:-1], c[:-1] / h_s, 1.0))
+        h_s, l_s = h_s * kat, l_s * kat
+    h2 = np.maximum(h[:-1], h_s)
+    l2 = np.minimum(low_arr[:-1], l_s)
     gamma = np.log(h2 / l2) ** 2
     alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / _CS_CONST - np.sqrt(gamma / _CS_CONST)
-    exp_a = np.exp(alpha)
-    spread = 2.0 * (exp_a - 1.0) / (1.0 + exp_a)
+    # Tur-159 (10D-3): 2·(e^α − 1)/(1 + e^α) ≡ 2·tanh(α/2); dev oranlarda exp(α) taşmasını önler.
+    spread = 2.0 * np.tanh(0.5 * alpha)
     finite = np.isfinite(spread)
     if not np.any(finite):
         return None
@@ -587,14 +681,18 @@ def pin_ekop(buys: ArrayLike, sells: ArrayLike) -> dict | None:
         fine = _solve(starts[i], None)
         if fine is not None and (best is None or fine["fun"] < best["fun"]):
             best = fine
-    if best is None:
+    if best is None or not math.isfinite(best["fun"]) or best["fun"] >= 1e11:
         return None
     a, d, mu, eb, es = (float(v) for v in best["x"])
     denom = a * mu + eb + es
-    if denom <= 0.0:
+    if not math.isfinite(denom) or denom <= 0.0:
         return None
-    return {"pin": float(a * mu / denom), "alpha": a, "delta": d, "mu": mu,
-            "eps_buy": eb, "eps_sell": es, "loglik": float(-best["fun"]),
+    pin_val = float(a * mu / denom)
+    ll_val = float(-best["fun"])
+    if not all(math.isfinite(v) for v in (pin_val, a, d, mu, eb, es, ll_val)):
+        return None
+    return {"pin": pin_val, "alpha": a, "delta": d, "mu": mu,
+            "eps_buy": eb, "eps_sell": es, "loglik": ll_val,
             "n": int(b.size), "converged": bool(best["ok"])}
 
 
@@ -619,10 +717,18 @@ def pin_from_bars(prices: ArrayLike, volumes: ArrayLike,
         return None
     buy, sell = np.asarray(bvc["buy"], dtype=float), np.asarray(bvc["sell"], dtype=float)
     if unit is None:
-        med = float(np.median(buy + sell))
+        # Tur-134 (BULGU-134-H7q, Gemini 6. denetim): barların ≥ %50'si sıfır hacimliyken medyan 0 → birim 1e-12 →
+        # sayımlar 1e16 mertebesine şişip L-BFGS-B 0. iterasyonda "yakınsadı" diyerek başlangıç noktasını MLE diye
+        # döndürüyordu. Ölçek yalnız POZİTİF hacimli barlardan alınır.
+        top = buy + sell
+        pozitif = top[top > 0]
+        med = float(np.median(pozitif)) if pozitif.size else 0.0
         unit = max(med / 100.0, 1e-12)
     else:
-        unit = float(unit)
+        try:
+            unit = float(unit)
+        except (TypeError, ValueError):
+            return None
         if not math.isfinite(unit) or unit <= 0.0:
             return None
     out = pin_ekop(buy / unit, sell / unit)
@@ -650,8 +756,9 @@ def bulk_volume_classification(prices: ArrayLike, volumes: ArrayLike) -> dict | 
     frac = np.asarray(stats.norm.cdf(dp / sd), dtype=float)
     vol = v[1:]
     buy = vol * frac
-    # Tur-78 (R3): σ pencerenin TAMAMINDAN → erken barların sınıfı sonraki fiyatlara bağlı.
-    return {"buy": buy, "sell": vol - buy, "signed": 2.0 * buy - vol, "n": int(vol.size), "causal": False}
+    sell = vol - buy
+    # Tur-200 (17O-9): `2.0 * buy - vol` büyük hacimde (1e308) inf'e taşıyordu; `buy - sell` taşmaz.
+    return {"buy": buy, "sell": sell, "signed": buy - sell, "n": int(vol.size), "causal": False}
 
 
 def vpin(prices: ArrayLike, volumes: ArrayLike, n_buckets: int = 50) -> dict | None:
@@ -721,14 +828,19 @@ def relative_volume(volumes: ArrayLike, slots: ArrayLike,
         return None
     if s.size != v.size:
         return None
+    mh = _pos_int(min_history, lo=1)
+    if mh is None:
+        return None
+    cur = float(v[-1])
+    if not (math.isfinite(cur) and cur >= 0.0):
+        return None
     cur_slot = s[-1]
     hist = v[:-1][s[:-1] == cur_slot]
     hist = hist[np.isfinite(hist) & (hist >= 0)]
-    if hist.size < max(1, int(min_history)):
+    if hist.size < mh:
         return None
     med = float(np.median(hist))
     mean = float(np.mean(hist))
-    cur = float(v[-1])
     return {"rvol": (cur / med) if med > 0 else None,
             "rvol_mean": (cur / mean) if mean > 0 else None,
             "volume": cur, "slot_median": med, "slot_mean": mean,
@@ -755,20 +867,27 @@ def trade_size_profile(volumes: ArrayLike, trade_counts: ArrayLike,
         return None
     if tc.size != v.size:
         return None
-    ok = np.isfinite(tc) & (tc > 0) & np.isfinite(v)
+    ok = np.isfinite(tc) & (tc > 0) & np.isfinite(v) & (v >= 0)
     if not np.any(ok):
         return None
+    w_in = _pos_int(window, lo=1)
+    if w_in is None:
+        return None
     avg = np.full(v.size, np.nan)
-    avg[ok] = v[ok] / tc[ok]
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        avg[ok] = v[ok] / tc[ok]
     if not np.isfinite(avg[-1]):
         return None
-    w = max(3, int(window))
+    w = max(3, w_in)
     hist = avg[-(w + 1):-1]
     hist = hist[np.isfinite(hist)]
     z = None
     if hist.size >= 3:
         sd = float(np.std(hist, ddof=1))
-        z = float((avg[-1] - float(np.mean(hist))) / sd) if sd > 0 else None
+        if math.isfinite(sd) and sd > 0:
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                z_cand = float((avg[-1] - float(np.mean(hist))) / sd)
+            z = z_cand if math.isfinite(z_cand) else None
     return {"avg_trade_size": float(avg[-1]), "series": avg, "z": z,
             "baseline": (float(np.mean(hist)) if hist.size else None),
             "n_history": int(hist.size),
@@ -782,13 +901,16 @@ def turnover_rate(volume: float, float_shares: float) -> float | None:
     Float SİSTEMDE YOKTUR (proje temel-veri sağlayıcısı kullanmaz); bu fonksiyon float'ı
     çağırandan alır ve bir kaynak bağlanana kadar panoda "ölçülmedi" olarak kalır.
     Uydurma float ile hesaplamak, ölçüm yokluğunu ölçüm gibi göstermek olurdu."""
+    if isinstance(volume, bool) or isinstance(float_shares, bool):
+        return None
     try:
         v, f = float(volume), float(float_shares)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not (math.isfinite(v) and math.isfinite(f)) or f <= 0 or v < 0:
         return None
-    return v / f
+    ans = v / f
+    return ans if math.isfinite(ans) else None
 
 
 def vwap_deviation(closes: ArrayLike, vwaps: ArrayLike, window: int = 20) -> dict | None:
@@ -810,15 +932,23 @@ def vwap_deviation(closes: ArrayLike, vwaps: ArrayLike, window: int = 20) -> dic
     if not np.any(ok) or not ok[-1]:
         return None
     dev = np.full(c.size, np.nan)
-    dev[ok] = (c[ok] - w[ok]) / w[ok] * 1e4
-    n = max(3, int(window))
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        dev[ok] = (c[ok] - w[ok]) / w[ok] * 1e4
+    dev_last = float(dev[-1])
+    if not math.isfinite(dev_last):
+        return None
+    w_in = _pos_int(window, lo=1)
+    if w_in is None:
+        return None
+    n = max(3, w_in)
     hist = dev[-(n + 1):-1]
     hist = hist[np.isfinite(hist)]
     z = None
     if hist.size >= 3:
         sd = float(np.std(hist, ddof=1))
-        z = float((dev[-1] - float(np.mean(hist))) / sd) if sd > 0 else None
-    return {"dev_bps": float(dev[-1]), "series": dev, "z": z,
+        z_cand = float((dev_last - float(np.mean(hist))) / sd) if sd > 0 else None
+        z = z_cand if (z_cand is not None and math.isfinite(z_cand)) else None
+    return {"dev_bps": dev_last, "series": dev, "z": z,
             "vwap": float(w[-1]), "close": float(c[-1]), "n_history": int(hist.size)}
 
 
@@ -850,7 +980,13 @@ def _intraday_data(index, values, *, index_tz: str, agg: str, slot_minutes: int,
         start, end = bounds
         if start >= end:
             return None
-        stamps = pd.DatetimeIndex(pd.to_datetime(index, errors="coerce"))
+        # Tur-134 (BULGU-134-M6q, Gemini 6. denetim): DST geçişini kapsayan ISO damgaları (−05:00 ↔ −04:00) `utc`
+        # verilmeden "Mixed timezones" hatası verip fonksiyonu None'a düşürüyordu. Karışık ofsette UTC'ye ayrıştırılır
+        # (anlık zaman korunur), sonra oturum saat dilimine çevrilir.
+        try:
+            stamps = pd.DatetimeIndex(pd.to_datetime(index, errors="coerce"))
+        except (ValueError, TypeError):
+            stamps = pd.DatetimeIndex(pd.to_datetime(index, errors="coerce", utc=True))
         vals = np.asarray(values, dtype=float)
         if vals.ndim != 1 or len(stamps) != vals.size or not vals.size:
             return None
@@ -965,7 +1101,9 @@ def intraday_anomaly(index, values, *, index_tz: str, agg: str = "sum", slot_min
     today = daily[daily.index.get_level_values("session") == session]
     completed = [
         int(slot) for slot in current["slot"].unique()
-        if min((int(slot) + 1) * slot_minutes, data["end"] - data["start"]) <= observed_end
+        # Tur-134 (BULGU-134-M6q): 20 sn barlarda kesirli dakika toplamı 29,999999999999964 < 30 kalıp tam slotu
+        # "tamamlanmamış" sayıyordu → kayan-nokta toleransı.
+        if min((int(slot) + 1) * slot_minutes, data["end"] - data["start"]) <= observed_end + 1e-6
     ]
     if not completed:
         return None

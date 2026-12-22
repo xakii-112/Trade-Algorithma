@@ -244,7 +244,7 @@ def test_verdict_INVERTED_tersine_cevirmeyi_ONERMEZ():
     AYNI MODÜLDEKİ `_calibration_verdict` tam bu çıkarımı AÇIKÇA YASAKLIYOR. İki hüküm
     aynı veride çelişince yanlış olanı okuyan operatör tuzağa düşer (ACI DERS #9)."""
     from nihai.execution.prediction_tracker import verdict
-    v = verdict({"resolved": 5000, "hit_rate": 0.44})
+    v = verdict({"resolved": 5000, "hit_rate": 0.44}, days_span=30)   # Tur-112: hükmün gün kapısı
     assert v["label"] == "INVERTED"                     # ÖLÇÜM etiketi korunur
     assert "tersine çevirmek bile düşünülebilir" not in v["text"]
     assert "DEĞİLDİR" in v["text"] and "#3/#7" in v["text"]
@@ -253,5 +253,5 @@ def test_verdict_INVERTED_tersine_cevirmeyi_ONERMEZ():
 def test_verdict_diger_dallari_degismedi():
     from nihai.execution.prediction_tracker import verdict
     assert verdict({"resolved": 0})["label"] == "NO_DATA"
-    assert verdict({"resolved": 5000, "hit_rate": 0.49})["label"] == "NO_EDGE"
-    assert verdict({"resolved": 5000, "hit_rate": 0.56})["label"] == "WEAK_POSITIVE"
+    assert verdict({"resolved": 5000, "hit_rate": 0.49}, days_span=30)["label"] == "NO_EDGE"
+    assert verdict({"resolved": 5000, "hit_rate": 0.56}, days_span=30)["label"] == "WEAK_POSITIVE"

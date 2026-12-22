@@ -32,6 +32,7 @@ from datetime import date
 import pandas as pd
 
 from nihai.config import DATA_DIR
+from nihai.defter_arsivi import csv_cerceve  # Tur-198: tüm geçmiş = aylık arşiv + canlı defter
 from nihai.execution.prediction_tracker import FEATS_LOG, PRED_LOG, _side_return
 from nihai.signals.meta_features import FEATURE_NAMES, neutral_default
 
@@ -56,11 +57,11 @@ def build(pred_path=None, feats_path=None) -> pd.DataFrame:
     if not pred_path.exists() or not feats_path.exists():
         return pd.DataFrame(columns=[*FEATURE_NAMES, *EXTRA_COLS])
 
-    preds = pd.read_csv(pred_path, dtype=str).fillna("")
+    preds = csv_cerceve(pred_path, dtype=str).fillna("")
     # B9 (2026-07-09): join anahtar kolonlarını STR oku. preds zaten dtype=str; feats'te
     # symbol/bar_ts otomatik-çıkarımla int/float olursa (ör. sayısal-görünen bar_ts →
     # "123.0" vs "123") anahtar eşleşmez → SESSİZ satır kaybı. Str okuma iki tarafı hizalar.
-    feats = pd.read_csv(feats_path, dtype={"symbol": str, "bar_ts": str, "cand_side": str})
+    feats = csv_cerceve(feats_path, dtype={"symbol": str, "bar_ts": str, "cand_side": str})
     if preds.empty or feats.empty:
         return pd.DataFrame(columns=[*FEATURE_NAMES, *EXTRA_COLS])
 
@@ -130,13 +131,13 @@ def build_unlabeled(feats_path=None, pred_path=None, before: str | None = None) 
     cols = ["symbol", "bar_ts", *FEATURE_NAMES]
     if not feats_path.exists():
         return pd.DataFrame(columns=cols)
-    feats = pd.read_csv(feats_path, dtype={"symbol": str, "bar_ts": str, "cand_side": str})
+    feats = csv_cerceve(feats_path, dtype={"symbol": str, "bar_ts": str, "cand_side": str})
     if feats.empty:
         return pd.DataFrame(columns=cols)
 
     labeled: set[str] = set()
     if pred_path.exists():
-        preds = pd.read_csv(pred_path, dtype=str).fillna("")
+        preds = csv_cerceve(pred_path, dtype=str).fillna("")
         for r in preds.to_dict("records"):
             if r.get("resolved_at") and r["resolved_at"] != "UNRESOLVABLE" and r.get("pwin_side"):
                 labeled.add(f"{r.get('symbol', '')}|{r.get('bar_ts', '')}")

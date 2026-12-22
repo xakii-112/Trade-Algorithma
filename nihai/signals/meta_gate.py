@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import pickle
 import threading
 from typing import Any
@@ -105,6 +106,19 @@ class _MetaGate:
         self.model_id: str | None = None
         self._load()
 
+    @staticmethod
+    def _esik(raw: Any) -> float | None:
+        """Tur-166 (12Y-15): `gate_threshold` yalnız sonlu ve [0, 1] içindeyse geçerlidir. NaN eşikte
+        `p < NaN` hep False → kapı HİÇBİR sinyali elemez; 7.5 gibi bir değer HER sinyali eler; bool (True=1.0)
+        her şeyi eler. Geçersiz eşik → model pasif (`kind=None`), uydurma eşik YOK."""
+        if isinstance(raw, bool):
+            return None
+        try:
+            thr = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return thr if (np.isfinite(thr) and 0.0 <= thr <= 1.0) else None
+
     def _load(self) -> None:
         pkl = DATA_DIR / "meta_model.pkl"
         js = DATA_DIR / "meta_model.json"
@@ -112,18 +126,43 @@ class _MetaGate:
             if pkl.exists():
                 raw = pkl.read_bytes()
                 d = pickle.loads(raw)
+                if not isinstance(d, dict) or "clf" not in d:
+                    return
+                thr = self._esik(d.get("gate_threshold", 0.5))
+                features = d.get("features", FEATURE_NAMES)
+                if thr is None or not isinstance(features, (list, tuple)) or not features:
+                    return
                 self._clf = d["clf"]
-                self._features = d.get("features", FEATURE_NAMES)
-                self.threshold = float(d.get("gate_threshold", 0.5))
+                self._features = list(features)
+                self.threshold = thr
                 self.kind = "gbm"
                 self.model_id = hashlib.sha256(raw).hexdigest()
                 return
             if js.exists():
                 raw = js.read_bytes()
                 d = json.loads(raw)
-                self._log = (np.array(d["w"]), np.array(d["mu"]), np.array(d["sd"]))
-                self._features = d.get("features", FEATURE_NAMES)
-                self.threshold = float(d.get("gate_threshold", 0.5))
+                if not isinstance(d, dict):
+                    return
+                thr = self._esik(d.get("gate_threshold", 0.5))
+                features = d.get("features", FEATURE_NAMES)
+                if thr is None or not isinstance(features, (list, tuple)) or not features:
+                    return
+                w = np.asarray(d["w"], dtype=float)
+                mu = np.asarray(d["mu"], dtype=float)
+                sd = np.asarray(d["sd"], dtype=float)
+                # Tur-166 (12Y-15): boyut uyumsuz ya da NaN/inf ağırlık/ortalama taşıyan model her soruda NaN p_win
+                # (ya da yayınlama hatası) üretip kapıyı sessizce açıyordu → model YÜKLENMEZ (pasif).
+                if (w.ndim != 1 or mu.ndim != 1 or sd.ndim != 1
+                        or w.size != mu.size + 1 or mu.size != sd.size
+                        or len(features) != mu.size
+                        or not (np.all(np.isfinite(w)) and np.all(np.isfinite(mu)))):
+                    return
+                # Tur-128 (BULGU-128-20): eğitimde SABİT olan özellik (sd 0) standardizasyonda 0/0 → p_win NaN
+                # üretip kapıyı sessizce açıyordu. Sabit özellik standart pratikle 0'a ölçeklenir (sd → 1).
+                sd = np.where(np.isfinite(sd) & (sd > 0), sd, 1.0)
+                self._log = (w, mu, sd)
+                self._features = list(features)
+                self.threshold = thr
                 self.kind = "logistic"
                 self.model_id = hashlib.sha256(raw).hexdigest()
         except Exception:
@@ -141,13 +180,22 @@ class _MetaGate:
         çağırarak AYNI çıkarımı İKİNCİ KEZ yaptırıyordu — panonun her sembolde ödediği
         iki kat maliyet (ölçüldü: 4000 barda 15,99 ms ↔ 7,63 ms). Matematik değişmedi."""
         x = np.asarray(x, dtype=float).reshape(1, -1)
+        if not np.all(np.isfinite(x)):
+            raise ValueError("meta_gate özellik vektörü sonlu olmayan değer içeriyor")
         if self.kind == "gbm":
-            return float(self._clf.predict_proba(x)[:, 1][0])
+            p = float(self._clf.predict_proba(x)[:, 1][0])
+            if not math.isfinite(p):
+                raise ValueError("meta_gate gbm olasılığı sonlu değil")
+            return p
         w, mu, sd = self._log
-        xs = (x - mu) / sd
-        xb = np.hstack([np.ones((1, 1)), xs])
-        z = float((xb @ w).ravel()[0])  # (1,20)@(20,)→(1,); numpy 2.x float() 0-d ister
-        return 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30)))
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            xs = np.clip((x - mu) / sd, -1e6, 1e6)
+            xs = np.where(np.isfinite(xs), xs, 0.0)
+            xb = np.hstack([np.ones((1, 1)), xs])
+            z = float((xb @ w).ravel()[0])  # (1,20)@(20,)→(1,); numpy 2.x float() 0-d ister
+        if not math.isfinite(z):
+            return 0.5
+        return float(1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z)))))
 
     def probability(self, df_slice, signal, *, shared=None) -> float | None:
         """Sinyalin kazanma olasılığı [0,1]; model yoksa None.
@@ -161,7 +209,8 @@ class _MetaGate:
         try:
             feats = extract_features(df_slice, signal, shared=shared)
             # Vektör, modelle kaydedilmiş eğitim-anı sırasında kurulur (train/serve hizası).
-            return self._prob_from_vector(features_to_vector(feats, self._features))
+            p = float(self._prob_from_vector(features_to_vector(feats, self._features)))
+            return p if (math.isfinite(p) and 0.0 <= p <= 1.0) else None
         except Exception as exc:
             note_error(exc, "probability")   # BULGU-44: yut ama SESSİZ yutma
             return None
@@ -179,6 +228,7 @@ class _MetaGate:
         ne düşündüğünü' açıklar, GELECEĞİ değil; kenar iddiası taşımaz."""
         if not self.active:
             return None
+        note_call()      # Tur-202 (BULGU-202-12): hata sayılıp soru sayılmıyordu → hata oranı > 1, çalışan kapı "SUSUYOR"
         try:
             feats = extract_features(df_slice, signal, shared=shared)
             names = list(self._features)
@@ -190,15 +240,22 @@ class _MetaGate:
                 prob = None      # eski sözleşme: model hatası kartı düşürmez, prob=None
             if self.kind == "logistic":
                 w, mu, sd = self._log
-                xs = (x - mu) / sd
+                sd_safe = np.where(np.isfinite(sd) & (sd > 0.0), sd, 1.0)
+                xs = np.where(np.isfinite(sd) & (sd > 0.0) & np.isfinite(x) & np.isfinite(mu),
+                              (x - mu) / sd_safe, 0.0)
                 effects = w[1:] * xs                  # her özelliğin log-odds katkısı
-                base = float(w[0])
-                base_prob = 1.0 / (1.0 + np.exp(-np.clip(base, -30, 30)))
-                contribs: list[dict[str, Any]] = [{"feature": names[i], "value": round(float(x[i]), 4),
-                             "effect": round(float(effects[i]), 4)}
-                            for i in range(len(names))]
+                effects = np.where(np.isfinite(effects), effects, 0.0)
+                base = float(w[0]) if math.isfinite(float(w[0])) else 0.0
+                base_prob = 1.0 / (1.0 + float(np.exp(-np.clip(base, -30.0, 30.0))))
+                contribs: list[dict[str, Any]] = [
+                    {"feature": names[i],
+                     "value": round(float(x[i]), 4) if math.isfinite(float(x[i])) else 0.0,
+                     "effect": round(float(effects[i]), 4) if math.isfinite(float(effects[i])) else 0.0}
+                    for i in range(min(len(names), len(x), len(effects)))
+                ]
                 contribs.sort(key=lambda c: abs(c["effect"]), reverse=True)
-                return {"kind": "logistic", "prob": prob, "base_prob": round(base_prob, 4),
+                return {"kind": "logistic", "prob": prob,
+                        "base_prob": round(base_prob, 4) if math.isfinite(base_prob) else None,
                         "contributions": contribs[:top_k], "note": "exact"}
             # GBM
             xr = x.reshape(1, -1)
@@ -207,8 +264,12 @@ class _MetaGate:
                 expl = shap.TreeExplainer(self._clf)
                 sv = expl.shap_values(xr)
                 vals = sv[1][0] if isinstance(sv, list) else sv[0]
-                contribs = [{"feature": names[i], "value": round(float(x[i]), 4),
-                             "effect": round(float(vals[i]), 4)} for i in range(len(names))]
+                contribs = [
+                    {"feature": names[i],
+                     "value": round(float(x[i]), 4) if math.isfinite(float(x[i])) else 0.0,
+                     "effect": round(float(vals[i]), 4) if math.isfinite(float(vals[i])) else 0.0}
+                    for i in range(min(len(names), len(x), len(vals)))
+                ]
                 contribs.sort(key=lambda c: abs(c["effect"]), reverse=True)
                 return {"kind": "gbm", "prob": prob, "base_prob": None,
                         "contributions": contribs[:top_k], "note": "shap"}
@@ -217,8 +278,10 @@ class _MetaGate:
                 if imp is None:
                     return {"kind": "gbm", "prob": prob, "base_prob": None,
                             "contributions": [], "note": "no_shap"}
-                contribs = [{"feature": names[i], "value": round(float(x[i]), 4),
-                             "effect": round(float(imp[i]), 4)} for i in range(len(names))]
+                contribs = [{"feature": names[i],
+                             "value": round(float(x[i]), 4) if math.isfinite(float(x[i])) else 0.0,
+                             "effect": round(float(imp[i]), 4) if math.isfinite(float(imp[i])) else 0.0}
+                            for i in range(min(len(names), len(x), len(imp)))]
                 contribs.sort(key=lambda c: c["effect"], reverse=True)
                 return {"kind": "gbm", "prob": prob, "base_prob": None,
                         "contributions": contribs[:top_k], "note": "global_importance"}
@@ -242,6 +305,13 @@ def get_gate() -> _MetaGate:
                 st = path.stat()
                 stamp.append((str(path), st.st_mtime_ns, st.st_size))
             except FileNotFoundError:
+                stamp.append((str(path), None, None))
+            except OSError:
+                # Tur-131 (BULGU-131-H7, Gemini 4. denetim): OneDrive/Windows anlık dosya kilidi `PermissionError`
+                # atıyordu ve çağıran tahmin servisi thread'ini öldürüyordu. Damga okunamazsa ELDEKİ kapı korunur
+                # (bir sonraki çağrı yeniden dener); hiç kapı yoksa yüklemeye düşülür.
+                if _GATE is not None:
+                    return _GATE
                 stamp.append((str(path), None, None))
         if _GATE is None or stamp != _GATE_STAMP:
             _GATE = _MetaGate()

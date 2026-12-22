@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass, field
@@ -101,10 +102,14 @@ def parse_read(data: dict | None) -> ChartRead | None:
     def _nums(v) -> list[float]:
         out = []
         for x in (v if isinstance(v, list) else []):
-            try:
-                out.append(round(float(x), 2))
-            except (TypeError, ValueError):
+            if isinstance(x, bool):
                 continue
+            try:
+                f = float(x)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(f):          # Tur-130 (BULGU-130-55): "nan"/"inf" seviye olarak kabul ediliyordu
+                out.append(round(f, 2))
         return out[:2]
 
     trend = str(data.get("trend", "belirsiz"))
@@ -125,29 +130,48 @@ def numeric_context(df: pd.DataFrame, symbol: str, interval: str) -> str:
     """Aynı barlardan sayısal bağlam metni — modelin seviye halüsinasyonunu azaltır.
 
     Look-ahead sorunu yok: grafik neyi gösteriyorsa onu özetler (geçmiş barlar)."""
+    if df is None or getattr(df, "empty", True) or "close" not in df.columns:
+        return f"{symbol} {interval}, 0 bar."
+    import numpy as np
+
     from nihai.signals.strategy import ema, rsi
-    close = df["close"].astype(float)
+    close = pd.to_numeric(df["close"], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+    if close.empty:
+        return f"{symbol} {interval}, {len(df)} bar (kapanış yok)."
     last = float(close.iloc[-1])
+    if not math.isfinite(last):
+        return f"{symbol} {interval}, {len(df)} bar (son kapanış sonlu değil)."
     e20 = float(ema(close, 20).iloc[-1])
     e50 = float(ema(close, 50).iloc[-1])
     try:
         r14 = float(rsi(close, 14).iloc[-1])
     except Exception:
         r14 = float("nan")
-    lo20, hi20 = float(df["low"].tail(20).min()), float(df["high"].tail(20).max())
-    lo_all, hi_all = float(df["low"].min()), float(df["high"].max())
+    lo_s = pd.to_numeric(df["low"], errors="coerce").replace([np.inf, -np.inf], np.nan) if "low" in df.columns else close
+    hi_s = pd.to_numeric(df["high"], errors="coerce").replace([np.inf, -np.inf], np.nan) if "high" in df.columns else close
+    lo20, hi20 = float(lo_s.tail(20).min()), float(hi_s.tail(20).max())
+    lo_all, hi_all = float(lo_s.min()), float(hi_s.max())
     vol_note = ""
     if "volume" in df.columns and len(df) >= 20:
-        v = df["volume"].astype(float)
+        v = pd.to_numeric(df["volume"], errors="coerce").replace([np.inf, -np.inf], np.nan)
         v_avg = float(v.tail(20).mean())
-        if v_avg > 0:
-            vol_note = f"Son bar hacmi / 20-bar ort. = {float(v.iloc[-1]) / v_avg:.2f}. "
-    chg = (last / float(close.iloc[0]) - 1.0) * 100.0 if float(close.iloc[0]) else 0.0
+        v_last = float(v.iloc[-1])
+        if math.isfinite(v_avg) and v_avg > 0 and math.isfinite(v_last):
+            vol_note = f"Son bar hacmi / 20-bar ort. = {v_last / v_avg:.2f}. "
+    c0 = float(close.iloc[0])
+    chg = (last / c0 - 1.0) * 100.0 if (math.isfinite(c0) and c0 > 0) else 0.0
+    rsi_txt = f"{r14:.0f}" if math.isfinite(r14) else "—"
+    e20_txt = f"{e20:.2f}" if math.isfinite(e20) else "—"
+    e50_txt = f"{e50:.2f}" if math.isfinite(e50) else "—"
+    lo20_t = f"{lo20:.2f}" if math.isfinite(lo20) else "—"
+    hi20_t = f"{hi20:.2f}" if math.isfinite(hi20) else "—"
+    lo_all_t = f"{lo_all:.2f}" if math.isfinite(lo_all) else "—"
+    hi_all_t = f"{hi_all:.2f}" if math.isfinite(hi_all) else "—"
     return (f"{symbol} {interval}, {len(df)} bar. Son kapanış {last:.2f} "
-            f"(pencere başından {chg:+.1f}%). EMA20 {e20:.2f}, EMA50 {e50:.2f}. "
-            f"RSI14 {r14:.0f}. Son 20 bar aralığı {lo20:.2f}–{hi20:.2f}; "
-            f"tüm pencere {lo_all:.2f}–{hi_all:.2f}. {vol_note}"
-            f"Destek/direnç değerleri {lo_all:.2f}–{hi_all:.2f} aralığında olmalı.")
+            f"(pencere başından {chg:+.1f}%). EMA20 {e20_txt}, EMA50 {e50_txt}. "
+            f"RSI14 {rsi_txt}. Son 20 bar aralığı {lo20_t}–{hi20_t}; "
+            f"tüm pencere {lo_all_t}–{hi_all_t}. {vol_note}"
+            f"Destek/direnç değerleri {lo_all_t}–{hi_all_t} aralığında olmalı.")
 
 
 def _loads_lenient(text: str) -> dict | None:
@@ -270,23 +294,29 @@ def analyze_chart(symbol: str, *, interval: Interval = "1h", lookback: int = 120
 
 def format_telegram(read: ChartRead, symbol: str, interval: str) -> str:
     """ChartRead → Telegram başlık metni (Markdown, ≤1000 karakter — caption limiti 1024)."""
-    lines = [f"🤖 *AI Grafik Okuması — {symbol} ({interval})*",
+    from nihai.notifier.telegram_bot import md_kac
+    lines = [f"🤖 *AI Grafik Okuması — {md_kac(symbol)} ({md_kac(interval)})*",
              f"Trend: *{_TREND_TR.get(read.trend, read.trend)}* · momentum {_MOM_TR.get(read.momentum, read.momentum)}"]
     if read.destek:
         lines.append("Destek: " + " / ".join(f"`{x:.2f}`" for x in read.destek))
     if read.direnc:
         lines.append("Direnç: " + " / ".join(f"`{x:.2f}`" for x in read.direnc))
+    # Tur-130 (BULGU-130-55): serbest LLM metni kaçışsızdı (tek `_` → HTTP 400) ve `text[:1000]` dipnotun
+    # KAPANIŞ alt çizgisini kesip garantili 400 üretiyordu. LLM metni kaçışlanır, gövde dipnottan ÖNCE kırpılır.
     if read.formasyon and read.formasyon.lower() != "yok":
-        lines.append(f"Formasyon: {read.formasyon}")
+        lines.append(f"Formasyon: {md_kac(read.formasyon)}")
     if read.hacim_yorumu:
-        lines.append(f"Hacim: {read.hacim_yorumu}")
+        lines.append(f"Hacim: {md_kac(read.hacim_yorumu)}")
     if read.ozet:
-        lines.append(read.ozet)
+        lines.append(md_kac(read.ozet))
     if read.risk_notu:
-        lines.append(f"⚠️ {read.risk_notu}")
-    lines.append("_Betimleyici okuma — sinyal/tavsiye değildir._")
-    text = "\n".join(lines)
-    return text[:1000]
+        lines.append(f"⚠️ {md_kac(read.risk_notu)}")
+    dipnot = "_Betimleyici okuma — sinyal/tavsiye değildir._"
+    govde = "\n".join(lines)
+    sinir = 1000 - len(dipnot) - 1
+    if len(govde) > sinir:
+        govde = govde[:sinir].rstrip("\\")     # yarım kaçış dizisi bırakma
+    return govde + "\n" + dipnot
 
 
 if __name__ == "__main__":

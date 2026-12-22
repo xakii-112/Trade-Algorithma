@@ -162,7 +162,8 @@ def test_yuruyen_gelecegi_ve_izlemeyi_gormez(hizli, tarif):
     havuz = (P0["piyasa"] != QK.IZLEME).to_numpy()
     a, bilgi = D.yuruyen(P0, havuz, QM.B_OZ, tarif)
     P1 = P0.copy()
-    P1.loc[~QM.egitim_maskesi(P1.index, 2011, QM.ILERI + 1), "rv21"] *= 50   # etiketi 2011'den önce bilinmeyen satırlar
+    # Tur-134 (BULGU-134-K8): "etiketi 2011'den önce bilinmeyen" seri içinde BAR sayılarak (yürüyen eğitimle aynı kesin maske)
+    P1.loc[~QM.egitim_maskesi(P1.index, 2011, QM.ILERI + 1, QM.grup_anahtari(P1)), "rv21"] *= 50
     P1.loc[~havuz, "rv21"] = 1.0                                  # izleme etiketleri
     b, _ = D.yuruyen(P1, havuz, QM.B_OZ, tarif)
     y11 = np.asarray(P0.index.year == 2011)

@@ -25,8 +25,19 @@ $wrapper   = Join-Path $scriptDir "forward-harness.ps1"
 $taskName  = "NihaiAlgo-ForwardHarness-Daily"
 
 if ($Unregister) {
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Host "GOREV KALDIRILDI: $taskName"
+    # Tur-134 (BULGU-134-Y32, Gemini 7. denetim): SilentlyContinue + kosulsuz "KALDIRILDI" basiliyordu; yetki hatasinda
+    # (0x80070005) gorev yerinde kalirken operator "kaldirildi" okuyordu (register-watchdog-system.ps1 BULGU 2026-07-26).
+    if (-not (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
+        Write-Host "GOREV ZATEN YOK: $taskName"
+        return
+    }
+    try {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+        Write-Host "GOREV KALDIRILDI: $taskName"
+    } catch {
+        Write-Host "GOREV KALDIRILAMADI: $taskName - $($_.Exception.Message)"
+        exit 1
+    }
     return
 }
 
@@ -45,7 +56,9 @@ $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.Wind
 # Tur-13: 30 dk limiti 2026-07-16 19:53 kosusunu birikmis resolve backlog'unda SESSIZCE
 # oldurdu (banner var, history satiri yok) -> 4 saate cikarildi.
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 4)
+    -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 72)
+# Tur-203 (BULGU-203-20): sure siniri DUVAR SAATIDIR, uyku/hazirda bekletme de sayilir. 20 Aralik 23:30 kosusu
+# makine 22 Aralik 14:56'ya dek uyudugu icin 15:02'de yarida oldu -> 72 saat (ayni anda ikinci kopya acilmaz).
 # Tur-88: 2026-09-21 22:51 -> 09-22 14:24 uykusu IKI tetigi birden kacirdi (Missed=2) ve
 # StartWhenAvailable uyanista da kosmadi -> ogrenme hafizasi ~28 saat bayat kaldi. Opt-in, cunku
 # dizustunu gece uyandirmak istenmeyebilir (guc planinda uyandirma zamanlayicilari acik olmali).

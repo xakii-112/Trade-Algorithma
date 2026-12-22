@@ -74,7 +74,10 @@ _DEFAULT_KELLY_FRACTION = 0.25
 _DEFAULT_PPY = 252.0
 
 # BL görüş-eşlemesi: posterior 0.5'ten sapma → aşırı-getiri görüşü (belgeli sezgisel
-# ölçek; posterior=1.0 → +2*_BL_VIEW_SCALE, posterior=0.0 → -2*_BL_VIEW_SCALE).
+# ölçek; posterior=1.0 → +_BL_VIEW_SCALE, posterior=0.0 → −_BL_VIEW_SCALE; YILLIK).
+# Tur-134 (BULGU-134-K5, Gemini 6. denetim): ölçek YILLIKtır ama günlük (bar başı) kovaryansın dengesine doğrudan
+# veriliyordu → ~252× birim uyumsuzluğu: posterior 0,55 bile +50 bps/GÜN (≈ +%252/yıl) görüş üretip π'yi (~8,5 bps/
+# gün) ezerek ağırlığı tavana kilitliyordu. Görüş artık kovaryansın dönemine (ppy) bölünür.
 _BL_VIEW_SCALE = 0.05
 _BL_TAU_DEFAULT = 0.05
 _BL_DELTA_DEFAULT = 2.5
@@ -178,13 +181,60 @@ def _lazy_qp_solve() -> Any:
 # ---------------------------------------------------------------------------
 # Kutu + bütçe kısıtına PROJEKSİYON — kısıt ihlalini MATEMATİKSEL OLARAK imkânsız kılar
 # ---------------------------------------------------------------------------
+class _GecersizKisit(ValueError):
+    """Kutu sınırı / bütçe geçersiz (NaN, lo > hi, ulaşılmaz sonsuz). Optimize ediciler bunu None'a çevirir."""
+
+
+def _dogrula_butce(lo: np.ndarray, hi: np.ndarray, budget: float) -> None:
+    """Doğrudan optimizasyon çağrılarında ulaşılamayan bütçeyi (_project_capped_simplex öncesi) reddet (Tur-159 10Y-6).
+
+    Tur-160: YALNIZ alt sınır tarafı reddedilir (Σlo > bütçe: zorunlu ağırlıklar bütçeyi aşar = istenmemiş kaldıraç).
+    Üst tavan tarafı (Σhi < bütçe) Tur-78 R2-B1 sözleşmesidir: ulaşılabilir bütçeye (Σhi) inilir, kalan nakittir —
+    `_project_capped_simplex` docstring'i "kutu > bütçe" der ve `test_tur78_denetim` bunu kilitler. Tur-159 iki tarafı
+    birden reddedince 3 sembol × %30 tavanlı pano isteğinde yöntem tablosu VE etkin sınır BOŞ dönüyordu (paket kırmızısı)."""
+    try:
+        b = float(budget)
+    except (TypeError, ValueError) as e:
+        raise _GecersizKisit("bütçe sayı değil") from e
+    if not math.isfinite(b) or float(np.sum(lo)) > b + 1e-9:
+        raise _GecersizKisit("bütçe kutu alt sınırlarıyla ulaşılamaz (Σlo > bütçe)")
+
+
 def _resolve_bounds(bounds: tuple[np.ndarray, np.ndarray] | None, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Tur-134 (BULGU-134-K4, Gemini 6. denetim): NaN sınır ve lo > hi denetlenmiyordu → SLSQP `ValueError` ile çöküyor,
+    HRP alt sınırı ihlal eden ağırlık döndürüyordu. Geçersiz kutu `_GecersizKisit` → çağıran optimize edici None."""
     if bounds is None:
         return np.zeros(n), np.ones(n)
-    lo, hi = bounds
-    lo_arr = np.broadcast_to(np.asarray(lo, dtype=float), (n,)).copy()
-    hi_arr = np.broadcast_to(np.asarray(hi, dtype=float), (n,)).copy()
+    try:
+        lo, hi = bounds
+        lo_arr = np.broadcast_to(np.asarray(lo, dtype=float), (n,)).copy()
+        hi_arr = np.broadcast_to(np.asarray(hi, dtype=float), (n,)).copy()
+    except (ValueError, TypeError) as e:
+        # Tur-135 (BULGU-135-8Y8, Gemini 8. denetim): yanlış şekilli sınır (n=2'de 3 eleman) 8 optimize edicide
+        # işlenmemiş ValueError atıyordu (modül sözleşmesi: geçersiz kısıt → None).
+        raise _GecersizKisit(f"kutu sınırı şekli uyumsuz: {e}") from e
+    if (np.isnan(lo_arr).any() or np.isnan(hi_arr).any() or (lo_arr > hi_arr).any()
+            or np.isposinf(lo_arr).any() or np.isneginf(hi_arr).any()):
+        raise _GecersizKisit("kutu sınırı geçersiz (NaN, lo > hi ya da ulaşılmaz sonsuz)")
     return lo_arr, hi_arr
+
+
+def _kisit_guvenli(fn):
+    """Optimize edici sarmalayıcısı: geçersiz kısıt → None; sonucu sonlu olmayan ağırlık vektörü → None (modül
+    sözleşmesi: kısıt ihlali ve NaN/Inf ağırlık DÖNMEZ)."""
+    import functools
+
+    @functools.wraps(fn)
+    def sar(*a, **k):
+        try:
+            w = fn(*a, **k)
+        except _GecersizKisit as e:
+            logger.debug(f"[ai.portfolio] {fn.__name__}: {e}")
+            return None
+        if isinstance(w, np.ndarray) and not np.all(np.isfinite(w)):
+            return None
+        return w
+    return sar
 
 
 def _project_capped_simplex(w: np.ndarray, lo: np.ndarray, hi: np.ndarray, budget: float) -> np.ndarray:
@@ -194,13 +244,30 @@ def _project_capped_simplex(w: np.ndarray, lo: np.ndarray, hi: np.ndarray, budge
     imkânsızlığı" garantisinin matematiksel temeli budur. Bütçe yalnız [sum(lo),sum(hi)]
     içinde ULAŞILABİLİRSE tam sağlanır; aksi halde en yakın ulaşılabilir bütçeye kırpılır
     (kutu kısıtı YİNE bozulmaz — savunmacı öncelik sırası: kutu > bütçe)."""
+    if not math.isfinite(float(budget)):
+        raise _GecersizKisit("bütçe sonlu olmalı")       # Tur-134 (K4): budget=NaN eskiden [0, 0] döndürüyordu
     w_clean = np.clip(np.nan_to_num(np.asarray(w, dtype=float), nan=0.0, posinf=0.0, neginf=0.0), lo, hi)
+    # Tur-157 (BULGU-157-O7, Gemini 9. nesil): 1e308 mertebesinde sınır/ağırlıkta kayma aralığı inf'e taşıp [nan, nan],
+    # ya da ikili aramanın çözünürlüğü (aralık × 2⁻¹⁰⁰) bütçeyi tutturamayıp Σw = 0 ≠ 1 dönüyordu. 1e15'i aşan
+    # büyüklük bir portföy ağırlığı değildir → geçersiz kısıt (optimize ediciler None döner).
+    _buyuk = 1e15
+    if (float(np.max(np.abs(w_clean), initial=0.0)) > _buyuk
+            or float(np.max(np.abs(lo[np.isfinite(lo)]), initial=0.0)) > _buyuk
+            or float(np.max(np.abs(hi[np.isfinite(hi)]), initial=0.0)) > _buyuk):
+        raise _GecersizKisit("sınır/ağırlık büyüklüğü 1e15'i aşıyor")
     lo_sum, hi_sum = float(np.sum(lo)), float(np.sum(hi))
     target = float(np.clip(budget, lo_sum, hi_sum))
     cur = float(np.sum(w_clean))
     if abs(cur - target) < 1e-9:
         return w_clean
-    span = float(np.max(hi) - np.min(lo)) + 10.0
+    # Tur-134 (BULGU-134-K4): `span = max(hi) − min(lo) + 10` sonsuz sınırda inf → `mid = 0,5·(−inf + inf) = NaN` ve
+    # 8 optimize edicinin tamamı [nan, …] döndürüyordu. Kaydırma τ, |hedef| + sonlu |w|, |lo|, |hi|'nin ötesine
+    # geçmez → arama aralığı yalnız SONLU büyüklüklerden kurulur.
+    sonlu = np.concatenate([np.abs(w_clean), np.abs(lo[np.isfinite(lo)]), np.abs(hi[np.isfinite(hi)])])
+    # Tur-135 (BULGU-135-8Y8): aralık `max` ile kuruluyordu; birden çok varlık alt sınırına kilitliyken (lo = hi = −100)
+    # kalan varlığın gereken kayması TOPLAMA ulaşır (+200) → `f_hi < 0`, bütçe sessizce ihlal (Σw = −200 ≠ 0). Toplam
+    # her zaman yeterli üst sınırdır.
+    span = abs(target) + float(np.sum(sonlu)) + 10.0
 
     def f(tau: float) -> float:
         return float(np.sum(np.clip(w_clean + tau, lo, hi))) - target
@@ -267,19 +334,46 @@ def _inverse_vol_weights(cov: np.ndarray) -> np.ndarray:
     return inv / s if s > 0 else np.full(cov.shape[0], 1.0 / cov.shape[0])
 
 
+def _clean_cov(cov: Any) -> np.ndarray | None:
+    """2B simetrik sonlu PSD kovaryans doğrulaması (Tur-186 14Y-16 + Tur-187 15K-3)."""
+    try:
+        cov_arr = np.asarray(cov, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    n = cov_arr.shape[0] if cov_arr.ndim == 2 else 0      # Tur-134 (M8): 0-boyutlu girdi IndexError atıyordu
+    if cov_arr.ndim != 2 or cov_arr.shape != (n, n) or n < 1 or not np.all(np.isfinite(cov_arr)):
+        return None
+    if not np.allclose(cov_arr, cov_arr.T, rtol=1e-6, atol=1e-12):
+        return None
+    sym = 0.5 * cov_arr + 0.5 * cov_arr.T
+    if not np.all(np.isfinite(sym)) or np.any(np.diag(sym) < 0.0):
+        return None
+    mx = float(np.max(np.abs(sym)))
+    scale = mx if mx > 0.0 else 1.0
+    try:
+        eigs = np.linalg.eigvalsh(sym / scale)
+    except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+        return None
+    if not np.all(np.isfinite(eigs)) or float(np.min(eigs)) < -1e-8:
+        return None
+    return sym
+
+
 # ---------------------------------------------------------------------------
 # Klasik optimizasyon: min-varyans, kısıtlı maks-Sharpe
 # ---------------------------------------------------------------------------
+@_kisit_guvenli
 def min_variance_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
                          budget: float = 1.0) -> np.ndarray | None:
     """Min-varyans ağırlıkları: minimize wᵀΣw, s.t. sum(w)=budget, lo<=w<=hi. Önce
     `advanced_math.qp_solve` (varsa) dener, aksi halde kendi SLSQP QP yedeğine düşer.
-    Geçersiz (kare-olmayan/NaN/Inf) kovaryans → None."""
-    cov_arr = np.asarray(cov, dtype=float)
-    n = cov_arr.shape[0]
-    if cov_arr.ndim != 2 or cov_arr.shape != (n, n) or n < 1 or not np.all(np.isfinite(cov_arr)):
+    Geçersiz (kare-olmayan/NaN/Inf/PSD-dışı) kovaryans → None."""
+    cov_arr = _clean_cov(cov)
+    if cov_arr is None:
         return None
+    n = cov_arr.shape[0]
     lo, hi = _resolve_bounds(bounds, n)
+    _dogrula_butce(lo, hi, budget)
     a_eq = np.ones((1, n))
     b_eq = np.array([budget])
     qp = _lazy_qp_solve()
@@ -305,22 +399,44 @@ def min_variance_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None 
     return _project_capped_simplex(w_out, lo, hi, budget)
 
 
+@_kisit_guvenli
 def max_sharpe_weights(mu: Any, cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
                        budget: float = 1.0, rf: float = 0.0) -> np.ndarray | None:
     """Kısıtlı maks-Sharpe ağırlıkları (SLSQP, negatif-Sharpe'ı minimize). Geçersiz girdi
-    → None; sıfır-varyans noktalarında büyük ceza (1e10) ile ıraksama önlenir."""
+    → None; sıfır-varyans noktalarında büyük ceza (1e10) ile ıraksama önlenir.
+
+    Fazla getiri = w·μ − rf·Σw (= w·μ − rf·budget): yatırılmayan (1 − budget) nakit rf kazanır, yani yalnız
+    YATIRILAN kısım rf'i aşmalıdır. Tur-127 (BULGU-127-24): eskiden `w·μ − rf` → budget < 1'de tüm rf yatırılan
+    kısma yükleniyordu; budget=1'de [0,39 0,32 0,29] olan teğet portföy budget=0,5'te normalize [0,5 0,33 0,17]
+    çıkıyordu. Şimdi kutu sınırları bağlamadıkça w(budget)/budget aynı teğet portföydür (budget=1'de bit-denk)."""
     mu_arr = np.asarray(mu, dtype=float)
-    cov_arr = np.asarray(cov, dtype=float)
+    cov_arr = _clean_cov(cov)
+    # Tur-135 (BULGU-135-8Y8/8M7): 0-B `mu` IndexError atıyordu; rf = NaN/inf sessizce eşit ağırlık döndürüyordu.
+    if mu_arr.ndim != 1 or not math.isfinite(float(rf)) or cov_arr is None:
+        return None
     n = mu_arr.shape[0]
-    if cov_arr.shape != (n, n) or n < 1 or not np.all(np.isfinite(mu_arr)) or not np.all(np.isfinite(cov_arr)):
+    if cov_arr.shape != (n, n) or n < 1 or not np.all(np.isfinite(mu_arr)):
         return None
     lo, hi = _resolve_bounds(bounds, n)
+    _dogrula_butce(lo, hi, budget)
     x0 = np.full(n, budget / n)
+    if abs(budget) < 1e-12:
+        # Tur-131 (BULGU-131-Y9, Gemini 4. denetim): dolar-nötr bütçede x0 = 0 → varyans ≈1e-20 ceza platosu, sayısal
+        # gradyan 0 → çözücü [0,0,0] döndürüyordu. Başlangıç sıfır-toplamlı, sınırlar içinde bir yöndür: (μ − ort μ),
+        # en sıkı iki yönlü sınırın yarısına ölçekli. Uzun-yalnız sınırda (lo ≥ 0) tek uygun nokta 0'dır, dokunulmaz.
+        d = mu_arr - mu_arr.mean()
+        tavan = float(min(np.min(hi), -np.max(lo))) if np.all(np.isfinite(np.r_[lo, hi])) else 1.0
+        if float(np.max(np.abs(d))) > 0.0 and tavan > 0.0:
+            x0 = d / float(np.max(np.abs(d))) * 0.5 * tavan
+        elif float(np.max(np.abs(d))) > 0.0:
+            # Tur-135 (BULGU-135-8Y8): karma sınırda (lo = [−0,5, −0,5, 0]) `tavan` = 0 → x0 = 0 ceza platosu, çözücü ~0
+            # döndürüyordu. Yön kutuya + sıfır bütçeye PROJEKTE edilir (tek uygun nokta 0 ise yine 0).
+            x0 = _project_capped_simplex(d / float(np.max(np.abs(d))) * 0.5, lo, hi, 0.0)
 
     def neg_sharpe(w: np.ndarray) -> float:
-        port_ret = float(w @ mu_arr - rf)
+        port_ret = float(w @ mu_arr - rf * budget)
         port_var = float(w @ cov_arr @ w)
-        if port_var <= 1e-18:
+        if not math.isfinite(port_ret) or not math.isfinite(port_var) or port_var <= 1e-18:
             return 1e10
         return -port_ret / math.sqrt(port_var)
 
@@ -329,6 +445,8 @@ def max_sharpe_weights(mu: Any, cov: Any, bounds: tuple[np.ndarray, np.ndarray] 
     res = minimize(neg_sharpe, x0, method="SLSQP", bounds=b, constraints=cons,
                    options={"maxiter": 500, "ftol": 1e-12})
     w_out = np.asarray(res.x, dtype=float) if res.success else x0
+    if not np.all(np.isfinite(w_out)):
+        w_out = x0
     return _project_capped_simplex(w_out, lo, hi, budget)
 
 
@@ -392,6 +510,7 @@ def _hrp_recursive_bisection(cov: np.ndarray, sort_ix: list[int]) -> np.ndarray:
     return np.array([w[i] for i in range(n)], dtype=float)
 
 
+@_kisit_guvenli
 def hrp_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
                budget: float = 1.0) -> np.ndarray | None:
     """Hierarchical Risk Parity (López de Prado): korelasyon-kümeleme (quasi-diag) +
@@ -399,11 +518,12 @@ def hrp_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
     (yalnız köşegen/alt-matris kullanır) min-var/max-Sharpe'a göre dejenere/ill-conditioned
     kovaryansta daha DAYANIKLIDIR (spec §3.10 gerekçesi). n=2 için TERS-VARYANS ağırlığına
     matematiksel olarak eşdeğerdir (bilinen-küçük-örnek test temeli). Geçersiz girdi → None."""
-    cov_arr = np.asarray(cov, dtype=float)
-    n = cov_arr.shape[0]
-    if cov_arr.ndim != 2 or cov_arr.shape != (n, n) or n < 1 or not np.all(np.isfinite(cov_arr)):
+    cov_arr = _clean_cov(cov)
+    if cov_arr is None:
         return None
+    n = cov_arr.shape[0]
     lo, hi = _resolve_bounds(bounds, n)
+    _dogrula_butce(lo, hi, budget)
     if n == 1:
         return _project_capped_simplex(np.array([1.0]), lo, hi, budget)
     try:
@@ -412,7 +532,9 @@ def hrp_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
     except Exception as e:  # noqa: BLE001 — hesap hatası çökmeye değil None'a düşer
         logger.debug(f"[ai.portfolio] hrp hesap hatası: {e}")
         return None
-    return _project_capped_simplex(raw, lo, hi, budget)
+    # Tur-128 (BULGU-128-28): `raw` toplamı 1'dir; izdüşüm TOPLAMSAL kaydırma (clip(w+τ)) yaptığı için bütçe ≠ 1'de
+    # oranlar bozuluyordu (diag(1,4), bütçe 0,5 → [0,5; 0] ↔ doğrusu [0,4; 0,1]). erc/herc gibi önce ölçeklenir.
+    return _project_capped_simplex(budget * raw, lo, hi, budget)
 
 
 # ---------------------------------------------------------------------------
@@ -475,6 +597,7 @@ def _erc_spinu(cov: np.ndarray) -> np.ndarray | None:
     return w / w.sum()
 
 
+@_kisit_guvenli
 def erc_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
                budget: float = 1.0) -> np.ndarray | None:
     """Eşit Risk Katkısı (ERC) ağırlıkları: her varlığın toplam portföy riskine katkı PAYI
@@ -482,11 +605,12 @@ def erc_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
     çözümü (`_erc_spinu`, kesin); bağlıyorsa o çözümden başlayan SLSQP (genel kutu-kısıtlı
     durumda kapalı-form yok). Köşegen (korelasyonsuz) kovaryansta KAPALI-FORM çözümle
     örtüşür: w_i ∝ 1/σ_i (bilinen-örnek test temeli). Geçersiz girdi → None."""
-    cov_arr = np.asarray(cov, dtype=float)
-    n = cov_arr.shape[0]
-    if cov_arr.ndim != 2 or cov_arr.shape != (n, n) or n < 1 or not np.all(np.isfinite(cov_arr)):
+    cov_arr = _clean_cov(cov)
+    if cov_arr is None:
         return None
+    n = cov_arr.shape[0]
     lo, hi = _resolve_bounds(bounds, n)
+    _dogrula_butce(lo, hi, budget)
     if n == 1:
         return _project_capped_simplex(np.array([1.0]), lo, hi, budget)
     # Tur-78: aşağıdaki SLSQP amacı konveks DEĞİL; w_i=0 sınırında sahte durağan noktalar var.
@@ -525,6 +649,7 @@ def erc_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
 # ---------------------------------------------------------------------------
 # Black-Litterman
 # ---------------------------------------------------------------------------
+@_kisit_guvenli
 def herc_weights(cov: Any, n_clusters: int | None = None,
                  bounds: tuple[np.ndarray, np.ndarray] | None = None,
                  budget: float = 1.) -> np.ndarray | None:
@@ -539,10 +664,14 @@ def herc_weights(cov: Any, n_clusters: int | None = None,
     try:
         mat = np.asarray(cov, dtype=float)
         n = mat.shape[0] if mat.ndim == 2 else 0
-        if (not n or mat.shape != (n, n) or not np.isfinite(mat).all()
-                or not np.allclose(mat, mat.T) or (np.diag(mat) <= 0).any()
-                or not math.isfinite(budget) or budget <= 0):
+        if not n or mat.shape != (n, n) or not np.isfinite(mat).all():
             return None
+        # Tur-161 (11Y-5): küçük ölçekli (1e-9) matriste atol=1e-8 ölçek-körlüğünü ve UPLO='L' yanlılığını önle
+        scale = max(float(np.max(np.abs(mat))), 1e-300)
+        if (not np.allclose(mat, mat.T, rtol=1e-5, atol=1e-12 * scale)
+                or (np.diag(mat) <= 0).any() or not math.isfinite(budget) or budget <= 0):
+            return None
+        mat = 0.5 * (mat + mat.T)
         if np.linalg.eigvalsh(mat).min() < -1e-10 * np.diag(mat).max():
             return None
         lo, hi = _resolve_bounds(bounds, n)
@@ -614,9 +743,23 @@ def black_litterman(cov: Any, market_weights: Any, views: list[dict[str, Any]] |
     Dönüş: {'mu_bl','cov_bl','pi','n_views'}."""
     cov_arr = np.asarray(cov, dtype=float)
     mw = np.asarray(market_weights, dtype=float)
-    n = cov_arr.shape[0]
+    n = cov_arr.shape[0] if cov_arr.ndim == 2 else 0
+    # Tur-134 (BULGU-134-K5): `tau <= 0` denetimi NaN'ı geçiriyordu (τ=NaN / δ=NaN → tüm posterior NaN).
     if (cov_arr.ndim != 2 or cov_arr.shape != (n, n) or mw.shape != (n,) or n < 1
-            or not np.all(np.isfinite(cov_arr)) or not np.all(np.isfinite(mw)) or tau <= 0.0):
+            or not np.all(np.isfinite(cov_arr)) or not np.all(np.isfinite(mw))
+            or not math.isfinite(float(tau)) or tau <= 0.0 or not math.isfinite(float(delta))
+            or delta <= 0.0):                  # Tur-135 (BULGU-135-8M7): δ ≤ 0 (riskten kaçınma) anlamsız denge getirisi
+        return None
+    # Tur-157 (BULGU-157-O7, Gemini 9. nesil): kovaryans geçerliliği denetlenmiyordu → negatif köşegenli
+    # ([[−0,04, 0], [0, 0,04]]) ya da asimetrik matris belirsiz/asimetrik posterior olarak sızıyordu. Kovaryans simetrik
+    # ve pozitif yarı-tanımlı olmalıdır (sayısal tolerans içinde).
+    # Tur-157 (BULGU-157-O7) + Tur-159 (10Y-7): sabit 1,0 alt sınırı günlük/küçük-varyans kovaryansları
+    # atlıyordu → tam matris ölçeğine göre orantılı simetri ve PSD eşiği (sıfır matris özel durumu korunur).
+    _olcek = float(np.max(np.abs(cov_arr)))
+    _tol_olcek = _olcek if _olcek > 0.0 else 1.0
+    if (not np.allclose(cov_arr, cov_arr.T, rtol=1e-8, atol=1e-12 * _tol_olcek)
+            or float(np.min(np.diag(cov_arr))) < 0.0
+            or float(np.min(np.linalg.eigvalsh(0.5 * (cov_arr + cov_arr.T)))) < -1e-10 * _tol_olcek):
         return None
     pi = delta * cov_arr @ mw
     if not views:
@@ -624,7 +767,12 @@ def black_litterman(cov: Any, market_weights: Any, views: list[dict[str, Any]] |
     try:
         idxs = [int(v["index"]) for v in views]
         q_vec = np.array([float(v["q"]) for v in views], dtype=float)
-        conf = np.array([_clip(float(v.get("confidence", 0.5)), 1e-6, 1.0) for v in views], dtype=float)
+        conf_ham = np.array([float(v.get("confidence", 0.5)) for v in views], dtype=float)
+        # Tur-131 (BULGU-131-K4, Gemini 4. denetim): `_clip(nan, lo, hi)` = hi → NaN güven 1,0 (Ω=1e-10, MUTLAK
+        # kesinlik) oluyordu. Sonlu olmayan güven `q` gibi ele alınır: görüş kullanılmaz.
+        if not np.all(np.isfinite(conf_ham)):
+            raise ValueError("sonlu olmayan görüş güveni")
+        conf = np.clip(conf_ham, 1e-6, 1.0)
     except (KeyError, TypeError, ValueError) as e:
         logger.debug(f"[ai.portfolio] BL görüş formatı bozuk: {e}")
         return {"mu_bl": pi, "cov_bl": cov_arr + tau * cov_arr, "pi": pi, "n_views": 0}
@@ -634,22 +782,31 @@ def black_litterman(cov: Any, market_weights: Any, views: list[dict[str, Any]] |
     for row, i in enumerate(idxs):
         p_mat[row, i] = 1.0
     tau_sigma = tau * cov_arr
-    omega_diag = np.array([
-        (1.0 / conf[k] - 1.0) * tau * float(p_mat[k] @ cov_arr @ p_mat[k]) if conf[k] < 1.0 else 1e-10
-        for k in range(len(views))
-    ])
-    omega_diag = np.clip(omega_diag, 1e-12, None)
+    # Tur-134 (BULGU-134-K5): conf = 1,0 için ölçeksiz SABİT Ω = 1e-10 kullanılıyordu; gün-içi (var 1e-7) kovaryansta
+    # conf 0,99'un Ω'sı (5e-11) bundan KÜÇÜK → güven artınca μ_BL görüşten UZAKLAŞIYORDU (ters monotonluk). Ω her
+    # güvende aynı formülle (güven < 1'e kırpılarak) ve görüş varyansına GÖRELİ tabanla kurulur → güvende monoton.
+    gorus_var = np.array([tau * float(p_mat[k] @ cov_arr @ p_mat[k]) for k in range(len(views))])
+    omega_diag = (1.0 / conf - 1.0) * gorus_var          # conf ∈ [1e-6, 1] (yukarıda kırpıldı); 1,0 → 0 → taban
+    omega_diag = np.maximum(omega_diag, np.maximum(1e-12 * gorus_var, 1e-300))
     omega = np.diag(omega_diag)
-    inv_tau_sigma = np.linalg.pinv(tau_sigma)
-    inv_omega = np.linalg.pinv(omega)
-    m_mat = inv_tau_sigma + p_mat.T @ inv_omega @ p_mat
-    m_inv = np.linalg.pinv(m_mat)
-    mu_bl = m_inv @ (inv_tau_sigma @ pi + p_mat.T @ inv_omega @ q_vec)
-    cov_bl = cov_arr + m_inv
+    # Tur-135 (BULGU-135-8K4, Gemini 8. denetim): kesinlik biçimi `pinv(τΣ)` tekil/rank-eksik kovaryansta sıfır-varyanslı
+    # yönleri SONSUZ BELİRSİZLİK sayıyordu → ρ = 1 iki varlıkta varlık-0'a ayı görüşü varlık-1'i TERS yöne itiyor
+    # (μ_BL = [0,01; 0,19]; doğrusu [0,055; 0,055]) ve posterior varyans önselden BÜYÜK çıkıyordu (Bayes ihlali);
+    # n = 5, T = 3 örnek kovaryansta 4 varlığın tamamı ters işaretliydi. Woodbury/Kalman biçimi Σ tam rank iken cebirsel
+    # olarak özdeştir ama τΣ'nın tersini istemez: S = PτΣPᵀ + Ω, K = τΣPᵀS⁻¹, μ = π + K(q − Pπ), M = τΣ − K·PτΣ.
+    s_mat = p_mat @ tau_sigma @ p_mat.T + omega
+    try:
+        k_mat = np.linalg.solve(s_mat, p_mat @ tau_sigma).T
+    except np.linalg.LinAlgError:
+        k_mat = (np.linalg.pinv(s_mat) @ (p_mat @ tau_sigma)).T
+    mu_bl = pi + k_mat @ (q_vec - p_mat @ pi)
+    m_post = tau_sigma - k_mat @ (p_mat @ tau_sigma)
+    cov_bl = cov_arr + 0.5 * (m_post + m_post.T)
     return {"mu_bl": mu_bl, "cov_bl": cov_bl, "pi": pi, "n_views": len(views)}
 
 
-def _build_bl_views(candidates: list[dict[str, Any]], symbols: list[str]) -> list[dict[str, Any]]:
+def _build_bl_views(candidates: list[dict[str, Any]], symbols: list[str],
+                    ppy: float = _DEFAULT_PPY) -> list[dict[str, Any]]:
     """`candidates`'teki gölge posterior + conformal/CI genişliğinden BL görüşü türetir
     (spec §3.10: "görüşler = candidates içindeki gölge posterior+CI"). posterior yok/NaN
     veya sembol evrende yok → o aday atlanır (savunmacı, hata fırlatmaz)."""
@@ -670,13 +827,17 @@ def _build_bl_views(candidates: list[dict[str, Any]], symbols: list[str]) -> lis
             continue
         if not math.isfinite(p):
             continue
-        q = (p - 0.5) * 2.0 * _BL_VIEW_SCALE
+        if str(c.get("side") or "").upper().startswith("SHORT"):
+            p = 1.0 - p                # Tur-204: posterior TARAFIN kazanma olasılığıdır; BL görüşü varlık getirisidir
+        # yıllık → bar başı; Tur-135 (BULGU-135-8M7): ppy = inf eskiden q = 0 (görüş sessizce siliniyordu)
+        q = (p - 0.5) * 2.0 * _BL_VIEW_SCALE / (ppy if ppy and math.isfinite(float(ppy)) and ppy > 0 else _DEFAULT_PPY)
         conf = 0.5
         ci = c.get("conformal_interval", c.get("ci"))
         if isinstance(ci, (list, tuple)) and len(ci) == 2:
             try:
                 width = abs(float(ci[1]) - float(ci[0]))
-                conf = _clip(1.0 - width, 0.05, 0.95)
+                if math.isfinite(width):      # Tur-131 (BULGU-131-K4): NaN genişlik 0,95 güven alıyordu
+                    conf = _clip(1.0 - width, 0.05, 0.95)
             except (TypeError, ValueError):
                 pass
         views.append({"index": idx[sym], "q": q, "confidence": conf})
@@ -686,6 +847,7 @@ def _build_bl_views(candidates: list[dict[str, Any]], symbols: list[str]) -> lis
 # ---------------------------------------------------------------------------
 # CVaR-LP (Rockafellar-Uryasev)
 # ---------------------------------------------------------------------------
+@_kisit_guvenli
 def cvar_lp_weights(returns: Any, alpha: float = _DEFAULT_CVAR_ALPHA,
                     bounds: tuple[np.ndarray, np.ndarray] | None = None,
                     budget: float = 1.0) -> np.ndarray | None:
@@ -708,6 +870,7 @@ def cvar_lp_weights(returns: Any, alpha: float = _DEFAULT_CVAR_ALPHA,
         return None
     t_n, n_assets = r.shape
     lo, hi = _resolve_bounds(bounds, n_assets)
+    _dogrula_butce(lo, hi, budget)
     nvar = n_assets + 1 + t_n
     c = np.zeros(nvar)
     c[n_assets] = 1.0
@@ -720,7 +883,9 @@ def cvar_lp_weights(returns: Any, alpha: float = _DEFAULT_CVAR_ALPHA,
     b_ub = np.zeros(t_n)
     a_eq = np.zeros((1, nvar))
     a_eq[0, :n_assets] = 1.0
-    b_eq = np.array([budget])
+    # Tur-160: tavanlar toplamı bütçenin altındaysa eşitlik ulaşılabilir bütçeye (Σhi) iner — QP yöntemleri ve
+    # `_project_capped_simplex` ile aynı sözleşme (Tur-78 R2-B1); eskiden LP çözümsüz kalıp yöntem satırı boş dönüyordu.
+    b_eq = np.array([min(float(budget), float(np.sum(hi)))])
     bnds = list(zip(lo.tolist(), hi.tolist(), strict=True)) + [(None, None)] + [(0.0, None)] * t_n
     try:
         res = linprog(c, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bnds, method="highs")
@@ -746,6 +911,7 @@ def _cvar_tail_weights(losses: np.ndarray, alpha: float) -> np.ndarray:
     return prob
 
 
+@_kisit_guvenli
 def cvar_risk_parity(returns: Any, alpha: float = .05,
                      bounds: tuple[np.ndarray, np.ndarray] | None = None,
                      budget: float = 1.) -> dict | None:
@@ -868,16 +1034,22 @@ def multi_asset_kelly(mu: Any, cov: Any, fraction: float = _DEFAULT_KELLY_FRACTI
     kabul eder, sum(w)=1 zorlaması ekonomik anlamını bozar (rapor tablosunda
     `budget_constrained=False` ile işaretlenir). Geçersiz/tekil kovaryans → None."""
     mu_arr = np.asarray(mu, dtype=float)
-    cov_arr = np.asarray(cov, dtype=float)
+    cov_arr = _clean_cov(cov)
+    if mu_arr.ndim != 1 or cov_arr is None:    # Tur-135 (BULGU-135-8Y8): 0-B mu IndexError
+        return None
     n = mu_arr.shape[0]
-    if cov_arr.shape != (n, n) or n < 1 or not np.all(np.isfinite(mu_arr)) or not np.all(np.isfinite(cov_arr)):
+    if cov_arr.shape != (n, n) or n < 1 or not np.all(np.isfinite(mu_arr)):
         return None
     try:
         inv_cov = np.linalg.pinv(cov_arr)
-    except np.linalg.LinAlgError:
+    except (np.linalg.LinAlgError, ValueError, FloatingPointError):
         return None
     raw = inv_cov @ mu_arr
     if not np.all(np.isfinite(raw)):
+        return None
+    # Tur-134 (BULGU-134-M8p, Gemini 6. denetim): fraction = NaN → [nan, nan]; fraction < 0 tüm Kelly işaretlerini
+    # TERSİNE çeviriyordu. Kesir [0, ∞) ve sonlu olmalı.
+    if not math.isfinite(float(fraction)) or float(fraction) < 0.0 or not math.isfinite(float(cap)):
         return None
     scaled = raw * float(fraction)
     c = abs(float(cap))
@@ -900,7 +1072,10 @@ def _historical_window_replay(dates: np.ndarray | None, returns: np.ndarray, wei
         if not np.any(mask):
             out[label] = None
             continue
-        port_ret = returns[mask] @ weights
+        # Tur-128 (BULGU-128-26, Gemini 3. tur): `returns` LOG getiridir (`propose` np.diff(log)). Basit getiri gibi
+        # (1+r) ile bileştirmek 100→50→100 turunu −%48, −%70'lik düşüşü −%120 (imkânsız) gösteriyordu. Önce varlık
+        # basit getirisine (expm1), sonra günlük dengelenen portföy getirisine çevrilir.
+        port_ret = np.expm1(returns[mask]) @ weights
         out[label] = {
             "total_return": float(np.prod(1.0 + port_ret) - 1.0),
             "worst_day": float(np.min(port_ret)),
@@ -924,14 +1099,23 @@ def _panel_dates(closes_panel: Any, symbols: list[str]) -> np.ndarray | None:
 
 
 def _mc_stress(mu: np.ndarray, sigma_diag: np.ndarray, weights: np.ndarray, seed: int,
-              horizon: int = 63, n_paths: int = 2000) -> dict[str, Any]:
+              horizon: int = 63, n_paths: int = 2000, ppy: float = _DEFAULT_PPY) -> dict[str, Any]:
     """MC stres: HER VARLIK bağımsız GBM (quant_math.mc_gbm_paths, spec §3.10 zorunlu
     kütüphane) ile simüle edilir — varlıklar-arası KORELASYON bu MC'de YAKALANMAZ (bilinen
-    sınırlama, `_historical_window_replay` bunu telafi eder). Deterministik (seed)."""
+    sınırlama, `_historical_window_replay` bunu telafi eder). Deterministik (seed).
+
+    `mu`/`sigma_diag` BAR BAŞINA log-getiri ortalaması ve oynaklığıdır (`propose`'un ölçtüğü birim).
+    Tur-128 (BULGU-128-27, Gemini 3. tur): `mc_gbm_paths` YILLIK parametre bekler (dt = 1/252); günlük değerler
+    doğrudan verilince oynaklık √252 = 15,9×, sürüklenme 252× küçülüyor → 63 günlük p5 kuyruğu −%0,9 (doğrusu
+    ≈ −%10). Yıllığa çevrilir: μ_yıl = (μ_log + σ²/2)·ppy (İtô — aritmetik sürüklenme), σ_yıl = σ·√ppy; ufuk
+    `horizon` BAR, mc_gbm_paths'in 1/252 adımına çevrilir."""
     n = len(weights)
     terminal = np.zeros(n_paths)
+    adim = max(1, int(round(horizon * 252.0 / ppy))) if ppy > 0 else horizon
     for i in range(n):
-        paths = quant_math.mc_gbm_paths(1.0, float(mu[i]), float(sigma_diag[i]), horizon, n_paths, seed + i)
+        mu_y = (float(mu[i]) + 0.5 * float(sigma_diag[i]) ** 2) * ppy
+        sig_y = float(sigma_diag[i]) * math.sqrt(ppy)
+        paths = quant_math.mc_gbm_paths(1.0, mu_y, sig_y, adim, n_paths, seed + i)
         if paths.size == 0 or paths.shape[1] < 2:
             continue
         asset_term = paths[:, -1] - 1.0
@@ -965,10 +1149,23 @@ def _turnover_cost(symbols: list[str], w: np.ndarray, prev_weights: dict[str, fl
                    bps: float) -> float:
     """Ciro cezası tahmini: sum(|w_yeni - w_önceki|)·bps·1e-4. `prev_weights` yok/bps<=0
     → 0.0 (ceza yok — geriye-uyum/opsiyonel). BPS'e göre DOĞRUSAL ölçeklenir (monoton)."""
-    if not prev_weights or bps <= 0.0:
+    # Tur-135 (BULGU-135-8M7): bps = NaN/inf ve önceki ağırlıkta None/NaN → NaN/inf maliyet ya da TypeError.
+    if not prev_weights or not math.isfinite(float(bps)) or bps <= 0.0:
         return 0.0
-    prev = np.array([float(prev_weights.get(s, 0.0)) for s in symbols])
+
+    def _sonlu(v: Any) -> float:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return 0.0
+        return f if math.isfinite(f) else 0.0
+
+    prev = np.array([_sonlu(prev_weights.get(s, 0.0)) for s in symbols])
     turnover = float(np.sum(np.abs(w - prev)))
+    # Tur-134 (BULGU-134-M3p, Gemini 6. denetim): evrenden ÇIKAN (tamamen kapatılan) pozisyonların satış cirosu
+    # sayılmıyordu → tam rotasyonda maliyet %50 eksik (0,0010 ↔ 0,0020).
+    evren = set(symbols)
+    turnover += sum(abs(_sonlu(v)) for k, v in prev_weights.items() if k not in evren)
     return turnover * bps * 1e-4
 
 
@@ -990,7 +1187,9 @@ def _normalize_panel(closes_panel: Any, symbols_req: list[str]) -> tuple[list[st
     cols = [s for s in symbols_req if s in df.columns]
     if not cols:
         return [], np.zeros((0, 0))
-    sub = df[cols].apply(pd.to_numeric, errors="coerce").dropna(how="any")
+    # Tur-134 (BULGU-134-M4p): +inf fiyat `dropna` ve `<= 0` denetiminden geçip log-getiriyi [+inf, −inf], μ'yü NaN
+    # yapıyor, `propose` sessizce diagonal_fallback + NaN Sharpe raporluyordu. Sonlu olmayan değer eksik sayılır.
+    sub = df[cols].apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna(how="any")
     if len(sub) < 3 or (sub <= 0).any().any():
         return [], np.zeros((0, 0))
     return cols, sub.to_numpy(dtype=float)
@@ -998,6 +1197,8 @@ def _normalize_panel(closes_panel: Any, symbols_req: list[str]) -> tuple[list[st
 
 def _summarize(symbols: list[str], w: np.ndarray, mu: np.ndarray, cov: np.ndarray,
               ppy: float = _DEFAULT_PPY) -> dict[str, Any]:
+    """`mu` bar başına ARİTMETİK beklenen getiridir. Yıllık getiri günlük dengelenen portföyün bileşik büyümesidir:
+    log büyüme = w·μ − ½wᵀΣw (Tur-203, BULGU-203-25; log ortalamayı toplamak çeşitlendirme kazancını atlıyordu)."""
     port_ret = float(w @ mu)
     port_var = float(w @ cov @ w)
     port_vol = math.sqrt(max(port_var, 0.0))
@@ -1007,8 +1208,7 @@ def _summarize(symbols: list[str], w: np.ndarray, mu: np.ndarray, cov: np.ndarra
         "expected_return_per_bar": port_ret,
         "vol_per_bar": port_vol,
         "sharpe_per_bar": sharpe,
-        # `propose` getirileri log fark; basit bileşik formül burada yanlış (Tur-78, R2-B2).
-        "expected_return_annualized": quant_math.annualize_return(port_ret, ppy, log=True),
+        "expected_return_annualized": quant_math.annualize_return(port_ret - 0.5 * max(port_var, 0.0), ppy, log=True),
         "vol_annualized": quant_math.annualize_vol(port_vol, ppy),
         "budget_constrained": True,
     }
@@ -1037,7 +1237,11 @@ def compare_methods(symbols: list[str], returns: np.ndarray, cov: np.ndarray, mu
     `market_weights` (Tur-79): Black-Litterman'ın π = δΣw_mkt önselini kuran ağırlıklar.
     **None = eski davranış** (ters-vol proxy) → çıktı BİT-DENK. Geçersiz/uyumsuz bir
     vektör sessizce proxy'ye DÜŞMEZ, `ValueError` verir: yanlış bir piyasa önselini
-    "piyasa dengesi" diye raporlamak, proxy kullanmaktan daha kötüdür."""
+    "piyasa dengesi" diye raporlamak, proxy kullanmaktan daha kötüdür.
+
+    `mu` LOG getiri ortalamasıdır (`returns` log fark). Kelly/maks-Sharpe/özet ARİTMETİK sürüklenme ister:
+    μ_arit = μ_log + ½σ² (Tur-203, BULGU-203-25; oynak ama pozitif getirili varlıkta Kelly'nin işareti dönüyordu)."""
+    mu = np.asarray(mu, dtype=float) + 0.5 * np.diag(np.asarray(cov, dtype=float))
     methods: dict[str, dict[str, Any]] = {}
     for name, fn in (
         ("min_var", lambda: min_variance_weights(cov, bounds, budget)),
@@ -1110,8 +1314,10 @@ def _append_jsonl(result: dict[str, Any]) -> None:
     deseni: düşük-frekanslı → oku+ekle+ATOMİK-tam-yeniden-yaz; OP-2 dersi)."""
     line = json.dumps(result, ensure_ascii=False, default=str)
     try:
-        with _LOCK:
-            PORTFOLIO_PROPOSALS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        from nihai.atomic_io import dosya_kilidi
+        PORTFOLIO_PROPOSALS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        # Tur-198 (R19): oku+ekle+yeniden-yaz süreçler arası kilidin altında (`nihai.defter_arsivi` aynı kilidi tutar).
+        with _LOCK, dosya_kilidi(PORTFOLIO_PROPOSALS_FILE, bekle=10.0):
             prev = (PORTFOLIO_PROPOSALS_FILE.read_text(encoding="utf-8")
                     if PORTFOLIO_PROPOSALS_FILE.exists() else "")
             atomic_write_text(PORTFOLIO_PROPOSALS_FILE, prev + line + "\n")
@@ -1123,7 +1329,8 @@ def _append_jsonl(result: dict[str, Any]) -> None:
 # Ana API
 # ---------------------------------------------------------------------------
 def propose(candidates: list[dict[str, Any]], closes_panel: Any,
-           constraints: dict[str, Any] | None = None, *, seed: int = 42) -> dict[str, Any]:
+           constraints: dict[str, Any] | None = None, *, seed: int = 42,
+           persist: bool = True) -> dict[str, Any]:
     """GÖLGE portföy önerisi üretir (spec §3.10). KARAR-DIŞI: execution/emir sistemine
     BAĞLANMAZ. `candidates`: [{'symbol':..., 'strategy':..., 'posterior':0..1 (ops),
     'conformal_interval':(lo,hi) (ops)}, ...]. `closes_panel`: pandas.DataFrame
@@ -1166,7 +1373,8 @@ def propose(candidates: list[dict[str, Any]], closes_panel: Any,
     if not candidates:
         result["notes"].append("candidates boş — öneri üretilemedi.")
         result["text"] = "Portföy önerisi üretilemedi: aday listesi boş.\n" + CLOSING
-        _append_jsonl(result)
+        if persist:
+            _append_jsonl(result)
         return result
 
     symbols_req: list[str] = []
@@ -1177,14 +1385,16 @@ def propose(candidates: list[dict[str, Any]], closes_panel: Any,
     if not symbols_req:
         result["notes"].append("candidates içinde geçerli 'symbol' alanı yok.")
         result["text"] = "Portföy önerisi üretilemedi: aday sembolleri okunamadı.\n" + CLOSING
-        _append_jsonl(result)
+        if persist:
+            _append_jsonl(result)
         return result
 
     symbols, prices = _normalize_panel(closes_panel, symbols_req)
     if len(symbols) < 2:
         result["notes"].append(f"panelde yeterli örtüşen-veri sembol sayısı yok (bulunan={len(symbols)}, en az 2 gerekir).")
         result["text"] = "Portföy önerisi üretilemedi: fiyat panelinde yeterli örtüşen veri yok.\n" + CLOSING
-        _append_jsonl(result)
+        if persist:
+            _append_jsonl(result)
         return result
     result["universe"] = symbols
 
@@ -1199,7 +1409,8 @@ def propose(candidates: list[dict[str, Any]], closes_panel: Any,
     if covariance_model not in ("ledoit_wolf", "rmt"):
         result["notes"].append("Bilinmeyen kovaryans modeli; ölçüm üretilmedi.")
         result["text"] = result["notes"][-1] + "\n" + CLOSING
-        _append_jsonl(result)
+        if persist:
+            _append_jsonl(result)
         return result
     rmt = quant_math.denoise_corr_mp(returns) if covariance_model == "rmt" else None
     cov = rmt["cov_denoised"] if rmt is not None else None
@@ -1207,7 +1418,8 @@ def propose(candidates: list[dict[str, Any]], closes_panel: Any,
     if covariance_model == "rmt" and cov is None:
         result["notes"].append("RMT ölçülemedi: T>N, en az 10 getiri ve pozitif sütun varyansları gerekir.")
         result["text"] = result["notes"][-1] + "\n" + CLOSING
-        _append_jsonl(result)
+        if persist:
+            _append_jsonl(result)
         return result
     if covariance_model == "ledoit_wolf":
         cov = quant_math.ledoit_wolf_cov(returns)
@@ -1239,6 +1451,10 @@ def propose(candidates: list[dict[str, Any]], closes_panel: Any,
     # kırpılır (net-directional cap burada devreye girer). Kutu kısıtı (lo/hi) HER
     # durumda `_project_capped_simplex` içinde önceliklidir (bkz. fonksiyon docstring'i).
     budget = _clip(net_cap, 0.0, 1.0) if not allow_short else _clip(1.0, -net_cap, net_cap)
+    lo_sum, hi_sum = float(np.sum(lo)), float(np.sum(hi))
+    if budget < lo_sum - 1e-9 or budget > hi_sum + 1e-9:
+        budget = _clip(budget, lo_sum, hi_sum)
+        result["notes"].append(f"hedef bütçe kutu sınırlarına kırpıldı ({budget:.3f}).")
     bounds = (lo, hi)
 
     # Tur-79 (§4.1): gerçek piyasa-kapitalizasyonu ağırlıkları ÇAĞIRANDAN gelir
@@ -1294,7 +1510,8 @@ def propose(candidates: list[dict[str, Any]], closes_panel: Any,
     lines.append(CLOSING)
     result["text"] = "\n".join(lines)
 
-    _append_jsonl(result)
+    if persist:
+        _append_jsonl(result)
     return result
 
 
@@ -1302,6 +1519,7 @@ def propose(candidates: list[dict[str, Any]], closes_panel: Any,
 # Tur-73: maks-çeşitlendirme · NCO · vol hedefleme · CDaR · CPPI · Bayes Kelly · L-VaR
 # (Madde 117 · 116 · 118 · 281 · 283 · 119 · 120). Hepsi KARAR-DIŞI; `propose` raporu.
 # ---------------------------------------------------------------------------
+@_kisit_guvenli
 def max_diversification_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] | None = None,
                                 budget: float = 1.0) -> np.ndarray | None:
     """Maksimum çeşitlendirme portföyü (Choueifaty & Coignard 2008): Çeşitlendirme Oranını
@@ -1316,24 +1534,103 @@ def max_diversification_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] 
     DÜŞÜK-KORELASYONLU varlığı da alır. SLSQP ile −DR minimize edilir (oran ölçek-değişmez
     olduğundan bütçe kısıtı çözümü daraltmaz, yine de projeksiyonla uygulanır).
     Geçersiz/NaN kovaryans, σ_i <= 0 → None."""
-    cov_arr = np.asarray(cov, dtype=float)
-    n = cov_arr.shape[0] if cov_arr.ndim == 2 else 0
-    if n < 1 or cov_arr.shape != (n, n) or not np.all(np.isfinite(cov_arr)):
+    cov_arr = _clean_cov(cov)
+    if cov_arr is None:
         return None
+    n = cov_arr.shape[0]
     std = np.sqrt(np.clip(np.diag(cov_arr), 0.0, None))
     if np.any(std <= 0.0):
         return None
     lo, hi = _resolve_bounds(bounds, n)
+    _dogrula_butce(lo, hi, budget)
+
+    # Tur-135 (BULGU-135-8Y8, Gemini 8. denetim): işaretli pay (w·σ) kısa-yalnız (budget < 0) portföyde negatiftir →
+    # −DR'yi küçültmek çeşitlendirmeyi EN AZA indiriyordu ([−0, −0, −1], DR 1,0). Pay bütçe yönüyle işaretlenir
+    # (budget ≥ 0'da özdeş).
+    yon = -1.0 if budget < 0 else 1.0
+    karma_kisa = budget == 0.0 or bool(np.any(lo < 0.0))
 
     def neg_dr(w: np.ndarray) -> float:
         var = float(w @ cov_arr @ w)
-        if var <= 1e-18:
+        if not math.isfinite(var) or var <= 1e-18:
             return 1e10
-        return -float(w @ std) / math.sqrt(var)
+        # Tur-157 (BULGU-157-K5) + Tur-159 (10Y-6): dolar-nötr VE kısa satışa açık pozitif bütçede (lo < 0)
+        # ölçü (`diversification_ratio`) |w|·σ kullandığından amaç da aynı |w|·σ'yı kullanır.
+        pay = float(np.abs(w) @ std) if karma_kisa else yon * float(w @ std)
+        if not math.isfinite(pay):
+            return 1e10
+        return -pay / math.sqrt(var)
 
     x0 = np.full(n, budget / n)
+    if budget == 0.0:
+        d = std - std.mean()
+        tavan = float(min(np.min(hi), -np.max(lo))) if np.all(np.isfinite(np.r_[lo, hi])) else 1.0
+        if float(np.max(np.abs(d))) > 0.0 and tavan > 0.0:
+            x0 = d / float(np.max(np.abs(d))) * 0.5 * tavan
+        elif float(np.max(np.abs(d))) > 0.0:
+            x0 = _project_capped_simplex(d / float(np.max(np.abs(d))) * 0.5, lo, hi, 0.0)
     cons = [{"type": "eq", "fun": lambda w: float(np.sum(w) - budget)}]
     b = list(zip(lo.tolist(), hi.tolist(), strict=True))
+    if budget == 0.0:
+        baslangiclar = [x0]
+        def _ekle_baslangic(v: np.ndarray) -> None:
+            mx = float(np.max(np.abs(v)))
+            if mx <= 0.0:
+                return
+            p = _project_capped_simplex(v / mx * 0.5, lo, hi, 0.0)
+            if float(np.linalg.norm(p)) > 1e-9:
+                baslangiclar.append(p)
+        try:
+            _kor = cov_arr / np.outer(std, std)
+            _ev, _evec = np.linalg.eigh(0.5 * (_kor + _kor.T))
+            for k_idx in range(min(n, 6)):
+                _vk = _evec[:, k_idx] / std
+                _ekle_baslangic(_vk)
+                _ekle_baslangic(-_vk)
+        except np.linalg.LinAlgError:
+            pass
+        if n >= 2:
+            _ekle_baslangic(np.array([1.0 if i % 2 == 0 else -1.0 for i in range(n)]))
+            _ekle_baslangic(np.array([-1.0 if i % 2 == 0 else 1.0 for i in range(n)]))
+            _ekle_baslangic(np.array([1.0 if i < n // 2 else -1.0 for i in range(n)]))
+            _ekle_baslangic(np.array([-1.0 if i < n // 2 else 1.0 for i in range(n)]))
+            if n <= 6:
+                for i in range(n):
+                    for j in range(i + 1, n):
+                        pair = np.zeros(n)
+                        pair[i], pair[j] = 1.0, -1.0
+                        _ekle_baslangic(pair)
+                        _ekle_baslangic(-pair)
+        adaylar = []
+        for _x in baslangiclar:
+            _r = minimize(neg_dr, _x, method="SLSQP", bounds=b, constraints=cons,
+                          options={"maxiter": 500, "ftol": 1e-14})
+            _w = _project_capped_simplex(np.asarray(_r.x, dtype=float) if _r.success else _x, lo, hi, 0.0)
+            adaylar.append((neg_dr(_w), _w))
+        return min(adaylar, key=lambda t: t[0])[1]
+    if karma_kisa:
+        # Pozitif/negatif bütçe + lo < 0: standart x0 = budget/n dışında kısa yönlü bir aday da dene.
+        aday_pos = [x0]
+        try:
+            _kor = cov_arr / np.outer(std, std)
+            _, _evec = np.linalg.eigh(0.5 * (_kor + _kor.T))
+            _v = _evec[:, 0] / std
+            if float(np.max(np.abs(_v))) > 0.0:
+                _v = _v / float(np.max(np.abs(_v))) * 0.5
+                aday_pos.append(_project_capped_simplex(_v, lo, hi, budget))
+                aday_pos.append(_project_capped_simplex(-_v, lo, hi, budget))
+        except np.linalg.LinAlgError:
+            pass
+        if n >= 2:
+            aday_pos.append(_project_capped_simplex(np.array([1.0 if i % 2 == 0 else -1.0 for i in range(n)]), lo, hi, budget))
+            aday_pos.append(_project_capped_simplex(np.array([-1.0 if i % 2 == 0 else 1.0 for i in range(n)]), lo, hi, budget))
+        sonuclar = []
+        for _x in aday_pos:
+            _r = minimize(neg_dr, _x, method="SLSQP", bounds=b, constraints=cons,
+                          options={"maxiter": 500, "ftol": 1e-14})
+            _w = _project_capped_simplex(np.asarray(_r.x, dtype=float) if _r.success else _x, lo, hi, budget)
+            sonuclar.append((neg_dr(_w), _w))
+        return min(sonuclar, key=lambda t: t[0])[1]
     res = minimize(neg_dr, x0, method="SLSQP", bounds=b, constraints=cons,
                    options={"maxiter": 500, "ftol": 1e-14})
     w_out = np.asarray(res.x, dtype=float) if res.success else x0
@@ -1342,16 +1639,26 @@ def max_diversification_weights(cov: Any, bounds: tuple[np.ndarray, np.ndarray] 
 
 def diversification_ratio(weights: Any, cov: Any) -> float | None:
     """Çeşitlendirme Oranı DR = (Σ |w_i| σ_i)/√(wᵀΣw). Geçersiz girdi / sıfır varyans → None."""
-    w = np.asarray(weights, dtype=float).reshape(-1)
-    cov_arr = np.asarray(cov, dtype=float)
-    if cov_arr.ndim != 2 or cov_arr.shape != (w.size, w.size):
+    try:
+        w = np.asarray(weights, dtype=float).reshape(-1)
+        cov_arr = np.asarray(cov, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if cov_arr.ndim != 2 or cov_arr.shape != (w.size, w.size) or w.size < 1:
         return None
     if not (np.all(np.isfinite(w)) and np.all(np.isfinite(cov_arr))):
         return None
-    var = float(w @ cov_arr @ w)
-    if var <= 0.0:
+    w_scale = float(np.max(np.abs(w)))
+    if not math.isfinite(w_scale) or w_scale <= 0.0:
         return None
-    return float(np.abs(w) @ np.sqrt(np.clip(np.diag(cov_arr), 0.0, None)) / math.sqrt(var))
+    ws = w / w_scale
+    c_scale = max(1.0, float(np.max(np.abs(cov_arr))))
+    cs = cov_arr / c_scale
+    var = float(ws @ cs @ ws)
+    if not math.isfinite(var) or var <= 0.0:
+        return None
+    ans = float(np.abs(ws) @ np.sqrt(np.clip(np.diag(cs), 0.0, None)) / math.sqrt(var))
+    return ans if math.isfinite(ans) else None
 
 
 def _corr_clusters(cov: np.ndarray, n_clusters: int | None) -> np.ndarray:
@@ -1366,6 +1673,7 @@ def _corr_clusters(cov: np.ndarray, n_clusters: int | None) -> np.ndarray:
     return np.asarray(fcluster(link, t=k, criterion="maxclust"), dtype=int)
 
 
+@_kisit_guvenli
 def nco_weights(cov: Any, n_clusters: int | None = None,
                 bounds: tuple[np.ndarray, np.ndarray] | None = None,
                 budget: float = 1.0) -> np.ndarray | None:
@@ -1387,11 +1695,12 @@ def nco_weights(cov: Any, n_clusters: int | None = None,
     if n < 1 or cov_arr.shape != (n, n) or not np.all(np.isfinite(cov_arr)):
         return None
     lo, hi = _resolve_bounds(bounds, n)
+    _dogrula_butce(lo, hi, budget)
     if n <= 2:
         w_flat = min_variance_weights(cov_arr, budget=1.0)
         if w_flat is None:
             return None
-        return _project_capped_simplex(w_flat, lo, hi, budget)
+        return _project_capped_simplex(budget * np.asarray(w_flat, dtype=float), lo, hi, budget)   # Tur-128
     etiket = _corr_clusters(cov_arr, n_clusters)
     ic_agirlik = np.zeros(n)
     kume_vekt: list[np.ndarray] = []
@@ -1410,7 +1719,7 @@ def nco_weights(cov: Any, n_clusters: int | None = None,
     if w_arasi is None:
         return None
     w_out = k_mat @ np.asarray(w_arasi, dtype=float)
-    return _project_capped_simplex(w_out, lo, hi, budget)
+    return _project_capped_simplex(budget * w_out, lo, hi, budget)     # Tur-128 (BULGU-128-28): önce ölçekle
 
 
 def vol_target_scale(weights: Any, cov: Any, target_vol: float = 0.10,
@@ -1427,22 +1736,42 @@ def vol_target_scale(weights: Any, cov: Any, target_vol: float = 0.10,
 
     Dönüş: {'sigma_port','sigma_hedef','olcek','nakit_orani','w_olcekli','max_leverage'}.
     Geçersiz kovaryans / target_vol <= 0 / ppy <= 0 / sigma_port = 0 → None."""
-    w = np.asarray(weights, dtype=float).reshape(-1)
-    cov_arr = np.asarray(cov, dtype=float)
-    if cov_arr.ndim != 2 or cov_arr.shape != (w.size, w.size) or target_vol <= 0.0 or ppy <= 0.0:
+    if (isinstance(target_vol, bool) or isinstance(ppy, bool)
+            or isinstance(max_leverage, bool)):
+        return None
+    try:
+        w = np.asarray(weights, dtype=float).reshape(-1)
+        cov_arr = np.asarray(cov, dtype=float)
+        tv = float(target_vol)
+        pf_y = float(ppy)
+        ml = float(max_leverage)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # Tur-134 (BULGU-134-M8p): `max_leverage = −1` ölçeği −1 yapıp portföyü TERSİNE çeviriyordu; `target_vol = NaN`
+    # NaN sözlük döndürüyordu. Hedef ve kaldıraç sonlu-pozitif olmalı.
+    if (cov_arr.ndim != 2 or cov_arr.shape != (w.size, w.size) or w.size < 1
+            or not math.isfinite(tv) or tv <= 0.0
+            or not math.isfinite(pf_y) or pf_y <= 0.0
+            or not math.isfinite(ml) or ml <= 0.0):
         return None
     if not (np.all(np.isfinite(w)) and np.all(np.isfinite(cov_arr))):
         return None
     var = float(w @ cov_arr @ w)
-    if var <= 0.0:
+    if not math.isfinite(var) or var <= 0.0:
         return None
-    sigma = math.sqrt(var) * math.sqrt(ppy)
-    olcek = min(target_vol / sigma, float(max_leverage))
-    return {"sigma_port": sigma, "sigma_hedef": float(target_vol), "olcek": float(olcek),
-            "nakit_orani": float(max(0.0, 1.0 - olcek)), "w_olcekli": w * olcek,
-            "max_leverage": float(max_leverage)}
+    sigma = math.sqrt(var) * math.sqrt(pf_y)
+    if not math.isfinite(sigma) or sigma <= 0.0:
+        return None
+    olcek = min(tv / sigma, ml)
+    w_olcekli = w * olcek
+    if not (math.isfinite(olcek) and np.all(np.isfinite(w_olcekli))):
+        return None
+    return {"sigma_port": sigma, "sigma_hedef": tv, "olcek": float(olcek),
+            "nakit_orani": float(max(0.0, 1.0 - olcek)), "w_olcekli": w_olcekli,
+            "max_leverage": ml}
 
 
+@_kisit_guvenli
 def cdar_lp_weights(returns: Any, alpha: float = _DEFAULT_CVAR_ALPHA,
                     bounds: tuple[np.ndarray, np.ndarray] | None = None,
                     budget: float = 1.0) -> np.ndarray | None:
@@ -1473,6 +1802,7 @@ def cdar_lp_weights(returns: Any, alpha: float = _DEFAULT_CVAR_ALPHA,
         return None
     t_n, n_assets = r.shape
     lo, hi = _resolve_bounds(bounds, n_assets)
+    _dogrula_butce(lo, hi, budget)
     r_cum = np.cumsum(r, axis=0)                       # T x N
     i_w, i_z = 0, n_assets                             # w(N), zeta
     i_u, i_m = n_assets + 1, n_assets + 1 + t_n        # u(T), M(T)
@@ -1505,10 +1835,13 @@ def cdar_lp_weights(returns: Any, alpha: float = _DEFAULT_CVAR_ALPHA,
     b_ub = np.zeros(a_ub.shape[0])
     a_eq = np.zeros((1, nvar))
     a_eq[0, i_w:i_w + n_assets] = 1.0
+    # Tur-128 (BULGU-128-29, Gemini 3. tur): koşan tepe başlangıç servetinden (x₀ = 0) başlar → M_t ≥ 0 (Chekhlov-
+    # Uryasev-Zabarankin). Sınırsız M_t ilk gün −%50 çöken varlığın kaybını "tepe" sayıp silip ona %100 ağırlık
+    # veriyordu.
     bnds = (list(zip(lo.tolist(), hi.tolist(), strict=True)) + [(None, None)]
-            + [(0.0, None)] * t_n + [(None, None)] * t_n)
+            + [(0.0, None)] * t_n + [(0.0, None)] * t_n)
     try:
-        res = linprog(c, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=np.array([budget]),
+        res = linprog(c, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=np.array([min(float(budget), float(np.sum(hi)))]),  # Tur-160
                       bounds=bnds, method="highs")
     except ValueError as e:
         logger.debug(f"[ai.portfolio] cdar_lp linprog hata: {e}")
@@ -1530,11 +1863,13 @@ def cdar(returns: Any, weights: Any, alpha: float = _DEFAULT_CVAR_ALPHA) -> dict
     if not (np.all(np.isfinite(r)) and np.all(np.isfinite(w))) or not (0.0 < alpha < 1.0):
         return None
     x = np.cumsum(r @ w)
-    dd = np.maximum.accumulate(x) - x
+    # Tur-128 (BULGU-128-29): tepe x₀ = 0'dan başlar (LP ile aynı). CDaR, CVaR ile AYNI kesirli kuyruk ağırlığıyla
+    # (Rockafellar-Uryasev; `_cvar_tail_weights`): eskiden `dd >= kuantil` ortalaması, tepede çok sık görülen dd = 0
+    # bağlarında kuyruğu sıfırlarla sulandırıyordu (0,0033 yerine 0,00017).
+    dd = np.maximum(np.maximum.accumulate(x), 0.0) - x
     dar = float(np.quantile(dd, 1.0 - alpha))
-    kuyruk = dd[dd >= dar]
-    return {"cdar": float(kuyruk.mean()) if kuyruk.size else dar, "dar": dar,
-            "max_dd": float(dd.max()), "n": int(dd.size)}
+    cdar_v = float(_cvar_tail_weights(dd, alpha) @ dd)
+    return {"cdar": cdar_v, "dar": dar, "max_dd": float(dd.max()), "n": int(dd.size)}
 
 
 def cppi_allocation(equity: float, floor_pct: float = 0.90, multiplier: float = 3.0,
@@ -1624,22 +1959,36 @@ def bayesian_kelly(wins: int, losses: int, payoff_ratio: float = 1.0,
     `fraction` her iki kesri de ölçekler (kesirli Kelly). Kelly'ler `quant_math.kelly_binary`
     ile hesaplanır (tek kaynak) ve negatif kenar 0.0'a kırpılır.
     Negatif sayım / payoff_ratio <= 0 / quantile (0,0.5) dışında / prior <= 0 → None."""
-    if wins < 0 or losses < 0 or payoff_ratio <= 0.0 or prior_a <= 0.0 or prior_b <= 0.0:
+    # Tur-161 (11Y-5): wins/losses dahil tüm sayısal girdiler sonluluk denetimine alınır (NaN/inf ValueError/OverflowError vermez).
+    try:
+        wf, lf, prf, paf, pbf, qf, ff = (
+            float(x) for x in (wins, losses, payoff_ratio, prior_a, prior_b, quantile, fraction)
+        )
+    except (TypeError, ValueError):
         return None
-    if not (0.0 < quantile < 0.5) or not math.isfinite(fraction):
+    if not all(math.isfinite(x) for x in (wf, lf, prf, paf, pbf, qf, ff)):
         return None
-    a = prior_a + float(wins)
-    b = prior_b + float(losses)
+    if wf < 0.0 or lf < 0.0 or prf <= 0.0 or paf <= 0.0 or pbf <= 0.0 or ff < 0.0:
+        return None
+    if not (0.0 < qf < 0.5):
+        return None
+    a = paf + wf
+    b = pbf + lf
+    n_tot = wf + lf
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(a + b) and math.isfinite(n_tot)):
+        return None
     p_mean = a / (a + b)
-    p_lo = _beta_ppf(quantile, a, b)
-    f_bayes = max(0.0, quant_math.kelly_binary(p_mean, payoff_ratio) or 0.0)
-    f_robust = max(0.0, quant_math.kelly_binary(p_lo, payoff_ratio) or 0.0)
-    n = int(wins + losses)
-    f_naive = max(0.0, quant_math.kelly_binary(wins / n, payoff_ratio) or 0.0) if n > 0 else 0.0
-    return {"p_mean": float(p_mean), "p_lo": float(p_lo), "f_bayes": float(f_bayes * fraction),
-            "f_robust": float(f_robust * fraction), "f_naive": float(f_naive * fraction),
+    p_lo = _beta_ppf(qf, a, b)
+    if not (math.isfinite(p_mean) and math.isfinite(p_lo)):
+        return None
+    f_bayes = max(0.0, quant_math.kelly_binary(p_mean, prf) or 0.0)
+    f_robust = max(0.0, quant_math.kelly_binary(p_lo, prf) or 0.0)
+    n = int(n_tot)
+    f_naive = max(0.0, quant_math.kelly_binary(wf / n, prf) or 0.0) if n > 0 else 0.0
+    return {"p_mean": float(p_mean), "p_lo": float(p_lo), "f_bayes": float(f_bayes * ff),
+            "f_robust": float(f_robust * ff), "f_naive": float(f_naive * ff),
             "n": n, "posterior_a": float(a), "posterior_b": float(b),
-            "kesinti": float((f_bayes - f_robust) * fraction)}
+            "kesinti": float((f_bayes - f_robust) * ff)}
 
 
 def liquidity_adjusted_var(position_value: float, adv_value: float, daily_vol: float,
@@ -1663,23 +2012,30 @@ def liquidity_adjusted_var(position_value: float, adv_value: float, daily_vol: f
     likidite açısından önemsizdir, büyükse "VaR sayısı riskin bir kısmını saklıyor" demektir.
     Bu bir limit/kapı DEĞİL, bir görünürlük ölçütüdür.
     Negatif/sıfır girdi, alpha (0,0.5) dışında, participation (0,1] dışında → None."""
-    vals = (position_value, adv_value, daily_vol, spread_bps, impact_coef)
-    if not all(math.isfinite(float(v)) for v in vals):
+    try:
+        vals = tuple(float(v) for v in (position_value, adv_value, daily_vol, spread_bps, alpha, participation, impact_coef))
+    except (TypeError, ValueError):
         return None
-    if position_value <= 0.0 or adv_value <= 0.0 or daily_vol <= 0.0:
+    if not all(math.isfinite(v) for v in vals):
         return None
-    if spread_bps < 0.0 or impact_coef < 0.0 or not (0.0 < alpha < 0.5):
+    pos_v, adv_v, vol_v, spr_v, alp_v, part_v, imp_v = vals
+    if pos_v <= 0.0 or adv_v <= 0.0 or vol_v <= 0.0:
         return None
-    if not (0.0 < participation <= 1.0):
+    if spr_v < 0.0 or imp_v < 0.0 or not (0.0 < alp_v < 0.5):
         return None
-    z = abs(quant_math._norm_ppf(alpha))
-    ufuk = max(1.0, float(position_value) / (participation * float(adv_value)))
-    var_1g = float(position_value) * z * float(daily_vol)
+    if not (0.0 < part_v <= 1.0):
+        return None
+    z = abs(quant_math._norm_ppf(alp_v))
+    ufuk = max(1.0, pos_v / (part_v * adv_v))
+    var_1g = pos_v * z * vol_v
     var_ufuk = var_1g * math.sqrt(ufuk)
-    makas = float(position_value) * (float(spread_bps) / 10_000.0) / 2.0
-    etki = (float(position_value) * float(impact_coef) * float(daily_vol)
-            * math.sqrt(float(position_value) / float(adv_value)))
+    makas = pos_v * (spr_v / 10_000.0) / 2.0
+    etki = pos_v * imp_v * vol_v * math.sqrt(pos_v / adv_v)
     l_var = var_ufuk + makas + etki
+    carpan = (l_var / var_1g) if var_1g > 0.0 else None
+    if (not all(math.isfinite(v) for v in (l_var, var_1g, var_ufuk, makas, etki, ufuk, z))
+            or carpan is None or not math.isfinite(carpan)):
+        return None  # Tur-161 (11Y-5): dev pozisyonda inf sızdırmaz
     return {"l_var": l_var, "var_1gun": var_1g, "var_ufuk": var_ufuk,
             "makas_maliyeti": makas, "etki_maliyeti": etki, "ufuk_gun": ufuk,
-            "carpan": l_var / var_1g if var_1g > 0 else None, "z": float(z)}
+            "carpan": carpan, "z": float(z)}

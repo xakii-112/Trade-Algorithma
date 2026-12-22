@@ -13,6 +13,7 @@ LOG_DIR ve DATA_DIR test sürecinde geçici dizine yönlendirilir — nihai.conf
 env'i import anında okur; kök conftest her nihai importundan önce koşar."""
 import atexit
 import os
+import re
 import shutil
 import socket
 import sys
@@ -27,11 +28,14 @@ os.environ.setdefault("NIHAI_LOG_DIR", str(_tmp / "logs"))
 os.environ.setdefault("NIHAI_DATA_DIR", str(_tmp / "data"))
 # Tur-97: testlerin VARSAYILAN stratejisi operatörün `.env`'ini izlememeli. `load_dotenv()` var olan env'i
 # ezmez; `.env` canlıda `quant_trend`e geçince stratejisiz `generate_signal` çağıran testler 1h veride
-# `QUANT_GUNLUK_BAR_GEREKLI` aldı. Kod varsayılanıyla (config.py) aynı değer sabitlenir.
+# `QUANT_GUNLUK_BAR_GEREKLI` aldı. Testler 1h TA stratejisine sabitlenir (kod varsayılanı 2026-12-16'dan beri
+# canlıyla aynı: quant_trend; bu pin ondan bağımsızdır).
 os.environ["ACTIVE_STRATEGY"] = "event_breakout"
 # Tur-102: gölge kasalar tahmin servisinin bar yolunda koşar (model çağrıları + disk). Tahmin servisini
 # süren testler onları yan etki olarak tetiklemesin; kasa testleri kipi kendisi açar.
 os.environ["GOLGE_KASA"] = "off"
+# Tur-195 (R1): testler masaüstüne Windows bildirimi düşürmesin; yerel kanal testleri kipi kendisi açar.
+os.environ["YEREL_BILDIRIM"] = "off"
 
 
 @atexit.register
@@ -56,7 +60,7 @@ if str(ROOT) not in sys.path:
 # çıkmaya devam ediyordu. Kanıt: `test_main_llm_falls_back_deterministic` docstring'i
 # "ağ çağrısı YOK" dediği hâlde her tam koşuda generativelanguage.googleapis.com'a
 # GERÇEK bir Gemini isteği atıyordu (12,9 sn + ücretsiz kotadan 1 istek). O kota
-# 2026-07-13'te FAZ AI-1 ölçümünü zaten bloke etmişti (OPTIMIZASYON_LOG Ek Tur 11).
+# 2026-07-13'te FAZ AI-1 ölçümünü zaten bloke etmişti (docs/arsiv/OPTIMIZASYON_LOG.md Ek Tur 11).
 #
 # Guard iki katmanlı, çünkü tek başına engellemek YETMEZ: üretim kodu LLM hatasını
 # bilerek yutar (router.complete sözleşmesi) → engellenen çağrı testi yeşil bırakır,
@@ -155,6 +159,77 @@ if _curl_requests is not None:                   # pragma: no cover - ortam bağ
 def pytest_configure(config):
     config.addinivalue_line(
         "markers", "allow_network: bu test DIŞ ağa çıkabilir (ağ guard'ı devre dışı)")
+    config.addinivalue_line(
+        "markers", "arastirma: yalnız kapanmış/elle koşulan araştırma kodunu sınar (varsayılan pakette YOK)")
+
+
+# --------------------------------------------------------------------------- araştırma testleri (2026-12-16)
+# `pyproject` addopts `-m "not arastirma"` ile varsayılan paketten çıkarılır; hepsi için:
+#   pytest -m arastirma                      (yalnız araştırma testleri)
+#   pytest -m "arastirma or not arastirma"   (tam paket)
+# Ölçüt KODDAN türetilir (elle liste yok): test dosyası `nihai`yi HİÇ import etmiyor, `research` modülü
+# import ediyor ve bunların HİÇBİRİ operasyonel değil. Operasyonel = kök .ps1 betiklerinin (gece görevi,
+# zamanlanmış görevler) `-m research.X` ile koştuğu ya da `nihai/` kodunun import ettiği modüller + bunların
+# `research` içindeki geçişli bağımlılıkları. Laboratuvar panosunun alt süreçle başlattığı araçlar elle
+# koşulan araştırmadır, operasyonel sayılmaz.
+_IMPORT_RE = re.compile(r"^[ \t]*(?:from[ \t]+(research(?:\.\w+)*)[ \t]+import[ \t]+(\([\w\s,]+\)|[\w ,]+)"
+                        r"|import[ \t]+(research(?:\.\w+)*))",
+                        re.MULTILINE)
+_KOK = Path(__file__).resolve().parent
+_operasyonel_onbellek: set[str] | None = None
+
+
+def _research_importlari(metin: str) -> set[str]:
+    out: set[str] = set()
+    for m in _IMPORT_RE.finditer(metin):
+        if m.group(3):
+            out.add(m.group(3))
+            continue
+        out.add(m.group(1))
+        if m.group(1) == "research":
+            out |= {f"research.{a.split()[0]}" for a in m.group(2).strip("()").split(",") if a.strip()}
+    return {o if o == "research" else ".".join(o.split(".")[:2]) for o in out}
+
+
+def _operasyonel_research() -> set[str]:
+    global _operasyonel_onbellek
+    if _operasyonel_onbellek is not None:
+        return _operasyonel_onbellek
+    tohum: set[str] = set()
+    for ps in _KOK.glob("*.ps1"):
+        tohum |= {"research." + m for m in re.findall(r"research\.(\w+)", ps.read_text("utf-8", "replace"))}
+    for py in (_KOK / "nihai").rglob("*.py"):
+        tohum |= _research_importlari(py.read_text("utf-8", "replace"))
+    kume, sira = set(), list(tohum)
+    while sira:
+        mod = sira.pop()
+        if mod in kume or mod == "research":
+            continue
+        kume.add(mod)
+        yol = _KOK / Path(*mod.split("."))
+        for aday in (yol.with_suffix(".py"), yol / "__init__.py", *(yol.glob("*.py") if yol.is_dir() else [])):
+            if aday.is_file():
+                sira.extend(_research_importlari(aday.read_text("utf-8", "replace")) - kume)
+    _operasyonel_onbellek = kume
+    return kume
+
+
+def _arastirma_testi_mi(yol: Path) -> bool:
+    metin = yol.read_text("utf-8", "replace")
+    if re.search(r"^\s*(?:from|import)\s+nihai\b", metin, re.MULTILINE):
+        return False
+    rmod = _research_importlari(metin) - {"research"}
+    return bool(rmod) and not (rmod & _operasyonel_research())
+
+
+def pytest_collection_modifyitems(config, items):
+    karar: dict[Path, bool] = {}
+    for item in items:
+        yol = Path(str(item.fspath))
+        if yol not in karar:
+            karar[yol] = _arastirma_testi_mi(yol)
+        if karar[yol]:
+            item.add_marker(pytest.mark.arastirma)
 
 
 @pytest.fixture(autouse=True)

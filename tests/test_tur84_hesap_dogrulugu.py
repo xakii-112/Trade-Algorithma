@@ -128,7 +128,8 @@ def test_ufuk_kurali_kaynakta():
 
 # ======================================== 2. defter: yayın ölçeği `atr_pct` (BULGU-84-2)
 def test_atr_pct_kolonu_sona_eklendi():
-    assert pt.FIELDS[-1] == "atr_pct"
+    # Tur-198 (N4): ardından yalnız SONRADAN eklenen sütunlar gelir (`cozum_kaynagi`); atr_pct'nin önündeki sıra değişmez.
+    assert pt.FIELDS[pt.FIELDS.index("atr_pct") + 1:] == ["cozum_kaynagi"]
     assert pt.FIELDS.index("atr_pct") > pt.FIELDS.index("conf_live")   # araya değil SONA
 
 
@@ -250,7 +251,10 @@ def _servis(monkeypatch, *, bant=None, e20=100.0, e50=100.0, day_open=98.0):
                           rr_ratio=0.0, quality_score=0.0, metadata={}, reasons=[])
     svc._sig_cache["AAPL"] = {"ts": str(df.index[-1]), "sig": sig, "last_close": 99.5,
                               "e20": e20, "e50": e50, "r": 50.0, "a": 0.5,
-                              "adx_v": 20.0, "htf_dir": 0, "day_open": day_open}
+                              "adx_v": 20.0, "htf_dir": 0, "day_open": day_open,
+                              # Tur-131 (BULGU-131-M7): seans açıkken önbellek isabeti, girdinin gölge kasa adımından
+                              # geçtiğini ister (aksi hâlde yeniden hesaplanır). Fikstür seans-açık bir girdiyi temsil eder.
+                              "_golge_islendi": True}
     return svc
 
 

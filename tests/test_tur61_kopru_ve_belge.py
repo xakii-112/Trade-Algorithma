@@ -240,6 +240,9 @@ def test_deadman_PROJE_KAPALIYKEN_alarm_vermez(monkeypatch, tmp_path):
 
     from nihai.notifier import deadman as DM
     monkeypatch.setattr(DM, "_market_open", lambda: True)
+    # Tur-131: seans-açılış kırpması (Tur-130 BULGU-130-23) GERÇEK saati okur; seans öncesi koşuda 0 dk verip
+    # bayat dosyayı gizliyordu (duvar saatine bağlı test). Açık seans varsayımıyla tutarlı: kırpma yok.
+    monkeypatch.setattr(DM, "_seans_acilisindan_dk", lambda: None)
     veri, loglar = tmp_path / "data", tmp_path / "logs"
     veri.mkdir(); loglar.mkdir()
     bayat = veri / "predictions_log.csv"

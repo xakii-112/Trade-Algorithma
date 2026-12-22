@@ -17,6 +17,7 @@ KARAR-DIŞI: hiçbir çıktı sinyal/eşik/META_GATE'e bağlanmaz; "kenar" ima e
 from __future__ import annotations
 
 import csv
+import math
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,7 +48,7 @@ def _f(x: object) -> float | None:
         v = float(x)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
-    return v if v == v else None
+    return v if math.isfinite(v) else None    # Tur-130 (BULGU-130-38): inf → _i() OverflowError
 
 
 def _i(x: object) -> int | None:
@@ -127,6 +128,9 @@ def _pred_stats(path: Path, tail_n: int) -> dict:
         return {"pred_total": None, "pred_pending_recent": None, "pred_overdue_recent": None, "pred_tail_n": tail_n}
     header = _read_header(path)
     total = _count_data_lines(path)
+    if total is not None:                     # Tur-198: arşive taşınan aylar da "toplam"dadır (digest farkı sahte düşmesin)
+        from nihai.defter_arsivi import arsiv_satir_sayisi
+        total += arsiv_satir_sayisi(path)
     idx = header.index("resolved_at") if "resolved_at" in header else None
     ib, ih, ii = (header.index(k) if k in header else -1 for k in ("bar_ts", "horizon_bars", "interval"))
     pend: int | None = None
@@ -160,11 +164,35 @@ def _rows_today(path: Path, esik: str) -> int | None:
     if not path.exists():
         return None
     try:
+        # Tur-130 (BULGU-130-38): satırlar karışık damgalı (yerel saat dilimsiz + UTC '+00:00'); ham METİN kıyası
+        # UTC+3'te seans başlangıcından sonraki 3 saatlik UTC satırlarını atlıyordu. Damgası saat dilimli satır yerel
+        # duvar saatine çevrilip kıyaslanır; çözülemeyen satır eski metin kuralına düşer.
+        try:
+            esik_dt = datetime.fromisoformat(esik)
+        except ValueError:
+            esik_dt = None
+        # Tur-200 (17Y-12): saat dilimli eşik (ör. '…+03:00') saat dilimsiz satır damgasıyla kıyaslanınca TypeError
+        # (naive ↔ aware) yukarı çıkıp sayımı düşürüyordu → eşik de yerel duvar saatine indirilir.
+        if esik_dt is not None and esik_dt.tzinfo is not None:
+            esik_dt = esik_dt.astimezone().replace(tzinfo=None)
         cnt = 0
         with path.open(encoding="utf-8") as f:
             for i, line in enumerate(f):
                 if i == 0:
                     continue  # başlık
+                ilk = line.split(",", 1)[0].strip()
+                # Tur-200 (17Y-12): yalnız '+' ve 'Z' aranıyordu → ABD ET damgaları ('-05:00'/'-04:00') ve küçük 'z'
+                # metin kuralına düşüp yerel saat sanılıyordu (UTC+3'te 7-8 saat kayma). Tarih kısmındaki '-'ler
+                # [10:] ile dışarıda kalır.
+                if esik_dt is not None and ("+" in ilk[10:] or "-" in ilk[10:] or ilk.endswith(("Z", "z"))):
+                    try:
+                        ham = ilk[:-1] + "+00:00" if ilk.endswith(("Z", "z")) else ilk
+                        t = datetime.fromisoformat(ham).astimezone().replace(tzinfo=None)
+                        if t >= esik_dt:
+                            cnt += 1
+                        continue
+                    except ValueError:
+                        pass
                 if line[:len(esik)] >= esik:
                     cnt += 1
         return cnt
@@ -196,7 +224,19 @@ def gather_facts(now: datetime | None = None) -> dict:
         "pred_tail_n": pred["pred_tail_n"],
         "live_features_today": _rows_today(FEATS_LOG, esik),
         "live_features_day": esik[:10],
+        "proje_kapali": _proje_kapali(),
     }
+
+
+def _proje_kapali() -> bool:
+    """Operatör projeyi bilerek kapattı mı (`logs/project.stopped`)? Tur-110 (BULGU-110-3): deadman ve watchdog'lar
+    bayrağı biliyordu, günlük özet bilmiyordu → proje 15 Eki'den beri kapalıyken her gece "kayıt servisi durmuş
+    olabilir" diye arıza dili kullanıyordu. Tek kaynak `deadman._proje_kapali`."""
+    try:
+        from nihai.notifier.deadman import _proje_kapali as _pk
+        return bool(_pk())
+    except Exception:  # noqa: BLE001 — özet çökmez
+        return False
 
 
 def digest_of(facts: dict) -> dict:
@@ -265,11 +305,17 @@ def _dikkat_lines(facts: dict, prev: dict | None, now: datetime) -> list[str]:
     warns: list[str] = []
     run_at = facts.get("history_last_run_at")
     if run_at:
+        # Tur-130 (BULGU-130-38): `now` saat dilimsiz yerel, `run_at` '+00:00'lı ise çıkarma TypeError atıyor ve
+        # yalnız ValueError yakalandığı için `reasoner`/`brain.daily_brief` çöküyordu. İkisi de saat dilimli yapılır
+        # (saat dilimsiz = makinenin yerel saati).
         try:
-            gap = (now - datetime.fromisoformat(str(run_at))).total_seconds() / 3600.0
+            t_run = datetime.fromisoformat(str(run_at))
+            t_run = t_run if t_run.tzinfo else t_run.astimezone()
+            t_now = now if now.tzinfo else now.astimezone()
+            gap = (t_now - t_run).total_seconds() / 3600.0
             if gap > HISTORY_GAP_HOURS:
                 warns.append(f"forward geçmişinde ~{gap:.0f}s boşluk (son koşu {run_at}).")
-        except ValueError:
+        except (ValueError, TypeError, OverflowError):
             pass
     # Tur-106 (BULGU-106-18): eskiden "bekleyen dünkünden fazla mı?" soruluyordu; her koşuda kapanış kuyruğu (son
     # 4 dk × ~30 sembol, ertesi seansı bekler) yapısal olarak ~90-120 satır → 60 koşunun 10'unda yanlış alarm.
@@ -282,7 +328,11 @@ def _dikkat_lines(facts: dict, prev: dict | None, now: datetime) -> list[str]:
     # yedeğinde uyarıyı tümden susturuyordu. Sayım artık AÇILMIŞ son seansa ait (`gather_facts`) → 0 her zaman anlamlı.
     # Seansı bilinmeyen sayım (anahtar yok) alarm üretmez.
     if facts.get("live_features_today") == 0 and facts.get("live_features_day"):
-        warns.append(f"{seans_etiketi(facts, ek='ta')} canlı özellik logu artmadı (kayıt servisi durmuş olabilir).")
+        if facts.get("proje_kapali"):
+            warns.append(f"{seans_etiketi(facts, ek='ta')} canlı kayıt yok — proje operatörce KAPATILDI "
+                         "(logs/project.stopped); beklenen durum, arıza değil.")
+        else:
+            warns.append(f"{seans_etiketi(facts, ek='ta')} canlı özellik logu artmadı (kayıt servisi durmuş olabilir).")
     if not warns:
         return ["Dikkat: belirgin uyarı yok."]
     return ["Dikkat: " + w for w in warns]

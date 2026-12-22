@@ -34,17 +34,20 @@ Adaylar ve neden ELENDİLER:
 
 EQUITY TABANI VARSAYIMI
 ------------------------
-`nlv_after` TÜM kapanan işlemlerde sayısal/doluysa equity işaretleri DOĞRUDAN ondan alınır
-(kaynağın kendi sermaye muhasebesi — compounding, komisyon, slipaj zaten içinde). Herhangi
+`nlv_after` TÜM kapanan işlemlerde sayısal/doluysa özkaynak tabanı ve işlem DIŞI sıçramalar (durum sıfırlama, elle
+düzeltme) ondan okunur; günün getirisi = o günün ΣK/Z ÷ gün başı özkaynak (Tur-202, `_gunluk_ozkaynak`). Herhangi
 BİR satırda `nlv_after` eksik/bozuksa (eski şema, kısmi/bozuk yazım) TÜM seri karışık
 kaynaktan süreksizlik taşımasın diye `nihai.config.INITIAL_EQUITY` (env `INITIAL_EQUITY`,
 varsayılan $25000 — repo'daki TEK sabit sermaye varsayımı, web_dashboard/state.py da aynısını
 kullanır) tabanından `realized_pnl` kümülatif toplamıyla YENİDEN kurulur — ya hep ya hiç.
 
-GÜNLÜK SERİ: birden çok işlem aynı takvim gününde kapanabilir; her gün için GÜN SONU (o
-günün en son kapanışı) equity işareti alınır ve pct_change ile yüzde getiriye çevrilir.
-İşlem kapanmayan günler seride YOKTUR (yapay 0-getirili satır eklenmez — quantstats seyrek
-tarih indeksiyle çalışabilir; dürüst boşluk, sahte doluluktan iyidir).
+GÜNLÜK SERİ: birden çok işlem aynı takvim gününde kapanabilir; günün K/Z'leri toplanır. "Günün son `nlv_after`ı"
+KULLANILMAZ: `exit_time` BAR zamanıdır, `nlv_after` ise YAZIM anının özkaynağıdır (eşit damga, telafi satırı).
+İşlem kapanmayan SEANS günleri SIFIR getiridir (gerçekleşmiş özkaynak o gün değişmez): Tur-128'den beri seri seans
+ızgarasına ileri taşınır — yalnız kapanış günlerini taşıyan seri quantstats'ta √252 ile ardışık gün sanılıp oynaklığı
+şişiriyordu. Tur-139 (BULGU-139-2): ızgara NYSE SEANSLARIdır (eskiden `bdate_range` ABD tatillerini de iş günü sayıp yılda
+~9 sahte sıfır getirili gün ekliyordu); takvim yoksa `bdate_range`e düşülür. (Bu açıklama Tur-128'den beri tam tersini,
+"işlem kapanmayan günler seride YOKTUR" diyordu.)
 
 SİNYAL-ONLY / DÜRÜSTLÜK: bu GEÇMİŞ MUHASEBE raporudur (gerçekleşmiş PnL), ileri kestirim
 DEĞİLDİR. Alfa iddiası taşımaz.
@@ -74,11 +77,27 @@ def _normalize_trades(df: pd.DataFrame) -> pd.DataFrame:
     for col in _TRADE_COLUMNS:
         if col not in df.columns:
             df[col] = np.nan
-    df["exit_time"] = pd.to_datetime(df["exit_time"], errors="coerce")
-    df["realized_pnl"] = pd.to_numeric(df["realized_pnl"], errors="coerce")
-    df["nlv_after"] = pd.to_numeric(df["nlv_after"], errors="coerce")
+    # Tur-157 (BULGU-157-D3, Gemini 9. nesil): naive (canlı süreç ET yazar) + saat dilimli (`Z`, `-05:00`) satırlar karışınca
+    # toplu `to_datetime` biçim çıkarımı satırların 2/3'ünü sessizce NaT yapıyordu. Satır satır: dilimliler ET'ye çevrilip
+    # dilimsizleştirilir, dilimsizler (zaten ET) aynen.
+    df["exit_time"] = _zaman_et(df["exit_time"])
+    df["realized_pnl"] = pd.to_numeric(df["realized_pnl"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    df["nlv_after"] = pd.to_numeric(df["nlv_after"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+    df["_sira"] = np.arange(len(df))          # defter (yazım) sırası — `nlv_after` zinciri bu sıradadır
     df = df.dropna(subset=["exit_time", "realized_pnl"])
-    return df.sort_values("exit_time").reset_index(drop=True)
+    return df.sort_values("exit_time", kind="stable").reset_index(drop=True)
+
+
+def _zaman_et(seri: pd.Series) -> pd.Series:
+    def tek(v: object) -> pd.Timestamp:
+        try:
+            t = pd.Timestamp(v)
+        except (TypeError, ValueError):
+            return pd.NaT
+        if t is pd.NaT:
+            return pd.NaT
+        return t.tz_convert("America/New_York").tz_localize(None) if t.tzinfo is not None else t
+    return pd.to_datetime(seri.map(tek), errors="coerce")
 
 
 def _load_closed_trades(csv_path: str | Path | None = None) -> pd.DataFrame:
@@ -88,7 +107,45 @@ def _load_closed_trades(csv_path: str | Path | None = None) -> pd.DataFrame:
     path = Path(csv_path) if csv_path is not None else TRADES_CSV
     if not path.exists():
         return pd.DataFrame(columns=list(_TRADE_COLUMNS))
-    return _normalize_trades(pd.read_csv(path))
+    # Tur-132 (BULGU-132-M20, Gemini 5. denetim): 0 baytlık defter `pd.read_csv` EmptyDataError fırlatıyordu (sözleşme:
+    # dosya yoksa/boşsa boş DataFrame). BOM'lu defter (Excel) ilk kolonu "<BOM>exit_time" okumasın → utf-8-sig.
+    try:
+        ham = pd.read_csv(path, encoding="utf-8-sig")
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame(columns=list(_TRADE_COLUMNS))
+    return _normalize_trades(ham)
+
+
+def _seans_izgarasi(bas, son) -> pd.DatetimeIndex:
+    """[bas, son] arasındaki NYSE seans günleri (normalize, tz'siz); takvim yoksa/aralık dışıysa iş günleri."""
+    try:
+        from nihai.data.market_calendar import NYSE
+        s = NYSE.sessions_in_range(pd.Timestamp(bas).normalize(), pd.Timestamp(son).normalize())
+        idx = pd.DatetimeIndex(s)
+        idx = idx.tz_localize(None) if idx.tz is not None else idx
+        return idx.normalize()
+    except Exception:  # noqa: BLE001 — takvim aralığı dışı → eski ızgara
+        return pd.bdate_range(bas, son)
+
+
+def _gunluk_ozkaynak(df: pd.DataFrame) -> tuple[float, pd.DataFrame]:
+    """(ilk işlemden önceki özkaynak, gün → `kz` (ΣK/Z) + `diger` (işlem dışı özkaynak değişimi)).
+
+    Tur-202 (BULGU-202-1): gün sonu işareti "o günün `exit_time`a göre SON satırının `nlv_after`ı" idi. `exit_time` bar
+    zamanıdır: kesinti telafisi ve aynı barda kapanan pozisyonlar yüzünden defter zaman sıralı değildir (1.008 satırın
+    550'si eşit damgalı) ve kararsız sıralama eşit damgalarda rastgele satır seçiyordu → 20 Eki 2026'da [gizli] zarar
+    +%6,5 getiri görünüyordu. Zincir YAZIM sırasında kurulur: `nlv[i] − nlv[i−1] − kz[i]` işlemden gelmeyen değişimdir;
+    özkaynağa eklenir, getiriye GİRMEZ."""
+    if df["nlv_after"].notna().all():
+        s = df.sort_values("_sira", kind="stable")
+        nlv, kz = s["nlv_after"].to_numpy(dtype=float), s["realized_pnl"].to_numpy(dtype=float)
+        ilk = float(nlv[0] - kz[0])
+        diger = np.diff(nlv, prepend=ilk) - kz
+    else:
+        s, ilk = df, float(INITIAL_EQUITY)
+        kz, diger = df["realized_pnl"].to_numpy(dtype=float), np.zeros(len(df))
+    gun = pd.DatetimeIndex(s["exit_time"]).normalize()
+    return ilk, pd.DataFrame({"kz": kz, "diger": diger}, index=gun).groupby(level=0).sum().sort_index()
 
 
 def build_daily_returns(trades: pd.DataFrame | str | Path | None = None) -> pd.Series:
@@ -111,26 +168,15 @@ def build_daily_returns(trades: pd.DataFrame | str | Path | None = None) -> pd.S
     if df.empty:
         return pd.Series(dtype=float, name="returns")
 
-    # Kaynakta sermaye bilgisi (nlv_after) TAM doluysa onu equity işareti olarak kullan;
-    # aksi halde TÜM seri için INITIAL_EQUITY tabanlı kümülatif toplama düş (karışık
-    # kaynaktan doğacak süreksizliği önlemek için ya hep ya hiç).
-    if df["nlv_after"].notna().all():
-        marks = df["nlv_after"].to_numpy(dtype=float)
-    else:
-        marks = INITIAL_EQUITY + df["realized_pnl"].cumsum().to_numpy(dtype=float)
-
-    # İlk işlem ÖNCESİ equity: marks[0]'dan o işlemin PnL'i çıkarılarak geri hesaplanır.
-    # nlv_after dalında bu kaynağın kendi taban sermayesini verir; cumsum dalında tam olarak
-    # INITIAL_EQUITY'e eşittir (marks[0] = INITIAL_EQUITY + pnl[0]) — iki dal da tutarlı.
-    prior_equity = float(marks[0] - df["realized_pnl"].iloc[0])
-
-    day_index = df["exit_time"].dt.normalize()
-    daily_close = pd.Series(marks, index=day_index).groupby(level=0).last()
-
-    base_day = daily_close.index[0] - pd.Timedelta(days=1)
-    equity_curve = pd.concat([pd.Series([prior_equity], index=[base_day]), daily_close])
-
-    returns = equity_curve.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+    ilk, gunluk = _gunluk_ozkaynak(df)
+    # Tur-128 (BULGU-128-71, Gemini 3. tur): (1) işlem OLMAYAN iş günleri sıfır getiridir — seri yalnız kapanış
+    # günlerini taşıyınca quantstats onu ardışık işlem günü sanıp √252 ile yıllıklandırıyordu (aylık 12 kapanışta
+    # oynaklık 4,6× şişik). Özkaynak iş günü ızgarasına ileri taşınır. (2) Önceki özkaynak ≤ 0 iken yüzde getiri
+    # TANIMSIZdır: −100 → −150 (−50 $) `pct_change` ile +%50 "kâr" görünüyordu → o günler düşer.
+    izgara = _seans_izgarasi(gunluk.index[0], gunluk.index[-1])
+    gunluk = gunluk.reindex(gunluk.index.union(izgara)).fillna(0.0)
+    onceki = (ilk + gunluk.sum(axis=1).cumsum()).shift(1, fill_value=ilk)
+    returns = (gunluk["kz"] / onceki.where(onceki > 0)).replace([np.inf, -np.inf], np.nan).dropna()
     returns.index.name = "date"
     returns.name = "returns"
     return returns
@@ -247,12 +293,17 @@ def generate_tearsheet(output_path: str | Path, min_trades: int = 10) -> Path:
     import quantstats as qs
 
     tmp = tmp_path(out)   # yazana özel ara dosya (iki istek aynı anda üretirse çakışmasın)
-    qs.reports.html(returns, output=str(tmp), title="Nihai Algoritma — Sanal Portföy Tear-Sheet")
-    # AI kalibrasyon eki quantstats YAZDIKTAN SONRA enjekte edilir (kütüphanenin şablonuna
-    # dokunmadan). Okuma/yazma hata verirse quantstats çıktısı OLDUĞU GİBİ kalır.
     try:
-        tmp.write_text(_with_ai_appendix(tmp.read_text(encoding="utf-8")), encoding="utf-8")
-    except OSError:
-        pass
-    atomic_replace(tmp, out)
+        qs.reports.html(returns, output=str(tmp), title="Nihai Algoritma — Sanal Portföy Tear-Sheet")
+        # AI kalibrasyon eki quantstats YAZDIKTAN SONRA enjekte edilir (kütüphanenin şablonuna
+        # dokunmadan). Okuma/yazma hata verirse quantstats çıktısı OLDUĞU GİBİ kalır.
+        try:
+            tmp.write_text(_with_ai_appendix(tmp.read_text(encoding="utf-8")), encoding="utf-8")
+        except OSError:
+            pass
+        atomic_replace(tmp, out)
+    except BaseException:
+        # Tur-132 (BULGU-132-M20): quantstats / atomic_replace hatasında yetim `.tmp` DATA_DIR'da kalıyordu.
+        tmp.unlink(missing_ok=True)
+        raise
     return out

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from nihai.console import ensure_utf8_stdout
 
 # Eşikler (config'e taşınabilir)
 MIN_TRADES = 30
+PAPER_MIN_TRADES = 30           # Tur-203: paper tarafı da örneklem ister (3 işlemle "uyumlu" denemez)
 MIN_WIN_RATE = 0.40
 MIN_EXPECTANCY = 0.01           # $ / işlem (sembolden bağımsız pozitif)
 MAX_DRAWDOWN_PCT = 25.0
@@ -55,36 +57,65 @@ class GateReport:
         }
 
 
+def _sayi(d: dict, k: str) -> float | None:
+    """Sonlu sayı ya da None (anahtar yok / None / bool / NaN / dönüştürülemez). `dict.get(k, 0)` anahtar None
+    DEĞERLİYKEN None döndürür ve `None >= x` TypeError atar (Tur-127, BULGU-127-33)."""
+    raw = d.get(k)
+    if isinstance(raw, bool):
+        return None
+    try:
+        v = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def evaluate_backtest_dict(r: dict) -> GateReport:
-    """Backtest JSON sözlüğü (BacktestResult.asdict)'ten kapı değerlendirmesi."""
+    """Backtest JSON sözlüğü (BacktestResult.asdict)'ten kapı değerlendirmesi.
+
+    Fail-closed (Tur-127, BULGU-127-33): ölçülmemiş/okunamayan metrik GEÇMEZ (Tur-31: ölçüm yokluğu
+    ödüllendirilmez). Monte Carlo yoksa `MC_RUIN_LOW` artık sessizce ATLANMAZ, 'ölçülmedi' diye başarısız
+    yazılır — Madde 52 canlıya geçiş kapısıdır; iflas olasılığı sorulmadan PASS vermek kapının sorusunu
+    atlamaktır. `max_drawdown_pct=None` eskiden TypeError ile çöküyordu."""
     checks: list[GateCheck] = []
+    tc, wr, ex, mdd = (_sayi(r, k) for k in ("trades_count", "win_rate", "expectancy", "max_drawdown_pct"))
     checks.append(GateCheck(
         "MIN_TRADES",
-        r.get("trades_count", 0) >= MIN_TRADES,
-        f"{r.get('trades_count', 0)} >= {MIN_TRADES}",
+        tc is not None and tc >= MIN_TRADES,
+        f"{tc if tc is not None else 'ölçülmedi'} >= {MIN_TRADES}",
     ))
     checks.append(GateCheck(
         "MIN_WIN_RATE",
-        r.get("win_rate", 0) >= MIN_WIN_RATE,
-        f"{r.get('win_rate', 0)*100:.1f}% >= {MIN_WIN_RATE*100:.0f}%",
+        wr is not None and MIN_WIN_RATE <= wr <= 1.0,
+        (f"{wr*100:.1f}%" if wr is not None else "ölçülmedi") + f" in [{MIN_WIN_RATE*100:.0f}%, 100%]",
     ))
     checks.append(GateCheck(
         "POSITIVE_EXPECTANCY",
-        r.get("expectancy", 0) >= MIN_EXPECTANCY,
-        f"E={r.get('expectancy', 0):+.2f}",
+        ex is not None and ex >= MIN_EXPECTANCY,
+        f"E={ex:+.2f}" if ex is not None else "E=ölçülmedi",
     ))
     checks.append(GateCheck(
         "MAX_DRAWDOWN",
-        r.get("max_drawdown_pct", 999) <= MAX_DRAWDOWN_PCT,
-        f"MDD={r.get('max_drawdown_pct', 0):.1f}% <= {MAX_DRAWDOWN_PCT}%",
+        mdd is not None and 0.0 <= mdd <= MAX_DRAWDOWN_PCT,
+        (f"MDD={mdd:.1f}%" if mdd is not None else "MDD=ölçülmedi") + f" in [0%, {MAX_DRAWDOWN_PCT}%]",
     ))
     mc = r.get("monte_carlo") or {}
-    if mc:
-        checks.append(GateCheck(
-            "MC_RUIN_LOW",
-            mc.get("ruin_probability", 1) <= MAX_MC_RUIN_PROB,
-            f"ruin={mc.get('ruin_probability', 0)*100:.2f}% <= {MAX_MC_RUIN_PROB*100:.0f}%",
-        ))
+    ruin = _sayi(mc, "ruin_probability") if isinstance(mc, dict) else None
+    # Tur-136 (BULGU-136-Y5): permütasyon yalnız SIRA riskidir; yerine koyarak bootstrap varsa ikisinin BÜYÜĞÜ sınanır.
+    ruin_b = _sayi(mc, "ruin_probability_bootstrap") if isinstance(mc, dict) else None
+    if isinstance(mc, dict) and (("ruin_probability_bootstrap" in mc and ruin_b is None)
+                                 or ("ruin_probability" in mc and ruin is None)
+                                 # Tur-202 (BULGU-202-13): bozuk (negatif) olasılık öbürünün büyüğü alınınca gizleniyordu
+                                 or any(v is not None and not 0.0 <= v <= 1.0 for v in (ruin, ruin_b))):
+        ruin = None
+    elif ruin_b is not None:
+        ruin = ruin_b if ruin is None else max(ruin, ruin_b)
+    checks.append(GateCheck(
+        "MC_RUIN_LOW",
+        ruin is not None and 0.0 <= ruin <= MAX_MC_RUIN_PROB,
+        (f"ruin={ruin*100:.2f}%" if ruin is not None else "ruin=ölçülmedi (Monte Carlo koşulmadı)")
+        + f" in [0%, {MAX_MC_RUIN_PROB*100:.0f}%]",
+    ))
     all_passed = all(c.passed for c in checks)
     return GateReport(
         label="BACKTEST", passed=all_passed, checks=checks,
@@ -94,9 +125,19 @@ def evaluate_backtest_dict(r: dict) -> GateReport:
 
 
 def evaluate_parity(backtest: dict, paper: dict) -> GateReport:
-    """Paper sonucu backtest'le karşılaştır — expectancy ±%X tolerans."""
-    bt_e = backtest.get("expectancy", 0)
-    pp_e = paper.get("expectancy", 0)
+    """Paper sonucu backtest'le karşılaştır — expectancy ±%X tolerans.
+
+    Tur-132 (BULGU-132-Y12, Gemini 5. denetim): Tur-127'de `evaluate_backtest_dict` `_sayi` ile fail-closed yapılırken
+    bu fonksiyon atlanmıştı — `expectancy=None` `abs(None)` TypeError atıyor, HİÇ ölçüm içermeyen `({}, {})` ise
+    varsayılan 0'larla `passed=True` (fail-open) dönüyordu. Ölçülmeyen metrik kapıyı GEÇEMEZ."""
+    bt_e, pp_e = _sayi(backtest, "expectancy"), _sayi(paper, "expectancy")
+    bt_wr, pp_wr = _sayi(backtest, "win_rate"), _sayi(paper, "win_rate")
+    if None in (bt_e, pp_e, bt_wr, pp_wr):
+        eksik = [ad for ad, v in (("backtest.expectancy", bt_e), ("paper.expectancy", pp_e),
+                                  ("backtest.win_rate", bt_wr), ("paper.win_rate", pp_wr)) if v is None]
+        checks = [GateCheck("PARITY_OLCUM", False, "ölçülmedi: " + ", ".join(eksik))]
+        return GateReport(label="PARITY", passed=False, checks=checks, summary="FAIL (eksik ölçüm)")
+    assert bt_e is not None and pp_e is not None and bt_wr is not None and pp_wr is not None
     if abs(bt_e) < 0.01:
         parity_ok = abs(pp_e) < 1.0
         detail = f"backtest E~0 ({bt_e:+.2f}), paper E={pp_e:+.2f}"
@@ -106,13 +147,18 @@ def evaluate_parity(backtest: dict, paper: dict) -> GateReport:
         detail = f"backtest E={bt_e:+.2f}, paper E={pp_e:+.2f}, sapma {ratio*100:+.1f}%"
     checks = [GateCheck("EXPECTANCY_PARITY", parity_ok, detail)]
     # WR parity (sertif eşiği yumuşak)
-    bt_wr, pp_wr = backtest.get("win_rate", 0), paper.get("win_rate", 0)
     wr_diff = abs(pp_wr - bt_wr)
+    wr_ok = (0.0 <= bt_wr <= 1.0) and (0.0 <= pp_wr <= 1.0) and (wr_diff <= 0.15)
+    wr_not = "" if (0.0 <= bt_wr <= 1.0 and 0.0 <= pp_wr <= 1.0) else " (geçersiz oran aralığı [0,1])"
     checks.append(GateCheck(
         "WIN_RATE_PARITY",
-        wr_diff <= 0.15,
-        f"WR bt={bt_wr*100:.1f}% paper={pp_wr*100:.1f}% diff={wr_diff*100:.1f}pp",
+        wr_ok,
+        f"WR bt={bt_wr*100:.1f}% paper={pp_wr*100:.1f}% diff={wr_diff*100:.1f}pp{wr_not}",
     ))
+    # Tur-203 (BULGU-203-23): paper örneklemi hiç sorulmuyordu; 1 işlemlik paper "PARITY PASS" → LIVE_READY olabiliyordu.
+    pp_n = _sayi(paper, "trades_count")
+    checks.append(GateCheck("PAPER_MIN_TRADES", pp_n is not None and pp_n >= PAPER_MIN_TRADES,
+                            f"{pp_n if pp_n is not None else 'ölçülmedi'} >= {PAPER_MIN_TRADES}"))
     all_passed = all(c.passed for c in checks)
     return GateReport(
         label="PARITY", passed=all_passed, checks=checks,

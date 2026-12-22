@@ -365,7 +365,8 @@ def portfoy_kos(data: dict[str, pd.DataFrame], sira: list[str], *, bas: str | No
             ad = [(s, float(prep[s][8][i]), float(prep[s][9][i]), get_sector(s)) for s, i in gecerli.items()
                   if s not in acik_s and math.isfinite(prep[s][8][i]) and prep[s][8][i] > 0
                   and math.isfinite(prep[s][9][i]) and prep[s][9][i] > 0]
-            risk_pct = risk_mgr._current_risk_pct(CONFIG.risk.per_trade_risk_pct_directional)
+            risk_pct = risk_mgr._current_risk_pct(
+                min(CONFIG.risk.per_trade_risk_pct_directional, CONFIG.risk.per_trade_risk_pct))
             secilen, m = plan_kur(ad, list(portfolio.open_positions), konum, portfolio.equity, risk_pct,
                                   caps.max_net_directional_pct, caps.max_per_sector_positions,
                                   caps.max_open_positions, skor_boyutu=kol in SKOR_BOYUTU)
@@ -471,8 +472,9 @@ def portfoy_paritesi(pen: str = "C", n: int = 8) -> dict:
     liste = [s for pz, s in QK.evren()[0] if pz == QK.IZLEME][:n]
     data = izleme_verisi(pen, liste)
     sira = [s for s in liste if s in data]
+    # Tur-130: kopya motor (`portfoy_kos`, ileri sınama kilidinin dondurduğu) ESKİ sırayı izler → parite eski sırayla.
     r = backtest_portfolio(sira, "1d", data={s: data[s] for s in sira}, strategy_mode="quant_trend",
-                           disable_kill_switch=True, warmup_bars=60)
+                           disable_kill_switch=True, warmup_bars=60, sira_bagimsiz=False)
     k = portfoy_kos(data, sira, bas=None, plan=False)
     bizim = np.asarray(k["eq"], float)
     onlar = np.asarray(r.equity_curve[1: 1 + bizim.size], float)

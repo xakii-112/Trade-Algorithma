@@ -298,9 +298,12 @@ def test_retrain_candidate_false_yeterli_veri_drift_yok():
 
 
 def test_retrain_candidate_true_drift_tetiklenince():
-    rows = [_row("LONG", "1") for _ in range(70)] + [_row("LONG", "0") for _ in range(70)]
+    # Tur-113: sürüklenme SEANS düzeyinde sınanır → 20 seans (penceredeki), ilk 10'u hep isabet, son 10'u hep ıska
+    rows = [dict(_row("LONG", "1" if g < 10 else "0"), bar_ts=f"2026-07-{1 + g:02d}T14:{i:02d}:00")
+            for g in range(20) for i in range(7)]
     _write_log(rows)
     st = learning.update_from_predictions(tail_n=500)
+    assert st["drift"]["birim"] == "seans" and st["drift"]["n_sinanan"] == 20
     assert st["drift"]["drift"] is True
     assert st["retrain_candidate"] is True
 

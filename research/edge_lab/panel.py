@@ -17,6 +17,7 @@ from __future__ import annotations
 import glob
 import os
 
+import numpy as np
 import pandas as pd
 
 PRICE_GLOB = "data/alpaca_hist/*_1d_all.csv"
@@ -46,7 +47,11 @@ def load_panel(since: str, until: str, price_glob: str = PRICE_GLOB) -> dict[str
             continue
         ts = pd.to_datetime(d["timestamp"], errors="coerce", utc=True)
         d["date"] = ts.dt.tz_localize(None).dt.normalize()
-        d = d.dropna(subset=["date", "close"]).sort_values("date", ignore_index=True)
+        d["close"] = pd.to_numeric(d["close"], errors="coerce")
+        d = d.dropna(subset=["date", "close"])
+        close_arr = d["close"].to_numpy(dtype=float)
+        d = d[np.isfinite(close_arr) & (close_arr > 0.0)]
+        d = d.sort_values("date", kind="stable").drop_duplicates(subset=["date"], keep="last")
         d = d[(d["date"] >= pd.Timestamp(since)) & (d["date"] <= pd.Timestamp(until))]
         if len(d) > 300:
             panel[sym] = d[["date", "close", "volume"]].reset_index(drop=True)
@@ -59,9 +64,22 @@ def market_forward(panel: dict[str, pd.DataFrame], horizon: int) -> pd.Series:
     Ham ileri getiri bir kenar iddiası DEĞİLDİR: 2021-2026 boğasında her LONG ailesi
     kendiliğinden pozitif, her SHORT ailesi kendiliğinden negatif görünür.
     """
-    wide = pd.DataFrame({s: d.set_index("date")["close"].astype(float)
-                         for s, d in panel.items()}).sort_index()
-    return (wide.shift(-horizon) / wide - 1.0).mean(axis=1)
+    if isinstance(horizon, bool) or not isinstance(horizon, (int, np.integer)) or int(horizon) < 1:
+        raise ValueError(f"horizon pozitif tamsayı olmalı: {horizon!r}")
+    h = int(horizon)
+    cols: dict[str, pd.Series] = {}
+    for s, d in panel.items():
+        if d is None or d.empty:
+            continue
+        sub = d.dropna(subset=["date", "close"]).drop_duplicates(subset=["date"], keep="last")
+        ser = pd.to_numeric(sub.set_index("date")["close"], errors="coerce").astype(float)
+        ser = ser.where(np.isfinite(ser) & (ser > 0.0))
+        cols[s] = ser
+    if not cols:
+        return pd.Series(dtype=float)
+    wide = pd.DataFrame(cols).sort_index()
+    fwd = (wide.shift(-h) / wide - 1.0).replace([np.inf, -np.inf], np.nan)
+    return fwd.mean(axis=1)
 
 
 def puanla(df: pd.DataFrame, horizon: int, cost_pct: float,

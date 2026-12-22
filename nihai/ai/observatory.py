@@ -117,6 +117,14 @@ def _rv_series(logret: np.ndarray, window: int) -> np.ndarray | None:
 def _bar_zamanlari(index: Any) -> tuple[np.ndarray, int] | None:
     """(epoch-ns dizisi, son barın epoch-ns'i); DatetimeIndex değilse None. `asi8` tz'li dizinde
     UTC anıdır → aynı an farklı saat dilimi GÖSTERİMİYLE gelse de aynı sayıdır (naive = UTC sözleşmesi)."""
+    # Tur-130 (BULGU-130-33): pandas 2/3'te DatetimeIndex 'us'/'s' çözünürlüğünde gelebilir; `asi8` o birimde sayı
+    # döner ve ns varsayan adım/eşik hesabı 1000×–1e9× sapıp her barda yeniden fit tetikliyordu → önce ns'ye sabitle.
+    as_unit = getattr(index, "as_unit", None)
+    if callable(as_unit):
+        try:
+            index = as_unit("ns")
+        except (TypeError, ValueError):
+            pass
     asi8 = getattr(index, "asi8", None)
     if asi8 is None or not len(asi8):
         return None
@@ -245,7 +253,7 @@ def bar_shadow(df: Any, symbol: str | None = None) -> dict[str, Any] | None:
         split = ms.jump_split(logret[-max(window, 30):])
         if split is not None:
             out["jump_share"] = round(float(split["jump_share"]), 4)
-        cs = ms.corwin_schultz_spread(high, low)
+        cs = ms.corwin_schultz_spread(high, low, close)
         # `spread` yalnız yansız tahmin pozitifse dolu gelir; None ise makas ÖLÇÜLEMEDİ —
         # kırpılmış değeri yazmak Tur-31'in "ölçüm yokluğu ödüllendirilmez" dersini bozardı.
         if cs is not None and cs.get("spread") is not None:
@@ -285,7 +293,11 @@ def bar_shadow(df: Any, symbol: str | None = None) -> dict[str, Any] | None:
     try:
         from nihai.ai.econophysics import cusum_filter
 
-        cus = cusum_filter(logret)
+        # Tur-130 (BULGU-130-33, Gemini 3. denetim): `cusum_filter` DÜZEY serisi bekler (Δ'yı kendisi alır); getiri
+        # verilince ikinci farkı (r_t − r_{t−1}) ölçüyordu — sabit eğilimi tamamen siliyor, saf +%1/bar trendde
+        # 1e-17'lik kayan nokta gürültüsünden rastgele ±1 olay üretiyordu. Log-fiyat verilir (Δ = log getiri).
+        logp = np.log(close)
+        cus = cusum_filter(logp)
         if cus is not None and cus.get("n"):
             # Son barın kendisi bir CUSUM olayı mı? (yapısal kırılma örneklemesi)
             # `or []` KULLANILMAZ: `events` bir numpy dizisidir ve `dizi or []`
@@ -293,7 +305,7 @@ def bar_shadow(df: Any, symbol: str | None = None) -> dict[str, Any] | None:
             # üstelik burada geniş `except` onu YUTAR ve iki ölçü sessizce kaybolurdu
             # (Tur-74: fail-soft bir yolda istisna hiçbir şey kanıtlamaz).
             olaylar = list(cus.get("events", []))
-            out["cusum_event"] = bool(olaylar and int(olaylar[-1]) >= len(logret) - 1)
+            out["cusum_event"] = bool(olaylar and int(olaylar[-1]) >= len(logp) - 1)
             out["cusum_rate"] = round(float(cus.get("event_rate", 0.0)), 4)
     except Exception:
         pass
@@ -377,6 +389,11 @@ def calibration_line() -> str:
                 if isinstance(blk, dict) and isinstance(blk.get("brier"), (int, float)):
                     brier = float(blk["brier"])
                     break
+            # Tur-134 (BULGU-134-M29, Gemini 7. denetim): `calibration_loop` Brier'i ÜST DÜZEY `brier_cal` alanına yazar;
+            # şerit yalnız iç sözlüklere baktığı için KAYITLI kalibratörün Brier'i hiç görünmüyordu.
+            if brier is None and isinstance(entry.get("brier_cal"), (int, float)) and not isinstance(
+                    entry.get("brier_cal"), bool):
+                brier = float(entry["brier_cal"])
             items.append(f"{source}={durum}" + (f"(B {brier:.4f})" if brier is not None else ""))
         parts.append(f"{label}: " + (" · ".join(items) if items else "ölçülmedi"))
     return " | ".join(parts)

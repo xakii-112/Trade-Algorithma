@@ -283,7 +283,7 @@ def test_servis_satiri_us_li_aralik(monkeypatch):
                           quality_score=0.0, metadata={}, reasons=[])
     svc._sig_cache["AAPL"] = {"ts": str(df.index[-1]), "sig": sig, "last_close": 99.5, "e20": 100.0,
                               "e50": 100.0, "r": 50.0, "a": 0.5, "adx_v": 20.0, "htf_dir": 0,
-                              "day_open": 98.0}
+                              "day_open": 98.0, "_golge_islendi": True}   # Tur-131 (BULGU-131-M7)
     row = svc._row("AAPL")
     ham = 0.5 / 99.5 * 100.0
     s = ham ** 0.5

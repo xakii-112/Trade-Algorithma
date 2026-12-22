@@ -110,6 +110,34 @@ v8 "Belirsizlik, Opt-in Başlık ve Ölçek" turu (2026-08-17, Tur-36):
 - `learning`      : `source_fusion` artık **K uzman** alır (`extra=`). ÖLÇÜLDÜ (canlı log,
                     n=1307): `prob_cal` sistemin TABANI geçen ilk TEK uzmanı (0,693865 ↔
                     taban 0,694327) ama BİRLEŞİM yine geçemedi → **TABANI_GECILEMEDI**.
+
+v10 "Açık Gövde" turu (2026-11-06, Tur-114) — 2B'lik MEGA'nın geliştirilmesi:
+- `neural`        : + `quant_transformer_giga` (**5.106.685.850** parametre, f=96; 128 İNCE-
+                    TANELİ uzman **top-4**, d=1024, 24 blok; yardımcı-kayıpsız yük dengeleme
+                    OPT-IN — ön-kayıtlı kapıdan geçmediği için varsayılan değil;
+                    canlı modeli YOK — 20,4 GB yalnız ağırlık),
+                    + `fit(optimizer_name="hybrid")` — canlı 282M'nin "kapalı gövde"si
+                    (Tur-107) MİMARİDEN değil REÇETEDEN çıktı: Adafactor'ün göreli adımı lr=1e-3
+                    ile LayerScale γ'yı donduruyordu,
+                    + `body_check` / `_fit_info["govde"]` (ACIK|KAPALI|OLCULEMEDI),
+                    + `fit(grad_checkpoint=True)`, `active_param_count`, sıralı MoE gönderimi
+                    (bit-denk), `QuantTransformerMoEXL`'in ek başlıkları yutan kopya forward'u
+                    kaldırıldı.
+                    + `fit(optimizer_name="factored_momentum")` — büyük basamakların ölçülmüş
+                    reçetesi (faktörlü 2. moment + mutlak adım + bf16 momentum; AdamW kalitesi,
+                    MEGA'da durum 4,06 ↔ 16,09 GB), `onerilen_recete(tier)`.
+
+v11 "En Büyük Model" turu (2026-11-06, Tur-115):
+- `neural`        : + `quant_transformer_tera` (**27.206.798.106** parametre, f=96; aktif
+                    2.217.921.306; 256 GRUPLU uzman top-8, d=2048, 32 blok; canlı modeli YOK —
+                    ≈109 GB float32 ağırlık) + gruplu uzmanlar (`_GroupedSwiGLU`; GPU'da
+                    uzman listesine göre 1,3–9,8×). `factored_momentum` küçük TERA'da AdamW ile
+                    aynı kalite (H7, bağımsız tekrar).
+
+v12 PETA turu (Tur-120):
+- `neural`        : + `quant_transformer_peta` (**104.642.038.554** parametre, f=96; aktif
+                    2.268.252.954; 1024 GRUPLU uzman top-8; ölçek gömmesi 0,02 + LayerScale γ
+                    0,1 mimari varsayılanı; canlı modeli YOK — ≈418 GB float32 ağırlık).
 """
 from __future__ import annotations
 
@@ -156,8 +184,8 @@ _LAZY_SUBMODULES = frozenset({
     "decision", "drift_monitor", "econometrics", "econophysics", "episode_resolver", "episodic", "explain",
     "fundamentals", "knowledge", "lab", "learning",
     "memory", "microstructure", "ml_hygiene", "models", "neural", "observatory",
-    "online", "option_flow", "options_math", "portfolio",
-    "quant_math", "reasoner", "regime_hmm", "registry", "router", "selfcheck",
+    "online", "opsiyon_degerleme", "option_flow", "options_math", "portfolio",
+    "quant_math", "reasoner", "regime_hmm", "registry", "risk_geritest", "router", "selfcheck",
     "shadow_runner", "statarb", "tda", "text_intel", "volume_profile",
 })
 

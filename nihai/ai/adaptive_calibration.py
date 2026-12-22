@@ -52,6 +52,7 @@ Kullanım:
 """
 from __future__ import annotations
 
+import heapq
 import json
 import math
 from datetime import UTC, datetime
@@ -89,7 +90,9 @@ def _utc_now_iso() -> str:
 
 
 def _round(x: float | None, nd: int = 4) -> float | None:
-    return round(x, nd) if isinstance(x, int | float) else None
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+        return None
+    return round(float(x), nd)
 
 
 def _fmt(x: float | None, spec: str = ".4f") -> str:
@@ -197,9 +200,15 @@ def venn_abers_predict(table: dict | None, ps: list[float]) -> list[tuple[float,
         positives = np.asarray(table["positives"], dtype=float)
     except (KeyError, TypeError, ValueError):
         return out
+    if scores.ndim != 1 or counts.ndim != 1 or positives.ndim != 1:
+        return out
     if scores.size == 0 or not (scores.size == counts.size == positives.size):
         return out
-    if np.any(counts <= 0) or not np.all(np.isfinite(scores)):
+    if not (np.all(np.isfinite(scores)) and np.all(np.isfinite(counts)) and np.all(np.isfinite(positives))):
+        return out
+    if np.any(counts <= 0) or np.any(positives < 0) or np.any(positives > counts):
+        return out
+    if scores.size > 1 and np.any(np.diff(scores) <= 0):
         return out
     from scipy.optimize import isotonic_regression
 
@@ -231,7 +240,18 @@ def venn_abers_predict(table: dict | None, ps: list[float]) -> list[tuple[float,
 def venn_abers_merge(p0: float, p1: float) -> float:
     """Aralığı tek olasılığa indirir: p = p1 / (1 − p0 + p1) — log-kayıpta minimaks birleştirme
     (Vovk ve Petej 2014). p0 ≤ p1 iken payda ≥ 1'dir ve sonuç daima [p0, p1] içindedir."""
-    return float(p1) / (1.0 - float(p0) + float(p1))
+    if isinstance(p0, bool) or isinstance(p1, bool):
+        return 0.5
+    try:
+        p0f, p1f = float(p0), float(p1)
+    except (TypeError, ValueError, OverflowError):
+        return 0.5
+    if not (math.isfinite(p0f) and math.isfinite(p1f) and 0.0 <= p0f <= 1.0 and 0.0 <= p1f <= 1.0):
+        return 0.5
+    denom = 1.0 - p0f + p1f
+    if not math.isfinite(denom) or denom <= 0.0:
+        return 0.5  # Tur-161 (11O-4): ters/dejenere aralıkta ZeroDivisionError üretmez
+    return float(p1f) / denom
 
 
 def venn_abers_interval(pairs: list[tuple[float, int]], p: float) -> dict | None:
@@ -268,9 +288,13 @@ def _venn_abers_teshis(rows: list[tuple[float, float, int, float]], n_kova: int 
         "taban_kapsayan_payi": _round(float(np.mean((p0 <= taban) & (taban <= p1)))),
         "kova": None, "kapsama_payi": None,
     }
+    if isinstance(n_kova, bool) or not isinstance(n_kova, int) or n_kova < 1:
+        return out
     if arr.shape[0] < n_kova * 10:
         return out
-    merged = p1 / (1.0 - p0 + p1)
+    denom = 1.0 - p0 + p1
+    with np.errstate(divide="ignore", invalid="ignore"):
+        merged = np.where(denom > 0.0, p1 / np.where(denom > 0.0, denom, 1.0), 0.5)
     sira = np.argsort(merged, kind="mergesort")
     kovalar = []
     kapsanan = 0
@@ -321,14 +345,24 @@ def prequential_eval(source: str, method: str = "platt", *, warmup: int = DEFAUL
     n_eval, n_refit, eval_range, ham/adaptif/taban karneleri, kazandi (bool), taban_yener
     (bool — ACI DERS #9 kontrolü), verdict (Türkçe), calibrator (TÜM veriden fit, kalıcılık
     için — walk-forward puanına DAHİL DEĞİL)."""
-    if refit_every < 1:
+    if isinstance(refit_every, bool) or not isinstance(refit_every, int) or refit_every < 1:
         raise ValueError(f"refit_every >= 1 olmalı (verilen: {refit_every})")
-    if window is not None and window < 2:
+    if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+        # Tur-132 (BULGU-132-Y18): `triples[:-20]` TÜM geleceği geçmişe koyuyor, döngü negatif indisten başlayıp zaten
+        # geçmişte olan satırları puanlıyordu (adaptif Brier 0,000).
+        raise ValueError(f"warmup >= 0 olmalı (verilen: {warmup})")
+    if window is not None and (isinstance(window, bool) or not isinstance(window, int) or window < 2):
         raise ValueError(f"window None ya da >= 2 olmalı (verilen: {window})")
+    if isinstance(min_eval, bool) or not isinstance(min_eval, int) or min_eval < 1:
+        raise ValueError(f"min_eval >= 1 olmalı (verilen: {min_eval})")
 
-    triples = calibration_loop._load_pairs(source, tail_n)
-    triples.sort(key=lambda t: t[0])     # ZAMANA GÖRE — zaman serisi, rastgele bölme YASAK
-    n_total = len(triples)
+    if calibration_loop._load_pairs is not calibration_loop._ASIL_LOAD_PAIRS:
+        rows4 = [(ts, p, y, ts) for ts, p, y in calibration_loop._load_pairs(source, tail_n)]
+    else:
+        rows4 = calibration_loop._load_pairs_with_horizon(source, tail_n)
+    rows4.sort(key=lambda t: t[0])     # ZAMANA GÖRE — zaman serisi, rastgele bölme YASAK
+    triples = [(ts, p, y) for ts, p, y, _ in rows4]
+    n_total = len(rows4)
 
     base_out: dict[str, Any] = {
         "kaynak": source, "method": method, "window": window, "refit_every": refit_every,
@@ -342,15 +376,50 @@ def prequential_eval(source: str, method: str = "platt", *, warmup: int = DEFAUL
     va_rows: list[tuple[float, float, int, float]] = []   # yalnız venn_abers: (p0, p1, y, taban)
     n_refit = 0
 
-    history = [(p, y) for _, p, y in triples[:warmup]]
-    i = warmup
+    def _bar_siniri(j: int) -> int:
+        """Tur-132 (BULGU-132-Y18, Gemini 5. denetim): bölme satır indisindendi → aynı barın 40 eşzamanlı sembolünün
+        20'si geçmişe, 20'si test bloğuna düşüp aynı barın sonucunu kalibratöre sızdırıyordu (adaptif Brier 0,000 ↔
+        temiz sınırda 0,766). Sınır, `calibration_loop` gibi zaman damgası değişimine kaydırılır."""
+        while 0 < j < n_total and rows4[j][0] == rows4[j - 1][0]:
+            j += 1
+        return j
+
+    i = _bar_siniri(min(warmup, n_total))
+    # Tur-134 (BULGU-134-M2, Gemini 6. denetim): ısınma sonu bar sınırına kaydırılıyor ama rapor kaydırılmamış değeri
+    # yazıyordu → n_warmup + n_eval < n_toplam (120 satırda 15 satır rapordan kayboluyordu).
+    isinma_n = i
+    # Tur-200 (17Y-11b + Claude Çapraz İnceleme Not #3): çok-barlı ufuk purging'i O(n²/refit_every) yerine
+    # hedef_ts sıralı min-heap ile O(n log n) çalıştırılır; `olgun` giriş sırasını korur.
+    bekleyen: list[tuple[datetime, int, float, int]] = []
+    olgun: list[tuple[int, float, int]] = []
+    eklenen = 0
+    son_idx = -1
+    sirali = True
     while i < n_total:
-        calib, base_rate = _fit_window(history, window, method)
+        son = _bar_siniri(min(i + refit_every, n_total))
+        block = rows4[i:son]
+        block_bas = block[0][0]
+        while eklenen < i:
+            _, p_e, y_e, hts_e = rows4[eklenen]
+            heapq.heappush(bekleyen, (hts_e, eklenen, p_e, y_e))
+            eklenen += 1
+        while bekleyen and bekleyen[0][0] <= block_bas:
+            _, idx_e, p_e, y_e = heapq.heappop(bekleyen)
+            if idx_e < son_idx:
+                sirali = False
+            else:
+                son_idx = idx_e
+            olgun.append((idx_e, p_e, y_e))
+        if not sirali:
+            olgun.sort(key=lambda t: t[0])
+            son_idx = olgun[-1][0]
+            sirali = True
+        gecmis = [(p_e, y_e) for _, p_e, y_e in olgun]
+        calib, base_rate = _fit_window(gecmis, window, method)
         n_refit += 1
-        block = triples[i:i + refit_every]
-        ivs = (venn_abers_predict(calib, [p for _, p, _ in block])
+        ivs = (venn_abers_predict(calib, [p for _, p, _, _ in block])
                if method == VA_METHOD else None)
-        for k, (ts, p, y) in enumerate(block):
+        for k, (ts, p, y, _) in enumerate(block):
             ham.append((p, y))
             if ivs is None:
                 adaptif.append((learning.apply_calibration(p, calib), y))
@@ -362,13 +431,17 @@ def prequential_eval(source: str, method: str = "platt", *, warmup: int = DEFAUL
                 va_rows.append((p0, p1, y, base_rate))
             taban.append((base_rate, y))
             eval_rows.append(ts)
-        history.extend((p, y) for _, p, y in block)
-        i += refit_every
+        i = son
 
     n_eval = len(ham)
-    out = {**base_out, "n_warmup": min(warmup, n_total), "n_eval": n_eval, "n_refit": n_refit}
+    out = {**base_out, "n_warmup": isinma_n, "n_eval": n_eval, "n_refit": n_refit}
 
-    if n_eval < min_eval:
+    if n_total == 0:
+        # Tur-143 (BULGU-143-1): kuyrukta kaynağın hiç dolu satırı yok → örneklem değil KAYNAK yokluğu.
+        gerekce = calibration_loop.kaynak_yok_gerekce(source, tail_n)
+        return {**out, "durum": "YETERSIZ", "gerekce": gerekce, "kaynak_yok": True,
+                "verdict": f"[{source}/{method}] ÖLÇÜLEMEDİ ({gerekce}) — yürüyen kalibrasyon ölçülmedi."}
+    if n_eval == 0 or n_eval < min_eval:
         gerekce = f"n_eval={n_eval} < min_eval={min_eval}"
         return {**out, "durum": "YETERSIZ", "gerekce": gerekce,
                 "verdict": f"[{source}/{method}] YETERSİZ örneklem ({gerekce}) — yürüyen "
@@ -382,8 +455,16 @@ def prequential_eval(source: str, method: str = "platt", *, warmup: int = DEFAUL
     # Ham'a karşı: kalibrasyon HİJYENİ → hem Brier hem ECE düzelmeli (calibration_loop kapısı).
     ham_yener = _better(s_ad["brier"], s_ham["brier"]) and _better(s_ad["ece"], s_ham["ece"])
     # Tabana karşı: BİLGİ var mı → eşleştirilmiş Brier farkı ANLAMLI ölçüde negatif olmalı.
-    taban_fark, taban_t = _paired_brier_t(adaptif, taban)
-    taban_yener = bool(taban_t is not None and taban_t < -T_ESIK)
+    # Tur-132 (BULGU-132-Y18): `eval_rows` zaman damgasını topluyordu ama t'ye küme verilmiyordu → 30 eşzamanlı
+    # sembol/günde t ≈ √30 (5,65×) şişip sahte `kazandi=True`. Seans günü kümeli.
+    gunler = [str(t.date()) if hasattr(t, "date") else str(t)[:10] for t in eval_rows]
+    taban_fark, taban_t = _paired_brier_t(adaptif, taban, kumeler=gunler)
+    esik = learning.t_esigi(gunler)            # Tur-204: az seansta Student-t; < MIN_KUME seans ölçülemez
+    if esik is None:
+        gerekce = f"yalnız {len(set(gunler))} seans < {learning.MIN_KUME} — tabana karşı anlamlılık sınanamaz"
+        return {**out, "durum": "YETERSIZ", "gerekce": gerekce,
+                "verdict": f"[{source}/{method}] ÖLÇÜLEMEDİ ({gerekce}) — hiçbir iyileşme iddiası yok."}
+    taban_yener = bool(taban_t is not None and taban_t < -esik and taban_fark is not None and taban_fark < 0)
     kazandi = bool(ham_yener and taban_yener)
 
     if kazandi:
@@ -395,7 +476,7 @@ def prequential_eval(source: str, method: str = "platt", *, warmup: int = DEFAUL
     elif ham_yener:
         verdict = (f"[{source}/{method}] ham'ı yeniyor ama SABİT TABANI YENMİYOR: eşleştirilmiş "
                    f"Brier farkı {_fmt(taban_fark, '+.5f')} (t={_fmt(taban_t, '.2f')}, eşik "
-                   f"−{T_ESIK}) — ACI DERS #9: kazanç bilgi değil, taban orana BÜZÜLME "
+                   f"−{_fmt(esik, '.2f')}) — ACI DERS #9: kazanç bilgi değil, taban orana BÜZÜLME "
                    f"(p_std {_fmt(s_ham['p_std'])}→{_fmt(s_ad['p_std'])}). Kalibratör önerilmez.")
     else:
         verdict = (f"[{source}/{method}] yürüyen kalibrasyon iyileşme sağlamadı: Brier "
@@ -555,6 +636,8 @@ def report() -> str:
                     lines.append(f"      Venn–Abers: ort. aralık genişliği {_fmt(va.get('genislik_ort'))} · "
                                  f"0,5'i kapsayan (nötr) pay {_fmt(va.get('notr_payi'), '.1%')} · "
                                  f"kova kapsaması {_fmt(va.get('kapsama_payi'), '.1%')}")
+        elif durum == "YETERSIZ" and str(e.get("not") or "").startswith(calibration_loop.KAYNAK_YOK):
+            lines.append(f"  {source}: ÖLÇÜLEMEDİ — kaynak yazılmıyor ({e.get('not')}).")
         elif durum == "YETERSIZ":
             lines.append(f"  {source}: YETERSİZ örneklem — ölçülemedi ({e.get('not', '?')}).")
         else:

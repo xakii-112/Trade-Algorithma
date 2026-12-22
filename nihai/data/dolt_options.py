@@ -47,6 +47,7 @@ artırılmalı ve `backfill_iv_history --skip-existing` ile koşu devam ettirile
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections.abc import Iterable
 from datetime import date
@@ -57,7 +58,9 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from nihai.atomic_io import atomic_replace, tmp_path
 from nihai.config import DATA_DIR
+from nihai.data.yol_guvenligi import guvenli_ad
 
 try:  # opsiyonel bağımlılık TÜM kapıyı düşürmemeli (Tur-26 dersi)
     import requests
@@ -202,18 +205,46 @@ def query(sql: str, *, paginate: bool = True) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
+# Tur-132 (BULGU-132-2, Gemini 5. denetim K2): `start`/`end`/`date`/`expiration`/`as_of` SQL'e HAM yazılıyordu
+# (`start="2025-01-01' OR '1'='1"`, `as_of="HEAD' UNION SELECT 1--"`); `bulk_csv` doğrulanmış `safe_ref`i dosya adına,
+# HAM `ref`i URL'ye koyuyordu (`main/../../../other-org/evil-repo/main` → başka depodan CSV). Artık her literal
+# biçim desenine TAM eşleşmeli; ref'te ".." ve boş bileşen yok. Geçersiz girdi `ValueError` (sessiz temizleme yok).
+_TARIH_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?")
+_HAM_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,99}(?:[/~^][A-Za-z0-9._\-]{0,99})*")
+_TIMESTAMP_RE = re.compile(r"TIMESTAMP\('\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?'\)", re.IGNORECASE)
+
+
+def _sql_tarih(deger: object, tur: str) -> str:
+    """ISO tarih literali (YYYY-MM-DD[ HH:MM:SS]); aksi `ValueError`."""
+    s = str(deger).strip()
+    if not _TARIH_RE.fullmatch(s):
+        raise ValueError(f"geçersiz {tur} (ISO tarih bekleniyor): {deger!r}")
+    return s
+
+
+def _guvenli_ref(ref: object) -> str:
+    """Dolt ref'i (branch · commit hash · HEAD~N · HEAD^^): harf/rakam/._- ve "/~^" ayırıcı; ".." YOK."""
+    s = str(ref).strip()
+    if ".." in s or "//" in s or s.endswith("/") or not _HAM_REF_RE.fullmatch(s):
+        raise ValueError(f"geçersiz Dolt ref: {ref!r}")
+    return s
+
+
 def _as_of(table: str, as_of: str | None) -> str:
     """`AS OF` ekini üret. as_of: 'HEAD~50' | commit hash | "TIMESTAMP('2024-01-02')"."""
     if not as_of:
         return table
     if as_of.upper().startswith("TIMESTAMP("):
-        return f"{table} AS OF {as_of}"
-    return f"{table} AS OF '{as_of}'"
+        if not _TIMESTAMP_RE.fullmatch(as_of.strip()):
+            raise ValueError(f"geçersiz AS OF zaman damgası: {as_of!r}")
+        return f"{table} AS OF {as_of.strip()}"
+    return f"{table} AS OF '{_guvenli_ref(as_of)}'"
 
 
 def _quote_sym(symbol: str) -> str:
-    """Tek sembolü SQL literaline çevir (tırnak enjeksiyonunu kırp)."""
-    return "'" + symbol.upper().replace("'", "") + "'"
+    """Tek sembolü SQL literaline çevir. Tur-132: tırnak kırpmak yerine sembol deseni (geçersiz → ValueError)."""
+    from nihai.data.yol_guvenligi import guvenli_sembol
+    return "'" + guvenli_sembol(symbol) + "'"
 
 
 def volatility_history(symbols: str | list[str], *,
@@ -232,9 +263,9 @@ def volatility_history(symbols: str | list[str], *,
     for i, sym in enumerate(syms):
         where = [f"act_symbol = {_quote_sym(sym)}"]
         if start:
-            where.append(f"date >= '{start}'")
+            where.append(f"date >= '{_sql_tarih(start, 'start')}'")
         if end:
-            where.append(f"date <= '{end}'")
+            where.append(f"date <= '{_sql_tarih(end, 'end')}'")
         sql = (
             "SELECT date, act_symbol, iv_current, iv_year_high, iv_year_low, "
             "hv_current, hv_year_high, hv_year_low "
@@ -264,9 +295,9 @@ def option_chain(symbol: str, *, date: str, expiration: str | None = None,
     orada gamma sabit 0.02, theta = -prim/dte idi; burada ölçülmüş değerler var.
     Sunucuda ORDER BY YOK (PK öneki dışı sıralama zaman aşımı yapıyor) → istemcide.
     """
-    where = [f"act_symbol = {_quote_sym(symbol)}", f"date = '{date}'"]
+    where = [f"act_symbol = {_quote_sym(symbol)}", f"date = '{_sql_tarih(date, 'date')}'"]
     if expiration:
-        where.append(f"expiration = '{expiration}'")
+        where.append(f"expiration = '{_sql_tarih(expiration, 'expiration')}'")
     sql = (
         "SELECT date, act_symbol, expiration, strike, call_put, bid, ask, vol, "
         "delta, gamma, theta, vega, rho "
@@ -329,6 +360,10 @@ def _resolve_ref(ref: str) -> str:
     return resolved
 
 
+_TABLO_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,99}")
+
+
 def bulk_csv(table: str, *, ref: str | None = None, max_age_days: int = 7,
              force: bool = False) -> Path | None:
     """Tüm tabloyu TEK istekte CSV olarak indir → yerel dosya yolu döndür.
@@ -346,8 +381,11 @@ def bulk_csv(table: str, *, ref: str | None = None, max_age_days: int = 7,
     if requests is None:
         logger.warning("[dolt] requests yok — toplu indirme atlandı")
         return None
-    ref = _resolve_ref(ref) if ref else DOLT_BRANCH
-    safe_ref = ref.replace("/", "_").replace("~", "-")
+    # Tur-131 (BULGU-131-K5, Gemini 4. denetim): `table` doğrulanmıyordu; `ref`te yalnız "/" temizleniyordu
+    # (Windows "\\" ve ":" yol ayırıcısıdır). Pano aracı tabloyu seçim listesiyle sınırlıyor; bu katman bağımsız savunma.
+    table = guvenli_ad(table, _TABLO_RE, "Dolt tablosu")
+    ref = _guvenli_ref(_resolve_ref(_guvenli_ref(ref))) if ref else DOLT_BRANCH
+    safe_ref = guvenli_ad(ref.replace("/", "_").replace("~", "-"), _REF_RE, "Dolt ref")
     dest = DOLT_CACHE_DIR / f"{table}__{safe_ref}.csv"
 
     if dest.exists() and not force:
@@ -356,9 +394,9 @@ def bulk_csv(table: str, *, ref: str | None = None, max_age_days: int = 7,
             logger.info(f"[dolt] {dest.name} taze ({age_days:.1f} gün) — indirilmedi")
             return dest
 
-    url = f"https://www.dolthub.com/csv/{DOLT_REPO}/{ref}/{table}"
+    url = f"https://www.dolthub.com/csv/{DOLT_REPO}/{quote(ref, safe='/~^')}/{table}"
     DOLT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(f".csv.indiriliyor-{os.getpid()}")
+    tmp = tmp_path(dest)
     logger.info(f"[dolt] {table} indiriliyor ({url}) …")
     t0 = time.time()
     try:
@@ -370,7 +408,7 @@ def bulk_csv(table: str, *, ref: str | None = None, max_age_days: int = 7,
                     fh.write(chunk)
                     written += len(chunk)
         # Yarım indirmeyi ASLA yayımlama: ancak tamamlandıktan sonra yerine koy
-        tmp.replace(dest)
+        atomic_replace(tmp, dest)
         logger.info(f"[dolt] {table}: {written / (1 << 20):.1f} MB, "
                     f"{time.time() - t0:.0f} sn → {dest.name}")
         return dest
@@ -404,7 +442,7 @@ def _build_sidecar(csv_path: Path, dest: Path, chunksize: int) -> bool:
         import pyarrow.parquet as pq
     except ImportError:
         return False
-    tmp = dest.with_suffix(f".parquet.yaziliyor-{os.getpid()}")
+    tmp = tmp_path(dest)
     writer = None
     try:
         for chunk in pd.read_csv(csv_path, chunksize=chunksize):
@@ -416,7 +454,7 @@ def _build_sidecar(csv_path: Path, dest: Path, chunksize: int) -> bool:
             return False                      # boş CSV → yan dosya kurma
         writer.close()
         writer = None
-        tmp.replace(dest)
+        atomic_replace(tmp, dest)
         return True
     except Exception as e:
         logger.warning(f"[dolt] parquet yan dosyası kurulamadı ({dest.name}): {e}")
@@ -457,15 +495,24 @@ def read_bulk(path: str | Path | None, *, cols: list[str] | None = None,
     if not path.exists():
         return empty
     syms = None if symbols is None else sorted({s.upper() for s in symbols})
+    # Tur-132 (BULGU-132-Y27, Gemini 5. denetim): `cols` süzme kolonunu (act_symbol / date) içermeyince `select`
+    # KeyError atıp yakalanıyor ve SESSİZCE boş dönüyordu. Süzme kolonları okumaya eklenir, süzmeden sonra düşer.
+    ek: list[str] = []
+    if cols is not None:
+        if syms is not None and "act_symbol" not in cols:
+            ek.append("act_symbol")
+        if (start is not None or end is not None) and "date" not in cols:
+            ek.append("date")
+    okunacak = None if cols is None else list(cols) + ek
 
     def select(frame):
         if syms is not None:
-            frame = frame[frame["act_symbol"].str.upper().isin(syms)]
+            frame = frame[frame["act_symbol"].astype(str).str.upper().isin(syms)]
         if start is not None:
             frame = frame[frame["date"].astype(str) >= start]
         if end is not None:
             frame = frame[frame["date"].astype(str) <= end]
-        return frame
+        return frame.drop(columns=ek) if ek else frame
 
     side = _sidecar_path(path)
     ready = side.exists() and side.stat().st_mtime >= path.stat().st_mtime
@@ -473,17 +520,24 @@ def read_bulk(path: str | Path | None, *, cols: list[str] | None = None,
         ready = _build_sidecar(path, side, chunksize)
     if ready:
         try:
+            import pyarrow as pa
+            import pyarrow.compute as pc
             import pyarrow.parquet as pq
             names = pq.ParquetFile(side).schema_arrow.names
-            want = [c for c in names if cols is None or c in cols]   # DOSYA sırası korunur
-            filt = [("act_symbol", "in", syms)] if syms is not None else None
-            return select(pq.read_table(side, columns=want, filters=filt).to_pandas()).reset_index(drop=True)
+            want = [c for c in names if okunacak is None or c in okunacak]   # DOSYA sırası korunur
+            tbl = pq.read_table(side, columns=want)
+            if syms is not None:
+                # Tur-132 (BULGU-132-Y27): pyarrow `in` süzmesi büyük/küçük harfe DUYARLIYDI → CSV yolu "aapl"
+                # satırını yakalarken yan dosya yolu kaybediyordu (2 ↔ 1 satır). Süzme BÜYÜK harfe katlanmış kolonda.
+                tbl = tbl.filter(pc.is_in(pc.utf8_upper(tbl["act_symbol"].cast(pa.string())),
+                                          value_set=pa.array(syms, type=pa.string())))
+            return select(tbl.to_pandas()).reset_index(drop=True)
         except Exception as e:
             logger.warning(f"[dolt] parquet yan dosyası okunamadı ({side.name}): {e} — CSV'ye düşülüyor")
 
     frames: list[pd.DataFrame] = []
     try:
-        for chunk in pd.read_csv(path, usecols=cols, chunksize=chunksize):
+        for chunk in pd.read_csv(path, usecols=okunacak, chunksize=chunksize):
             chunk = select(chunk)
             if not chunk.empty:
                 frames.append(chunk)
@@ -501,13 +555,18 @@ def prepare_option_history(frame: pd.DataFrame, symbol: str) -> pd.DataFrame:
     if (not isinstance(frame, pd.DataFrame) or not required.issubset(frame.columns)
             or not isinstance(symbol, str) or not symbol.strip()):
         return pd.DataFrame()
-    data = frame.loc[frame["act_symbol"].str.upper() == symbol.upper()].copy()
+    data = frame.loc[
+        frame["act_symbol"].astype("string").str.strip().str.upper() == symbol.strip().upper()
+    ].copy()
     n_raw = len(data)
     for col in ("date", "expiration"):
         dates = pd.to_datetime(data[col], errors="coerce")
         # Gün içi kotasyonu gece yarısına çekmek kapanış kararına gelecek veri sızdırır.
         data[col] = dates.where(dates == dates.dt.normalize()) if col == "date" else dates.dt.normalize()
-    data["call_put"] = data["call_put"].str.lower().map({"call": "c", "put": "p", "c": "c", "p": "p"})
+    data["call_put"] = (
+        data["call_put"].astype("string").str.strip().str.lower()
+        .map({"call": "c", "put": "p", "c": "c", "p": "p"})
+    )
     for col in ("strike", "bid", "ask", "vol", "delta", "gamma", "theta", "vega"):
         data[col] = pd.to_numeric(data[col], errors="coerce") if col in data else np.nan
     valid = (np.isfinite(data[["strike", "bid", "ask"]]).all(axis=1)

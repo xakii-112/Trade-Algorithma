@@ -80,6 +80,17 @@ def makro_gunluk(gunler: pd.DatetimeIndex, since: str) -> pd.DataFrame:
     kirpik = list(ham.attrs.get("kirpik") or [])
     if kirpik:
         logger.warning(f"[babmacro] KIRPIK seri(ler): {kirpik} — o dönemde ölçüm yok")
+    # Tur-132 (BULGU-132-Y20, Gemini 5. denetim): FRED `observation_date` verinin AİT olduğu gündür, BİLİNDİĞİ gün
+    # değil. Haftalık NFCI Cuma'ya tarihlenir, ertesi ÇARŞAMBA yayımlanır (622/622 satır Cuma) → Cuma değeri Pazartesi/
+    # Salı kararlarına giriyordu. `macro_regime.PUBLICATION_LAG` (tek kaynak: NFCI 5, T10Y2Y 1 gün) kadar indeks
+    # ileri kaydırılır; kaydırılmış gün işlem günü değilse sonraki işlem gününe ffill ile taşınır.
+    from nihai.data.macro_regime import DEFAULT_LAG_DAYS, PUBLICATION_LAG
+    kayik = {}
+    for c in ham.columns:
+        s = ham[c].dropna()
+        s.index = s.index + pd.Timedelta(days=PUBLICATION_LAG.get(str(c), DEFAULT_LAG_DAYS))
+        kayik[c] = s
+    ham = pd.DataFrame(kayik)
     d = ham.reindex(ham.index.union(gunler)).ffill(limit=MACRO_FFILL_LIMIT).reindex(gunler)
     for c in MACRO_SERIES:
         if c in d.columns:

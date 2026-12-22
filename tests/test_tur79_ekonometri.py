@@ -187,7 +187,10 @@ def test_figarch_recovery_and_scale(seed: int) -> None:
     ll = -.5 * np.sum(np.log(2 * np.pi * sigma2) + (x - x.mean()) ** 2 / sigma2)
     assert abs(ll - fit['loglik']) < 1e-8
     assert abs(sigma2[-1] - fit['last_sigma2']) < 1e-10
-    assert abs(fit['lambda_toplam'] - _binomial_weights(fit['d'], fit['beta'], fit['phi'], 1000).sum()) < 1e-12
+    # Tur-128 (BULGU-128-50): λ(L) = C(L)/(1 − βL) — toplanan λ_k'lardır (C(1) = 1 − β değil); d > 0'da λ(1) → 1.
+    from scipy.signal import lfilter
+    lam = lfilter([1.0], [1.0, -fit['beta']], _binomial_weights(fit['d'], fit['beta'], fit['phi'], 1000))
+    assert abs(fit['lambda_toplam'] - lam.sum()) < 1e-10
     big = E.figarch_fit(x * 100)
     assert big is not None
     for key in ['d', 'beta', 'phi']:

@@ -14,6 +14,7 @@ PDF Referansları:
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -27,6 +28,23 @@ OPTION_FEES = {
     "orf_per_contract": 0.05,        # exchange ücretleri ~
     "sec_taf_estimate": 0.03,        # satışta SEC + TAF (yaklaşık)
 }
+
+# Madde 13 (Tur-127) — Reg T: uzun opsiyon (≤9 ay vade) primi TAMAMEN nakitle ödenir, marjinlenemez.
+_REG_T_LONG_OPTION = 1.0
+
+# Tur-195 (N1): özkaynak oranlı nominal tavanı + asgari stop mesafesi. False YALNIZ `backtest.onkayit_boyutu()`
+# içinde: kilitli ileri sınamaların (kripto 2026-09-25, σ_ML21 2026-09-27) motor sürümü bu kurallardan ÖNCEDİR
+# (ön-kayıt §4 — üretim düzeltmesi geri alınmaz, sınama motorun o sürümüyle sürer).
+_N1_KURALLARI = True
+
+
+def _etkin_stop_mesafesi(entry: float, stop: float) -> float:
+    """Boyutlamada kullanılan hisse başı risk: gerçek stop mesafesi, ama `MIN_STOP_DISTANCE_PCT`×giriş'ten az değil."""
+    mesafe = max(abs(entry - stop), 0.01)
+    taban = CONFIG.portfolio.min_stop_distance_pct
+    if _N1_KURALLARI and not isinstance(taban, bool) and taban > 0 and math.isfinite(taban):
+        mesafe = max(mesafe, entry * taban)
+    return mesafe
 
 
 def pdt_sessions(today: date, n: int) -> list[date]:
@@ -72,6 +90,9 @@ class VirtualPosition:
     # "brüt maruziyet ÖLÇÜLEMİYOR" açık kalemi). Kapanışta değil AÇILIŞTA belirlenir:
     # çıkış farklı bir thread'den (ana döngü / pano / watchdog) gelebilir.
     tier: str = ""
+    # Tur-130 (BULGU-130-64): DOLUM günü (ISO) — backtest giriş damgası karar barı olduğundan PDT "aynı gün aç-kapat"
+    # denetimi bunu okur. Canlıda boş (giriş damgası zaten dolum anı).
+    dolum_gunu: str = ""
     # Tur-89 (BULGU-89-5): pozisyonu açan stratejinin adı. Tracker bellekte yaşar ve yeniden
     # başlatmada yeniden kurulur; ad pozisyonda taşınmadığı için taşınan pozisyonlar deftere
     # varsayılan "EventBreakout V1" ile düşüyordu (aynı strateji iki adla, planlanan RR 0).
@@ -87,11 +108,30 @@ class VirtualPosition:
     en_iyi_fiyat: float = 0.0
     en_kotu_fiyat: float = 0.0
     bar_sayisi: int = 0
+    # Tur-109 (BULGU-109-1): son İŞLENEN 1m barın BAŞLANGICI (ET, saat dilimsiz ISO). Canlı döngü her turda yalnız
+    # SON barı okuyordu → süreç ya da hub kapalıyken geçen barlar hiç görülmüyor, ilk turda o anın fiyatından
+    # "GAP_STOP" yazılıyordu (9/12/15 Eki: 9 kapanış). İmleç kaçırılan barları sırayla işletir. "" = bilinmiyor.
+    son_bar_ts: str = ""
+    # Tur-128 (BULGU-128-8): GİRİŞTEKİ stop. Tracker'ın `initial_stop`'u bellekte yaşar; yeniden başlatmada o anki
+    # (lehe kaymış) stoptan kuruluyordu → quant'ta stop başabaşa gelmişse risk 0 görülüp izleyen stop DONUYOR, TA'da
+    # 1R 5× küçülüp sahte MFE_GIVEBACK/sıkışmış trailing doğuyordu. 0 = ölçülmedi (eski state.json kayıtları).
+    ilk_stop: float = 0.0
+    # Tur-174 (BULGU-174-1): pozisyona UYGULANMIŞ son hisse bölünmesinin tarihi (ISO). Madde 25 — gün içi barlar her çekimde
+    # güncel bölünme tabanına düzeltilir; pozisyonun fiyat alanları da `nihai.risk.bolunme` ile aynı tabana çekilir. Alan
+    # state.json'da kalıcıdır → yeniden başlatmada aynı bölünme iki kez uygulanmaz. "" = uygulanmadı.
+    bolunme_uygulanan: str = ""
+    # Tur-201 (BULGU-201-1): pozisyona uygulanmış son nakit temettünün ex-günü (ISO) — `nihai.risk.temettu`. "" = yok.
+    temettu_uygulanan: str = ""
 
     @property
     def unrealized_pnl(self) -> float:
         """Son mark'a göre gerçekleşmemiş PnL (komisyon hariç)."""
-        if self.last_mark <= 0:
+        if (isinstance(self.last_mark, bool) or not isinstance(self.last_mark, (int, float))
+                or isinstance(self.entry_price, bool) or not isinstance(self.entry_price, (int, float))
+                or isinstance(self.quantity, bool) or not isinstance(self.quantity, (int, float))):
+            return 0.0
+        if not (math.isfinite(self.last_mark) and self.last_mark > 0
+                and math.isfinite(self.entry_price) and math.isfinite(self.quantity)):
             return 0.0
         mult = 100 if self.asset_type == "option" else 1
         sign = +1 if self.side == "LONG" else -1
@@ -108,7 +148,17 @@ class VirtualPosition:
         """
         if self.asset_type == "option":
             return self.entry_price * 100 * abs(self.quantity)
-        return abs(self.entry_price - self.stop) * abs(self.quantity)
+        # Tur-128 (BULGU-128-7, Gemini 3. tur): YÖN-DUYARLI. `abs()` iki yönü de saydı ama stop girişin LEHİNE
+        # geçince (izleyen/başabaş stop kâra kilitlendiğinde) kilitli KÂRI risk sayıyordu: giriş 100, stop 185,
+        # 100 adet → 8.500 $ "risk" — kazanan portföy brüt-risk tavanını doldurup yeni işlemi bloke ediyordu.
+        # Sermayeye risk = stopun girişin ALEYHİNDEKİ kısmı; SHORT yine sayılır (eski hatanın kapanışı korunur).
+        # Varsayılan KAPALI (`RISK_TAVAN_PIYASA`): q0/q1 ileri sınama kilidini değiştirir → operatör kararı.
+        if not CONFIG.portfolio.tavan_piyasa_degeri:
+            return abs(self.entry_price - self.stop) * abs(self.quantity)
+        aleyhte = (self.entry_price - self.stop) if self.side == "LONG" else (self.stop - self.entry_price)
+        if self.stop <= 0:
+            aleyhte = self.entry_price          # stopsuz: eski abs() ile aynı (tüm nominal)
+        return max(aleyhte, 0.0) * abs(self.quantity)
 
     @property
     def notional(self) -> float:
@@ -123,7 +173,7 @@ class VirtualPosition:
         Long put ve short hisse 'ayı'dır; long call ve long hisse 'boğa'dır.
         """
         if self.asset_type == "option":
-            bullish = (self.option_type == "c")
+            bullish = ((self.option_type or "").strip().lower() == "c")
             base = +1 if bullish else -1
             return base if self.side == "LONG" else -base
         return +1 if self.side == "LONG" else -1
@@ -132,6 +182,31 @@ class VirtualPosition:
     def signed_notional(self) -> float:
         """Madde 14 — Yönsel nominal (net uzun-kısa maruziyet için)."""
         return self.notional * self.directional_sign
+
+
+def _sonlu_pozitif(x) -> bool:
+    if isinstance(x, bool):
+        return False
+    try:
+        return math.isfinite(float(x)) and float(x) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _sonlu_mu(x) -> bool:
+    if isinstance(x, bool):
+        return False
+    try:
+        return math.isfinite(float(x))
+    except (TypeError, ValueError):
+        return False
+
+
+def _isaretli_nominal(p: VirtualPosition) -> float:
+    """|nominal| PİYASA değeriyle (son işaret; yoksa giriş fiyatı) — alım gücü için (Tur-128, BULGU-128-11)."""
+    fiyat = p.last_mark if _sonlu_pozitif(p.last_mark) else p.entry_price
+    mult = 100 if p.asset_type == "option" else 1
+    return abs(fiyat * abs(p.quantity) * mult)
 
 
 @dataclass
@@ -154,12 +229,16 @@ class PortfolioState:
     # Tur-90 (BULGU-90-4): her day-trade'in ET işlem günü. PDT penceresi artık bundan YÜRÜYEN
     # (son N NYSE seansı) kurulur; `day_trades_count` o pencerenin sayımıdır (pano/uyarı okur).
     day_trade_dates: list[date] = field(default_factory=list)
+    # Tur-136 (BULGU-136-O1): seans başındaki açık K/Z (son işaretlere göre). `daily_pnl` yalnız KAPANAN işlemleri
+    # toplar; günlük zarar freni (RISK_TAVAN_PIYASA açıkken) bugünkü değişimi `daily_pnl + open_pnl − bu` ile ölçer.
+    gun_basi_acik_kz: float = 0.0
 
     @property
     def open_pnl(self) -> float:
-        """Açık pozisyonların K/Z toplamı. NLV = `equity` (gerçekleşmiş) + bu; kurallar (PDT eşiği, boyut) `equity` ile
-        çalışır. Tur-106 (BULGU-106-7/25): pano, Telegram `/status` ve terminal panosu aynı tanımı okur."""
-        return sum(p.unrealized_pnl for p in self.open_positions)
+        """Açık pozisyonların K/Z toplamı. NLV = `equity` (gerçekleşmiş) + bu; boyutlama `equity` ile çalışır,
+        PDT eşiği Tur-127'den beri `min(equity, NLV)` ile (açık zarar kilidi devreye sokar).
+        Tur-106 (BULGU-106-7/25): pano, Telegram `/status` ve terminal panosu aynı tanımı okur."""
+        return sum(u for u in (p.unrealized_pnl for p in self.open_positions) if math.isfinite(u))
 
     def register_day_trade(self, et_gun: date) -> None:
         self.day_trade_dates.append(et_gun)
@@ -215,8 +294,15 @@ class PortfolioState:
             if p.beta is None:
                 unmeasured += 1
                 continue
+            try:
+                beta_val = float(p.beta) if not isinstance(p.beta, bool) else float("nan")
+            except (TypeError, ValueError):
+                beta_val = float("nan")
+            if not math.isfinite(beta_val):
+                unmeasured += 1          # Tur-201 (BULGU-201-7): bozuk beta 1,0 UYDURULUP "ölçüldü" sayılıyordu
+                continue
             measured += 1
-            contrib = p.signed_notional * float(p.beta)
+            contrib = p.signed_notional * beta_val
             net_beta += contrib
             gross_beta += abs(contrib)
         total = measured + unmeasured
@@ -239,8 +325,26 @@ class PortfolioState:
             self.daily_pnl = 0.0
             self.consecutive_stops = 0
             self.last_session_date = today
+            # Tur-136 (BULGU-136-O1): bugünün K/Z değişiminin tabanı. Sonlu değilse 0 (tek NaN işaret freni susturmasın).
+            _ak = self.open_pnl
+            self.gun_basi_acik_kz = _ak if math.isfinite(_ak) else 0.0
             return True
         return False
+
+    def gunluk_kz(self, piyasa: bool) -> float:
+        """Madde 10'un ölçtüğü günlük K/Z. piyasa=False: yalnız kapanan işlemler (eski tanım, bit-denk). piyasa=True:
+        kapananlar + açık pozisyonların seans başından bu yana DEĞİŞİMİ (= bugünkü MTM özkaynak değişimi). Tur-136."""
+        if not piyasa:
+            return self.daily_pnl
+        if not (math.isfinite(self.daily_pnl) and math.isfinite(self.gun_basi_acik_kz)):
+            return float("nan")
+        _ak = self.open_pnl
+        if not math.isfinite(_ak):
+            # Tur-157 (BULGU-157-K2, Gemini 9. nesil): eskiden `daily_pnl`e dönülüyordu → TEK bir sonlu olmayan işaret
+            # bütün portföyün gerçek açık zararını sıfırlıyor, günlük zarar freni açılıyordu. Sonlu işaretli pozisyonlar
+            # sayılmaya devam eder (yazıcılar artık NaN işaret yazmıyor; bu, eski state'e karşı ikinci savunma).
+            _ak = sum(u for u in (p.unrealized_pnl for p in self.open_positions) if math.isfinite(u))
+        return self.daily_pnl + _ak - self.gun_basi_acik_kz
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +360,10 @@ class RiskCheck:
 class RiskManager:
     def __init__(self, state: PortfolioState):
         self.state = state
+        # Tur-128 (BULGU-128-9, Gemini 3. tur): PDT yürüyen penceresinin "bugün"ü. None = canlı (ET duvar saati).
+        # Backtest simülasyon gününü yazar: eskiden pencere her zaman makinenin bugününe göre tazeleniyordu → 2023-25
+        # tarihli simüle day-trade'ler ilk boyutlamada siliniyor, tarihsel koşuda PDT freni hiç devreye girmiyordu.
+        self.as_of: date | None = None
         # A4 — piyasa rejimi risk çarpanı (1.0 = etkisiz) + etiket (karar-desteği için
         # panoda/uyarıda gösterilir). Canlı döngü compute_regime ile günceller; backtest
         # ise regime_multiplier_series'i bar-bazlı uygular (etiket orada kullanılmaz).
@@ -270,9 +378,17 @@ class RiskManager:
     # A4 — rejim çarpanı (CONFIG.regime açıksa) ÇARPIMSAL istiflenir.
     def _current_risk_pct(self, base_pct: float) -> float:
         pct = base_pct
-        if self.state.ath_equity > 0:
-            dd = (self.state.ath_equity - self.state.equity) / self.state.ath_equity
-            if dd >= CONFIG.risk.drawdown_throttle_threshold:
+        if not (_sonlu_mu(self.state.equity) and _sonlu_mu(self.state.ath_equity)
+                and _sonlu_mu(self.state.open_pnl) and float(self.state.ath_equity) >= 0.0):
+            pct *= CONFIG.risk.drawdown_risk_multiplier
+        elif self.state.ath_equity > 0:
+            # Tur-136 (BULGU-136-O2): yarılama gerçekleşmiş özkaynağa, sert durdurma (`_entry_blocked`) min(özkaynak, NLV)'ye
+            # bakıyordu — açık zararda durdurma devreye girip yarılama girmeyebiliyordu (iki "düşüş" tanımı). Piyasa-değeri
+            # bayrağı açıkken ikisi AYNI tabanı kullanır; kapalıyken bit-denk (ileri sınama kilidi, bkz. config).
+            taban = (min(self.state.equity, self.state.equity + self.state.open_pnl)
+                     if CONFIG.portfolio.tavan_piyasa_degeri else self.state.equity)
+            dd = (self.state.ath_equity - taban) / self.state.ath_equity
+            if not math.isfinite(dd) or dd >= CONFIG.risk.drawdown_throttle_threshold:
                 pct *= CONFIG.risk.drawdown_risk_multiplier
         if CONFIG.regime.enable_regime_risk:
             pct *= self.regime_multiplier
@@ -301,7 +417,17 @@ class RiskManager:
         pct = CONFIG.risk.daily_max_loss_pct
         if pct <= 0:
             return False  # 0/negatif -> gunluk kayip freni devre disi (DAILY_MAX_LOSS_PCT)
-        return self.state.daily_pnl <= -self.state.equity * pct
+        # Tur-136 (BULGU-136-O1): eskiden yalnız KAPANAN işlemler; çok günlük quant pozisyonunda %15'lik boşluk günü
+        # pozisyon kapanana dek freni hiç tetiklemiyordu. Piyasa-değeri bayrağı açıkken açık K/Z'nin bugünkü değişimi
+        # de sayılır (`PortfolioState.gunluk_kz`); kapalıyken eski tanım (bit-denk).
+        gunluk = (self.state.gunluk_kz(CONFIG.portfolio.tavan_piyasa_degeri)
+                  if hasattr(self.state, "gunluk_kz") else self.state.daily_pnl)
+        if (isinstance(gunluk, bool) or not isinstance(gunluk, (int, float))
+                or isinstance(self.state.equity, bool) or not isinstance(self.state.equity, (int, float))
+                or not math.isfinite(gunluk) or not math.isfinite(self.state.equity)
+                or self.state.equity <= 0.0):
+            return True  # fail-closed: bozuk/NaN günlük K/Z veya <=0 özkaynakta yeni giriş açılamaz
+        return gunluk <= -self.state.equity * pct
 
     def consecutive_stops_cooldown(self) -> bool:
         n = CONFIG.risk.consecutive_stops_cooldown
@@ -324,19 +450,25 @@ class RiskManager:
         Ölçüldü (Tur-62, `data/trades.csv` 544 kapanış, 2026-07-06→08-31): kapanışların
         **%82,5'i (449) aynı-gün** round-trip, 13 günde günlük 3 sınırı aşılmış (azami 89).
         Yani bu strateji küçük hesapta pratikte KOŞAMAZ. Canlı hesapta fren yine de ATIL:
-        `nlv_after` aralığı 294.296$–645.264$, eşiğin 11,8 katı — bağlanması BİT-DENK.
+        `nlv_after` aralığı [gizli]–[gizli], eşiğin 11,8 katı — bağlanması BİT-DENK.
         Atıl olması sessiz kalmasını gerektirmez; `.env.example` `INITIAL_EQUITY=25000`
         ile geliyor ve tek bir kayıp eşiğin altına düşürür."""
         if not CONFIG.regulation.pdt_enabled:
             return False  # PDT ön-kontrolü devre dışı (config.regulation.pdt_enabled)
-        if self.state.equity >= CONFIG.regulation.pdt_threshold_equity:
+        # Tur-127 (BULGU-127-8): FINRA eşiği HESAP DEĞERİdir (açık pozisyonlar dahil), docstring de "NLV" diyordu;
+        # kod yalnız gerçekleşmiş `equity`'ye bakıyordu → açık zararla NLV 25 k$'ın altındayken kilit açık kalıyordu.
+        # `min(equity, NLV)`: açık ZARAR kilidi devreye sokar, gün-içi kâğıt KÂR kilidi gevşetmez (FINRA da
+        # gün-içi kârla açmaz). Açık pozisyon yoksa ya da açık K/Z ≥ 0 ise eskisiyle bit-denk.
+        hesap = min(self.state.equity, self.state.equity + self.state.open_pnl)
+        if hesap >= CONFIG.regulation.pdt_threshold_equity:
             return False
         # NLV < $25k → 5 iş günü içinde max 3 day-trade (sınır: BULGU-62-4'te 10'dan 3'e).
         # Tur-90 (BULGU-90-4): Tur-62'nin ponytail notu "hesap eşiğin altına inerse iş-günü
-        # takvimine bağla" diyordu; hesap 22 Eyl'de 19,5 k$'a indi. Pencere artık yürüyen son N
+        # takvimine bağla" diyordu; hesap 22 Eyl'de [gizli]a indi. Pencere artık yürüyen son N
         # NYSE seansıdır ve gün ET'dir (eskiden `date.today()` = makinenin TR tarihi, 7 sa ileri).
         from nihai.data.market_calendar import now_et_naive
-        n = self.state.pdt_refresh(now_et_naive().date(), CONFIG.regulation.pdt_lookback_days)
+        gun = self.as_of if self.as_of is not None else now_et_naive().date()
+        n = self.state.pdt_refresh(gun, CONFIG.regulation.pdt_lookback_days)
         return n >= CONFIG.regulation.pdt_max_day_trades_under_threshold
 
     # Madde 9, 10, 23 — YENİ POZİSYON frenleri TEK YERDE (Tur-62).
@@ -346,6 +478,19 @@ class RiskManager:
     # iki yola da düşer, çünkü düşmemesi için ayrı bir hamle gerekir.
     def _entry_blocked(self) -> str | None:
         """Yeni pozisyon açmayı engelleyen fren varsa SEBEBİ, yoksa None."""
+        # Tur-161 (11K-5) + Tur-187 (15Y-1): sonlu olmayan/<=0 portföy/ATH/open_pnl durumunda fail-closed kapı.
+        if not (_sonlu_pozitif(self.state.equity) and _sonlu_mu(self.state.cash_balance)
+                and _sonlu_mu(self.state.ath_equity) and float(self.state.ath_equity) >= 0.0
+                and _sonlu_mu(self.state.open_pnl)):
+            return "INVALID_PORTFOLIO_STATE"
+        dd_esik = CONFIG.risk.max_drawdown_halt
+        if dd_esik > 0 and self.state.ath_equity > 0:
+            taban = min(self.state.equity, self.state.equity + self.state.open_pnl)
+            # Tur-131 (BULGU-131-M6, Gemini 4. denetim): `1 - taban/ath` tam %10/%20 düşüşte 0,0999…98 verip freni
+            # atlıyordu; `_current_risk_pct` ile aynı `(ath − taban)/ath` biçimi tam eşitlikte TAM eşik verir.
+            dd = (self.state.ath_equity - taban) / self.state.ath_equity
+            if not math.isfinite(dd) or dd >= dd_esik:
+                return f"MAX_DRAWDOWN_HALT_{dd_esik*100:.0f}%"
         if self.daily_loss_breach():
             return "DAILY_MAX_LOSS_HIT"
         if self.consecutive_stops_cooldown():
@@ -367,16 +512,18 @@ class RiskManager:
         üretilir ama `coverage` ALANIYLA BİRLİKTE — okuyan eksik ölçümü görmeden sayıyı
         portföyün tamamı sanamaz."""
         eq = self.state.equity
-        if eq <= 0:
+        if not _sonlu_pozitif(eq):
             return None
         exp = self.state.beta_exposure()
         if exp["measured"] == 0:
             return None
         limit = eq * CONFIG.portfolio.max_net_directional_pct
         net = exp["net_beta_dollars"]
-        if abs(net) <= limit:
+        if not math.isfinite(net) or abs(net) <= limit:
             return None
         excess = abs(net) - limit
+        if not math.isfinite(excess) or excess <= 0.0:
+            return None
         out = {
             "benchmark": CONFIG.regime.benchmark,
             "side": "SHORT" if net > 0 else "LONG",   # ters bacak
@@ -387,8 +534,10 @@ class RiskManager:
             "unmeasured": exp["unmeasured"],
             "shares": None,
         }
-        if bench_price and bench_price > 0:
-            out["shares"] = int(excess // float(bench_price))
+        if _sonlu_pozitif(bench_price) and bench_price is not None:
+            q = excess // float(bench_price)
+            if math.isfinite(q):
+                out["shares"] = int(q)
         return out
 
     # Madde 14, 12 — Portföy tavanları
@@ -401,19 +550,48 @@ class RiskManager:
         # (a) Açık pozisyon sayısı tavanı
         if len(self.state.open_positions) >= caps.max_open_positions:
             return True, f"MAX_OPEN_POSITIONS_{caps.max_open_positions}"
+        # Tur-132 (BULGU-132-M1, Gemini 5. denetim): NaN `new_risk` / `new_signed_notional` (ya da NaN `last_mark`'lı açık
+        # pozisyon) her `>` kıyasında False döndüğü için brüt-risk ve net-yönsel tavanları atlanıp (False, "OK")
+        # dönüyordu. Ölçülemeyen risk tavanı GEÇEMEZ (fail-closed).
+        try:
+            _girdiler = (float(new_risk), float(new_signed_notional))
+        except (TypeError, ValueError):
+            return True, "RISK_GIRDISI_SAYI_DEGIL"
+        if not all(math.isfinite(v) for v in _girdiler):
+            return True, "RISK_GIRDISI_SONLU_DEGIL"
+        # Tur-130 (BULGU-130-48, Gemini 3. denetim): `RISK_TAVAN_PIYASA` açıkken `_magnitude_cap_units` net yönsel ve
+        # brüt riski piyasa değeri + min(özkaynak, NLV) tabanıyla hesaplıyordu ama BU kapı bayrağı hiç okumuyordu → %50
+        # düşmüş LONG varken MTM'de risk AZALTAN SHORT hedge (boyutlayıcı 500 hisse onaylıyor) bayat giriş nominaliyle
+        # NET_DIRECTIONAL_CAP_75%_+80% diye reddediliyordu. Bayrak açıkken iki kapı AYNI tabanı kullanır; kapalıyken
+        # davranış BİT-DENK (kilit).
+        piyasa = CONFIG.portfolio.tavan_piyasa_degeri
+        eq_taban = min(self.state.equity, self.state.equity + self.state.open_pnl) if piyasa else self.state.equity
         # (b) Brüt risk tavanı
         gross_risk = sum(p.risk_dollars for p in self.state.open_positions) + new_risk
-        if gross_risk > self.state.equity * caps.max_gross_risk_pct:
+        if not math.isfinite(gross_risk) or gross_risk > eq_taban * caps.max_gross_risk_pct:
             return True, f"GROSS_RISK_CAP_{caps.max_gross_risk_pct*100:.0f}%"
         # (c) Sektör/korelasyon tavanı (Madde 12)
         sector_count = sum(1 for p in self.state.open_positions if p.sector == new_sector)
         if sector_count >= caps.max_per_sector_positions:
             return True, f"SECTOR_CAP_{caps.max_per_sector_positions}_{new_sector}"
         # (d) Net yönsel maruziyet tavanı (Madde 14) — daha önce config'de tanımlı ama uygulanmıyordu
-        net_signed = sum(p.signed_notional for p in self.state.open_positions) + new_signed_notional
-        if abs(net_signed) > self.state.equity * caps.max_net_directional_pct:
+        if piyasa:
+            net_signed = sum(_isaretli_nominal(p) * p.directional_sign
+                             for p in self.state.open_positions) + new_signed_notional
+        else:
+            net_signed = sum(p.signed_notional for p in self.state.open_positions) + new_signed_notional
+        # Tur-131 (BULGU-131-H6, Gemini 4. denetim): `abs(net) > tavan` mevcut maruziyet zaten tavan üstündeyken (ralli /
+        # özkaynak düşüşü) risk AZALTAN ters yönlü hedge'i de reddediyordu; `_magnitude_cap_units` ise tavanı yalnız
+        # YENİ işlemin yönünde uygular (sign·net_sonra ≤ L) ve hedge'i onaylıyordu — iki kapı çelişiyordu. Yönü
+        # bilinen işlemde aynı yönlü sınır; yönsüz (0 nominal) çağrıda eski mutlak kontrol.
+        # `float(...)`: opsiyon boyutlaması nominali numpy skaleri olarak geçirir; `np.bool_ - np.bool_` TypeError atar
+        # (tam pakette `backtest_option_synth` yakaladı).
+        _ns = float(new_signed_notional)
+        _yon = (_ns > 0) - (_ns < 0)
+        _net_asim = (_yon * net_signed if _yon else abs(net_signed))
+        if not math.isfinite(_net_asim) or _net_asim > eq_taban * caps.max_net_directional_pct:
             return True, (f"NET_DIRECTIONAL_CAP_{caps.max_net_directional_pct*100:.0f}%"
-                          f"_{net_signed/max(self.state.equity,1e-9)*100:+.0f}%")
+                          f"_{net_signed/max(eq_taban,1e-9)*100:+.0f}%")
         # (e) Sembol başına aynı yönde açık pozisyon tavanı (Madde 12) — config'de ölüydü
         if new_symbol is not None and new_sign != 0:
             same_dir_same_sym = sum(
@@ -450,33 +628,54 @@ class RiskManager:
     #   unit_notional   : 1 birimin (1 hisse / 1 kontrat) nominal değeri ($)
     #   unit_risk       : 1 birimin risk katkısı ($)
     def _magnitude_cap_units(self, unit_notional: float, unit_risk: float,
-                             sign: int) -> tuple[float, str]:
+                             sign: int, *, unit_margin: float | None = None) -> tuple[float, str]:
         caps = CONFIG.portfolio
         eq = self.state.equity
         limits: list[tuple[float, str]] = []
 
         # (a) Buying power (Reg T): Σ|nominal| × başlangıç marjı ≤ özkaynak, yani brüt ≤ 2×özkaynak.
         # Tur-89 (BULGU-89-2): eskiden `2×özkaynak / (marj × birim)` = POZİSYON BAŞINA 4× idi ve açık
-        # pozisyonlar hiç düşülmüyordu → brüt 7,8 M$ / özkaynak 226 k$ = 35× ölçüldü (2026-09-15).
+        # pozisyonlar hiç düşülmüyordu → brüt [gizli] / özkaynak [gizli] = 35× ölçüldü (2026-09-15).
         # ponytail: gün-içi PDT 4× alım gücü modellenmedi (muhafazakâr); gerekirse eşik NLV≥25k'ya bağla.
+        # Tur-127 (BULGU-127-7): uzun opsiyon Reg T'de MARJİNLENEMEZ (%100 nakit) — eskiden hisseyle aynı 0,5
+        # oranı uygulanıyordu (10 k$ özkaynağa 20 k$ prim nominali). Her pozisyon kendi oranıyla sayılır;
+        # hesap "hisse-eşdeğeri nominal" biriminde yapılır ki hisse-only portföyde ifade ESKİSİYLE BİT-DENK
+        # kalsın (oran/marj = 1,0 tam çarpım).
         margin = CONFIG.regulation.reg_t_initial_margin
         if unit_notional > 0 and margin > 0:
-            gross0 = sum(abs(p.signed_notional) for p in self.state.open_positions)
-            limits.append(((eq / margin - gross0) / unit_notional,
+            m_new = margin if unit_margin is None else unit_margin
+            # Tur-128 (BULGU-128-11, Gemini 3. tur): alım gücü PİYASA değeriyle sorulur — Reg T gereksinimi güncel
+            # değere, hesap değeri NLV'ye bağlıdır. Eskiden giriş fiyatlı nominal + gerçekleşmiş özkaynak: 25 k$
+            # hesapta 25 k$'lık pozisyon %80 düşünce (NLV 5 k$) yeni 25 k$'a onay → gerçek brüt kaldıraç 6,0×.
+            # `min(özkaynak, NLV)` (PDT ile aynı kural, BULGU-127-8): açık ZARAR alım gücünü daraltır, kâğıt KÂR
+            # genişletmez. İşaret yoksa (last_mark 0) giriş fiyatı; açık pozisyonsuz/K-Z'siz hesapta bit-denk.
+            # Varsayılan KAPALI (`RISK_TAVAN_PIYASA`) → giriş fiyatlı nominal + gerçekleşmiş özkaynak (eski, bit-denk).
+            piyasa = CONFIG.portfolio.tavan_piyasa_degeri
+            eq_bp = min(eq, eq + self.state.open_pnl) if piyasa else eq
+            gross0 = sum((_isaretli_nominal(p) if piyasa else abs(p.signed_notional))
+                         * (_REG_T_LONG_OPTION / margin if p.asset_type == "option" else 1.0)
+                         for p in self.state.open_positions)
+            limits.append(((eq_bp / margin - gross0) / (unit_notional * (m_new / margin)),
                            "INSUFFICIENT_BUYING_POWER"))
 
         # (b) Net yönsel headroom: |net0 + units×unit_notional×sign| ≤ equity×cap
         #     allowed = (L − sign×net0) / unit_notional   (türetme README/risk_manager not)
         if unit_notional > 0 and sign != 0:
-            net0 = sum(p.signed_notional for p in self.state.open_positions)
-            limit = eq * caps.max_net_directional_pct
+            # Tur-128 (Gemini ikinci inceleme): bayrak açıkken net yönsel tavan da piyasa değeriyle (alım gücüyle tutarlı).
+            if CONFIG.portfolio.tavan_piyasa_degeri:
+                net0 = sum(_isaretli_nominal(p) * p.directional_sign for p in self.state.open_positions)
+                limit = min(eq, eq + self.state.open_pnl) * caps.max_net_directional_pct
+            else:
+                net0 = sum(p.signed_notional for p in self.state.open_positions)
+                limit = eq * caps.max_net_directional_pct
             limits.append(((limit - sign * net0) / unit_notional,
                            f"NET_DIRECTIONAL_CAP_{caps.max_net_directional_pct*100:.0f}%"))
 
         # (c) Brüt risk headroom: gross0 + units×unit_risk ≤ equity×gross_cap
         if unit_risk > 0:
             gross0 = sum(p.risk_dollars for p in self.state.open_positions)
-            limits.append(((eq * caps.max_gross_risk_pct - gross0) / unit_risk,
+            eq_r = min(eq, eq + self.state.open_pnl) if CONFIG.portfolio.tavan_piyasa_degeri else eq
+            limits.append(((eq_r * caps.max_gross_risk_pct - gross0) / unit_risk,
                            f"GROSS_RISK_CAP_{caps.max_gross_risk_pct*100:.0f}%"))
 
         # (d) Pozisyon başına nominal tavanı: units × unit_notional ≤ cap
@@ -484,20 +683,34 @@ class RiskManager:
             limits.append((caps.max_position_notional / unit_notional,
                            f"MAX_POSITION_NOTIONAL_{caps.max_position_notional:.0f}"))
 
+        # (e) Tur-195 (N1): pozisyon başına nominal ≤ özkaynak × oran. Dolar tavanı (d) hesapla ölçeklenmez; bu ölçeklenir.
+        #     Taban gerçekleşmiş özkaynak (diğer tavanlarla aynı); `RISK_TAVAN_PIYASA` açıkken min(özkaynak, NLV).
+        pct = caps.max_position_notional_pct
+        if _N1_KURALLARI and unit_notional > 0 and not isinstance(pct, bool) and pct > 0 and math.isfinite(pct):
+            if CONFIG.portfolio.tavan_piyasa_degeri:
+                eq_n = max(0.0, min(eq, eq + self.state.open_pnl)) if _sonlu_mu(self.state.open_pnl) else 0.0
+            else:
+                eq_n = eq
+            limits.append((eq_n * pct / unit_notional, f"MAX_POSITION_NOTIONAL_PCT_{pct * 100:.0f}%"))
+
         max_units = float("inf")
         binding = "OK"
         for val, name in limits:
+            if not math.isfinite(val):
+                return 0.0, name
             if val < max_units:
                 max_units, binding = val, name
         return max_units, binding
 
     def _apply_cap_aware(self, target_units: int, unit_notional: float,
-                         unit_risk: float, sign: int) -> tuple[int, str]:
+                         unit_risk: float, sign: int, *,
+                         unit_margin: float | None = None) -> tuple[int, str]:
         """Risk-hedef birim sayısını büyüklük tavanlarına göre küçült.
 
         Dönüş: (nihai_birim, reason). nihai_birim ≤ 0 ise reason bağlayıcı tavandır.
         cap_aware_sizing kapalıyken küçültme gerekiyorsa 0 döndürüp reddettirir."""
-        cap_units_f, binding = self._magnitude_cap_units(unit_notional, unit_risk, sign)
+        cap_units_f, binding = self._magnitude_cap_units(unit_notional, unit_risk, sign,
+                                                         unit_margin=unit_margin)
         cap_units = target_units if cap_units_f == float("inf") else int(cap_units_f)
         units = min(target_units, max(cap_units, 0))
         if units <= 0:
@@ -519,13 +732,28 @@ class RiskManager:
         if blocked:
             return RiskCheck(False, blocked)
 
+        # Tur-128 (BULGU-128-11): girdi doğrulaması. Eskiden `entry=0` tüm nominal tavanlarını atlayıp 37 hisse
+        # onaylıyor, stopu YANLIŞ tarafta (LONG giriş 100 / stop 110) olan aday `abs()` mesafesiyle boyutlanıyor,
+        # `confidence_multiplier=NaN` ise `int(nan)` ile çöküyordu (`max(nan, 0.0)` NaN döner). Canlıda
+        # `reanchor_to_live` stopu geçmiş fiyatı zaten reddeder; backtest artık aynı adayı açmaz (parite).
+        if side not in ("LONG", "SHORT"):
+            return RiskCheck(False, "INVALID_SIDE")
+        if not (_sonlu_pozitif(entry) and _sonlu_pozitif(stop)):
+            return RiskCheck(False, "INVALID_PRICE")
+        if (side == "LONG" and stop >= entry) or (side != "LONG" and stop <= entry):
+            return RiskCheck(False, "STOP_WRONG_SIDE")
+        if not math.isfinite(confidence_multiplier):
+            return RiskCheck(False, "INVALID_CONFIDENCE")
         # A5 — düşük-güven kademeli boyutlama: risk × güven çarpanı (≤1; 0..1'e kırpılır)
         conf = min(max(confidence_multiplier, 0.0), 1.0)
-        risk_pct = self._current_risk_pct(CONFIG.risk.per_trade_risk_pct_directional)
+        # Tur-185 (13Y-1): /api/update-config `per_trade_risk_pct` düşürdüğünde hisse boyutu tavanı da küçülsün.
+        base_risk = min(CONFIG.risk.per_trade_risk_pct_directional, CONFIG.risk.per_trade_risk_pct)
+        risk_pct = self._current_risk_pct(base_risk)
         risk_dollars = self.state.equity * risk_pct * conf
         # SHORT'ta stop > entry; mesafe mutlak değerle alınır (aksi halde 0.01'e kırpılıp
-        # devasa pozisyon üretiyordu).
-        risk_per_share = max(abs(entry - stop), 0.01)
+        # devasa pozisyon üretiyordu). Tur-195 (N1): asgari stop mesafesi tabanı (`_etkin_stop_mesafesi`) —
+        # stop yerinde kalır, adet küçülür; kaydedilen risk $ bu etkin mesafeyledir (R istatistikleri, N3).
+        risk_per_share = _etkin_stop_mesafesi(entry, stop)
         target_shares = int(risk_dollars // risk_per_share)
         if target_shares <= 0:
             return RiskCheck(False, "ZERO_SIZE")
@@ -551,6 +779,7 @@ class RiskManager:
             "notional": notional, "risk_pct_used": risk_pct,
             "downsized": shares < target_shares, "target_shares": target_shares,
             "confidence_mult": conf,
+            "stop_tabani": risk_per_share > max(abs(entry - stop), 0.01),
         })
 
     # ---------------------------------------------------------------------
@@ -563,13 +792,18 @@ class RiskManager:
         if blocked:
             return RiskCheck(False, blocked)
 
+        if not _sonlu_pozitif(premium):
+            return RiskCheck(False, "INVALID_PREMIUM")
+        if not math.isfinite(confidence_multiplier):
+            return RiskCheck(False, "INVALID_CONFIDENCE")
         # A5 — düşük-güven kademeli boyutlama (uzun opsiyonda da risk bütçesini ölçekler)
         conf = min(max(confidence_multiplier, 0.0), 1.0)
         risk_pct = self._current_risk_pct(CONFIG.risk.per_trade_risk_pct)
         risk_dollars = self.state.equity * risk_pct * conf
 
-        # Madde 32 — sabit ücretler dahil
-        fee_per_contract = sum(OPTION_FEES.values())
+        # Madde 32 — sabit ücretler dahil. Tur-128 (BULGU-128-11): GİDİŞ-DÖNÜŞ — `_close` ücreti iki bacak keser
+        # (×2); boyutlama tek bacak sayıyordu → gerçekleşen kayıp risk bütçesini kontrat başı bir ücret aşıyordu.
+        fee_per_contract = sum(OPTION_FEES.values()) * 2
         cost_per_contract = premium * 100 + fee_per_contract
         if cost_per_contract <= 0:
             return RiskCheck(False, "INVALID_PREMIUM")
@@ -578,13 +812,13 @@ class RiskManager:
         if target_contracts <= 0:
             return RiskCheck(False, "ZERO_CONTRACTS")
 
-        # Madde 14 — long call boğa (+), long put ayı (−)
-        sign = +1 if option_type == "c" else -1
+        # Madde 14 — long call boğa (+), long put ayı (−); büyük/küçük harf duyarsız (11K-5)
+        sign = +1 if (option_type or "").strip().lower() == "c" else -1
         # Madde 13, 14 — büyüklük tavanlarına sığacak şekilde küçült. Opsiyon nominali
         # prim×100×kontrat; birim risk kontrat maliyeti (prim×100 + ücretler).
         contracts, why = self._apply_cap_aware(
             target_contracts, unit_notional=premium * 100,
-            unit_risk=cost_per_contract, sign=sign)
+            unit_risk=cost_per_contract, sign=sign, unit_margin=_REG_T_LONG_OPTION)
         if contracts <= 0:
             return RiskCheck(False, why)
 

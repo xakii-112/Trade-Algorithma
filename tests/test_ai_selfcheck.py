@@ -205,7 +205,7 @@ def test_report_card_ikinci_kosu_dosyaya_ekler_ve_trend_karsilastirir(tmp_path):
     satirlar_2 = selfcheck.SELFCHECK_FILE.read_text(encoding="utf-8").strip().splitlines()
     assert len(satirlar_2) == 2
     assert "ilk koşu" not in k2["trend"]
-    assert k1["ts"] != k2["ts"] or True  # ts aynı saniyede olabilir; asıl kontrol satır sayısı
+    assert k1["ts"] <= k2["ts"]
 
 
 def test_report_card_bozuk_satir_atlanir():

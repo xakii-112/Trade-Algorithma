@@ -1,0 +1,1521 @@
+{
+ "tarih": "2026-11-07",
+ "tur": 117,
+ "plan": {
+  "tarih": "2026-11-07",
+  "tur": 117,
+  "f": 25,
+  "bs": 64,
+  "tablo": {
+   "mega": {
+    "toplam": 2011364274,
+    "aktif": 168557490,
+    "boyut": {
+     "d_model": 768,
+     "n_blocks": 16,
+     "n_heads": 12,
+     "expert_ffn": 640,
+     "n_routed": 80,
+     "top_k": 2,
+     "shared_ffn": 2048
+    },
+    "geri_yayilim": {
+     "agirlik": 8.05,
+     "momentum": 4.02,
+     "faktor": 0.02,
+     "adamw": 0.0,
+     "gecici": 0.63,
+     "grad": 0.31,
+     "aktivasyon": 0.31,
+     "toplam": 13.34,
+     "kayit": 12.09
+    },
+    "standart": {
+     "agirlik": 8.05,
+     "momentum": 4.02,
+     "faktor": 0.02,
+     "adamw": 0.0,
+     "gecici": 0.63,
+     "grad": 8.05,
+     "aktivasyon": 0.31,
+     "toplam": 21.07,
+     "kayit": 12.09
+    }
+   },
+   "giga": {
+    "toplam": 5102976242,
+    "aktif": 416038130,
+    "boyut": {
+     "d_model": 1024,
+     "n_blocks": 24,
+     "n_heads": 16,
+     "expert_ffn": 512,
+     "n_routed": 128,
+     "top_k": 4,
+     "shared_ffn": 2048
+    },
+    "geri_yayilim": {
+     "agirlik": 20.41,
+     "momentum": 10.21,
+     "faktor": 0.06,
+     "adamw": 0.0,
+     "gecici": 1.07,
+     "grad": 0.54,
+     "aktivasyon": 0.53,
+     "toplam": 32.82,
+     "kayit": 30.68
+    },
+    "standart": {
+     "agirlik": 20.41,
+     "momentum": 10.21,
+     "faktor": 0.06,
+     "adamw": 0.0,
+     "gecici": 1.07,
+     "grad": 20.41,
+     "aktivasyon": 0.53,
+     "toplam": 52.7,
+     "kayit": 30.68
+    }
+   },
+   "tera_e256": {
+    "toplam": 27199380594,
+    "aktif": 2210503794,
+    "boyut": {
+     "d_model": 2048,
+     "n_blocks": 32,
+     "n_heads": 16,
+     "expert_ffn": 512,
+     "n_routed": 256,
+     "top_k": 8,
+     "shared_ffn": 4096
+    },
+    "geri_yayilim": {
+     "agirlik": 108.8,
+     "momentum": 54.4,
+     "faktor": 0.26,
+     "adamw": 0.01,
+     "gecici": 4.29,
+     "grad": 2.15,
+     "aktivasyon": 1.42,
+     "toplam": 171.32,
+     "kayit": 163.46
+    },
+    "standart": {
+     "agirlik": 108.8,
+     "momentum": 54.4,
+     "faktor": 0.26,
+     "adamw": 0.01,
+     "gecici": 4.29,
+     "grad": 108.8,
+     "aktivasyon": 1.42,
+     "toplam": 277.97,
+     "kayit": 163.46
+    }
+   },
+   "tera_e192": {
+    "toplam": 20746443890,
+    "aktif": 2206309490,
+    "boyut": {
+     "d_model": 2048,
+     "n_blocks": 32,
+     "n_heads": 16,
+     "expert_ffn": 512,
+     "n_routed": 192,
+     "top_k": 8,
+     "shared_ffn": 4096
+    },
+    "geri_yayilim": {
+     "agirlik": 82.99,
+     "momentum": 41.49,
+     "faktor": 0.19,
+     "adamw": 0.01,
+     "gecici": 3.22,
+     "grad": 1.61,
+     "aktivasyon": 1.41,
+     "toplam": 130.92,
+     "kayit": 124.68
+    },
+    "standart": {
+     "agirlik": 82.99,
+     "momentum": 41.49,
+     "faktor": 0.19,
+     "adamw": 0.01,
+     "gecici": 3.22,
+     "grad": 82.99,
+     "aktivasyon": 1.41,
+     "toplam": 212.3,
+     "kayit": 124.68
+    }
+   },
+   "tera_e160": {
+    "toplam": 17519975538,
+    "aktif": 2204212338,
+    "boyut": {
+     "d_model": 2048,
+     "n_blocks": 32,
+     "n_heads": 16,
+     "expert_ffn": 512,
+     "n_routed": 160,
+     "top_k": 8,
+     "shared_ffn": 4096
+    },
+    "geri_yayilim": {
+     "agirlik": 70.08,
+     "momentum": 35.04,
+     "faktor": 0.16,
+     "adamw": 0.01,
+     "gecici": 2.68,
+     "grad": 1.34,
+     "aktivasyon": 1.41,
+     "toplam": 110.73,
+     "kayit": 105.29
+    },
+    "standart": {
+     "agirlik": 70.08,
+     "momentum": 35.04,
+     "faktor": 0.16,
+     "adamw": 0.01,
+     "gecici": 2.68,
+     "grad": 70.08,
+     "aktivasyon": 1.41,
+     "toplam": 179.47,
+     "kayit": 105.29
+    }
+   },
+   "tera_e128": {
+    "toplam": 14293507186,
+    "aktif": 2202115186,
+    "boyut": {
+     "d_model": 2048,
+     "n_blocks": 32,
+     "n_heads": 16,
+     "expert_ffn": 512,
+     "n_routed": 128,
+     "top_k": 8,
+     "shared_ffn": 4096
+    },
+    "geri_yayilim": {
+     "agirlik": 57.17,
+     "momentum": 28.59,
+     "faktor": 0.13,
+     "adamw": 0.01,
+     "gecici": 2.15,
+     "grad": 1.07,
+     "aktivasyon": 1.41,
+     "toplam": 90.53,
+     "kayit": 85.9
+    },
+    "standart": {
+     "agirlik": 57.17,
+     "momentum": 28.59,
+     "faktor": 0.13,
+     "adamw": 0.01,
+     "gecici": 2.15,
+     "grad": 57.17,
+     "aktivasyon": 1.41,
+     "toplam": 146.63,
+     "kayit": 85.9
+    }
+   },
+   "tera_e96": {
+    "toplam": 11067038834,
+    "aktif": 2200018034,
+    "boyut": {
+     "d_model": 2048,
+     "n_blocks": 32,
+     "n_heads": 16,
+     "expert_ffn": 512,
+     "n_routed": 96,
+     "top_k": 8,
+     "shared_ffn": 4096
+    },
+    "geri_yayilim": {
+     "agirlik": 44.27,
+     "momentum": 22.13,
+     "faktor": 0.1,
+     "adamw": 0.01,
+     "gecici": 1.61,
+     "grad": 0.81,
+     "aktivasyon": 1.41,
+     "toplam": 70.33,
+     "kayit": 66.51
+    },
+    "standart": {
+     "agirlik": 44.27,
+     "momentum": 22.13,
+     "faktor": 0.1,
+     "adamw": 0.01,
+     "gecici": 1.61,
+     "grad": 44.27,
+     "aktivasyon": 1.41,
+     "toplam": 113.8,
+     "kayit": 66.51
+    }
+   },
+   "tera_e64": {
+    "toplam": 7840570482,
+    "aktif": 2197920882,
+    "boyut": {
+     "d_model": 2048,
+     "n_blocks": 32,
+     "n_heads": 16,
+     "expert_ffn": 512,
+     "n_routed": 64,
+     "top_k": 8,
+     "shared_ffn": 4096
+    },
+    "geri_yayilim": {
+     "agirlik": 31.36,
+     "momentum": 15.68,
+     "faktor": 0.07,
+     "adamw": 0.01,
+     "gecici": 1.07,
+     "grad": 0.54,
+     "aktivasyon": 1.41,
+     "toplam": 50.14,
+     "kayit": 47.12
+    },
+    "standart": {
+     "agirlik": 31.36,
+     "momentum": 15.68,
+     "faktor": 0.07,
+     "adamw": 0.01,
+     "gecici": 1.07,
+     "grad": 31.36,
+     "aktivasyon": 1.41,
+     "toplam": 80.96,
+     "kayit": 47.12
+    }
+   },
+   "tera_e32": {
+    "toplam": 4614102130,
+    "aktif": 2195823730,
+    "boyut": {
+     "d_model": 2048,
+     "n_blocks": 32,
+     "n_heads": 16,
+     "expert_ffn": 512,
+     "n_routed": 32,
+     "top_k": 8,
+     "shared_ffn": 4096
+    },
+    "geri_yayilim": {
+     "agirlik": 18.46,
+     "momentum": 9.23,
+     "faktor": 0.04,
+     "adamw": 0.01,
+     "gecici": 0.54,
+     "grad": 0.27,
+     "aktivasyon": 1.41,
+     "toplam": 29.94,
+     "kayit": 27.73
+    },
+    "standart": {
+     "agirlik": 18.46,
+     "momentum": 9.23,
+     "faktor": 0.04,
+     "adamw": 0.01,
+     "gecici": 0.54,
+     "grad": 18.46,
+     "aktivasyon": 1.41,
+     "toplam": 48.13,
+     "kayit": 27.73
+    }
+   },
+   "tera_d1024_e64": {
+    "toplam": 1795666034,
+    "aktif": 384544882,
+    "boyut": {
+     "d_model": 1024,
+     "n_blocks": 16,
+     "n_heads": 8,
+     "expert_ffn": 512,
+     "n_routed": 64,
+     "top_k": 8,
+     "shared_ffn": 2048
+    },
+    "geri_yayilim": {
+     "agirlik": 7.18,
+     "momentum": 3.59,
+     "faktor": 0.02,
+     "adamw": 0.0,
+     "gecici": 0.54,
+     "grad": 0.27,
+     "aktivasyon": 0.68,
+     "toplam": 12.28,
+     "kayit": 10.8
+    },
+    "standart": {
+     "agirlik": 7.18,
+     "momentum": 3.59,
+     "faktor": 0.02,
+     "adamw": 0.0,
+     "gecici": 0.54,
+     "grad": 7.18,
+     "aktivasyon": 0.68,
+     "toplam": 19.19,
+     "kayit": 10.8
+    }
+   },
+   "tera_d1024_e32": {
+    "toplam": 988786802,
+    "aktif": 384020594,
+    "boyut": {
+     "d_model": 1024,
+     "n_blocks": 16,
+     "n_heads": 8,
+     "expert_ffn": 512,
+     "n_routed": 32,
+     "top_k": 8,
+     "shared_ffn": 2048
+    },
+    "geri_yayilim": {
+     "agirlik": 3.96,
+     "momentum": 1.98,
+     "faktor": 0.01,
+     "adamw": 0.0,
+     "gecici": 0.27,
+     "grad": 0.13,
+     "aktivasyon": 0.68,
+     "toplam": 7.02,
+     "kayit": 5.94
+    },
+    "standart": {
+     "agirlik": 3.96,
+     "momentum": 1.98,
+     "faktor": 0.01,
+     "adamw": 0.0,
+     "gecici": 0.27,
+     "grad": 3.96,
+     "aktivasyon": 0.68,
+     "toplam": 10.84,
+     "kayit": 5.94
+    }
+   }
+  },
+  "gpu": {
+   "T4": {
+    "kapasite_gib": 15.0,
+    "butce_gb": 14.5,
+    "amp": false,
+    "geri_yayilim": {
+     "yapi": "mega",
+     "toplam": 2011364274,
+     "aktif": 168557490,
+     "bellek_gb": 13.56,
+     "kayit_gb": 12.09
+    },
+    "standart": {
+     "yapi": "tera_d1024_e32",
+     "toplam": 988786802,
+     "aktif": 384020594,
+     "bellek_gb": 11.4,
+     "kayit_gb": 5.94
+    },
+    "drive_15gb_iki_kayit": {
+     "geri_yayilim": {
+      "yapi": "tera_d1024_e32",
+      "toplam": 988786802,
+      "aktif": 384020594,
+      "bellek_gb": 7.58,
+      "kayit_gb": 5.94
+     },
+     "standart": {
+      "yapi": "tera_d1024_e32",
+      "toplam": 988786802,
+      "aktif": 384020594,
+      "bellek_gb": 11.4,
+      "kayit_gb": 5.94
+     }
+    }
+   },
+   "L4": {
+    "kapasite_gib": 22.5,
+    "butce_gb": 22.1,
+    "amp": true,
+    "geri_yayilim": {
+     "yapi": "mega",
+     "toplam": 2011364274,
+     "aktif": 168557490,
+     "bellek_gb": 13.34,
+     "kayit_gb": 12.09
+    },
+    "standart": {
+     "yapi": "mega",
+     "toplam": 2011364274,
+     "aktif": 168557490,
+     "bellek_gb": 21.07,
+     "kayit_gb": 12.09
+    }
+   },
+   "A100-40": {
+    "kapasite_gib": 40.0,
+    "butce_gb": 39.7,
+    "amp": true,
+    "geri_yayilim": {
+     "yapi": "giga",
+     "toplam": 5102976242,
+     "aktif": 416038130,
+     "bellek_gb": 32.82,
+     "kayit_gb": 30.68
+    },
+    "standart": {
+     "yapi": "mega",
+     "toplam": 2011364274,
+     "aktif": 168557490,
+     "bellek_gb": 21.07,
+     "kayit_gb": 12.09
+    }
+   },
+   "A100-80": {
+    "kapasite_gib": 80.0,
+    "butce_gb": 80.1,
+    "amp": true,
+    "geri_yayilim": {
+     "yapi": "tera_e96",
+     "toplam": 11067038834,
+     "aktif": 2200018034,
+     "bellek_gb": 70.33,
+     "kayit_gb": 66.51
+    },
+    "standart": {
+     "yapi": "giga",
+     "toplam": 5102976242,
+     "aktif": 416038130,
+     "bellek_gb": 52.7,
+     "kayit_gb": 30.68
+    }
+   },
+   "H100": {
+    "kapasite_gib": 80.0,
+    "butce_gb": 80.1,
+    "amp": true,
+    "geri_yayilim": {
+     "yapi": "tera_e96",
+     "toplam": 11067038834,
+     "aktif": 2200018034,
+     "bellek_gb": 70.33,
+     "kayit_gb": 66.51
+    },
+    "standart": {
+     "yapi": "giga",
+     "toplam": 5102976242,
+     "aktif": 416038130,
+     "bellek_gb": 52.7,
+     "kayit_gb": 30.68
+    }
+   },
+   "G4": {
+    "kapasite_gib": 96.0,
+    "butce_gb": 96.3,
+    "amp": true,
+    "geri_yayilim": {
+     "yapi": "tera_e128",
+     "toplam": 14293507186,
+     "aktif": 2202115186,
+     "bellek_gb": 90.53,
+     "kayit_gb": 85.9
+    },
+    "standart": {
+     "yapi": "tera_e64",
+     "toplam": 7840570482,
+     "aktif": 2197920882,
+     "bellek_gb": 80.96,
+     "kayit_gb": 47.12
+    }
+   }
+  },
+  "tam_tera": {
+   "toplam": 27199380594,
+   "aktif": 2210503794,
+   "matris": 27198516312,
+   "yerlesim_gb": {
+    "dogrulanmis_geri_yayilim": 171.32,
+    "dogrulanmis_standart": 277.97,
+    "bf16_agirlik_bf16_momentum_ana_kopyasiz": 110.21,
+    "bf16_agirlik_8bit_momentum": 83.01,
+    "bf16_agirlik_momentumsuz": 55.82,
+    "yalniz_bf16_agirlik_cikarim": 54.4
+   },
+   "kayit_gb": 163.46,
+   "t4_butce_gb": 14.5,
+   "en_buyuk_colab_butce_gb": 96.3
+  },
+  "veri": {
+   "canli_csv_16k": {
+    "satir": 16198,
+    "onerilen_basamak": "deep_mlp",
+    "tam_tera_param_satir_basina": 1679181
+   },
+   "aday_10yil_338k": {
+    "satir": 338110,
+    "onerilen_basamak": "quant_transformer",
+    "tam_tera_param_satir_basina": 80445
+   }
+  },
+  "K1_hukum": "TAM_TERA_SIGMAZ",
+  "K1_ucretsiz_hukum": "TAM_TERA_SIGMAZ"
+ },
+ "tera_27b": {
+  "donanim": {
+   "kaynak": "Colab T4, kullanıcının hesabı (PRO rozetli; ücretsiz katmanın disk/RAM/kota sınırları farklı olabilir), 2026-11-07 ~00:50 TSİ; değerler Colab çıktısından ELLE aktarıldı",
+   "gpu": "Tesla T4",
+   "cc": [
+    7,
+    5
+   ],
+   "vram_toplam_gb": 15.64,
+   "vram_bos_gb": 15.53,
+   "ram_gb": {
+    "toplam": 13.61,
+    "bos": 12.01
+   },
+   "cpu": 2,
+   "disk_bos_gb": 252.92,
+   "yazma_mb_sn": 83.5,
+   "okuma_mb_sn": 1911.7,
+   "okuma_notu": "yazımın hemen ardından okundu → sayfa önbelleği, disk hızı DEĞİL",
+   "torch": "2.14.1+cu130",
+   "python": "3.13.16",
+   "amp_bf16": false
+  },
+  "tam_kurulum": {
+   "yapi": "tera_e256",
+   "param": 27199380594,
+   "sigdi": false,
+   "tepe_vram_gb": 14.73,
+   "tahmin_gb": {
+    "toplam": 172.25
+   },
+   "amp": false,
+   "hata": "CUDA out of memory. Tried to allocate 1024.00 MiB. GPU 0 has a total capacity of 14.56 GiB of which 741.81 MiB is free."
+  },
+  "tek_blok": {
+   "yapi": "tera_tek_blok",
+   "param": 893191282,
+   "bs": 64,
+   "f": 25,
+   "amp": false,
+   "yerlesim": "geri_yayilim",
+   "adim_sn": [
+    5.788,
+    2.977,
+    2.989,
+    2.99
+   ],
+   "adim_sn_medyan": 2.989,
+   "ornek_sn": 21.4,
+   "tepe_vram_gb": 13.28,
+   "tahmin_gb": {
+    "toplam": 13.69
+   },
+   "tahmin_orani": 1.031,
+   "K3_gecti": true,
+   "kurulum_sn": 0.2,
+   "sigdi": true,
+   "dongu_basina_epok": {
+    "canli_csv_16k": 47.6,
+    "aday_10yil_338k": 2.3,
+    "sentetik_6000": 128.4
+   }
+  },
+  "projeksiyon": {
+   "param": 27199380594,
+   "blok": 32,
+   "blok_basina_param": 848586752,
+   "tek_blok_adim_sn": 2.989,
+   "dongu_saat": 10.5,
+   "bs": 64,
+   "dogrulanmis_fp32_agirlik_bf16_momentum": {
+    "durum_gb": 163.2,
+    "adim_basina_disk_gb": 435.2,
+    "yerel_diske_sigar": true,
+    "ucretsiz_drivea_sigar": false,
+    "ram_e_sigar": false,
+    "hesap_sn": 95.6,
+    "disk_sn": 5211.9,
+    "adim_sn": 5307.5,
+    "dongu_basina_adim": 7.1,
+    "dongu_basina_ornek": 456,
+    "bir_epok_icin_dongu": {
+     "canli_csv_16k": 35.54,
+     "aday_10yil_338k": 741.78
+    },
+    "kayit_yukle_sn": 3908.9,
+    "kalici_yer_yeterliyse_dongu_basina_adim": 6.4,
+    "kalici_yer_yeterliyse_bir_epok_icin_dongu": {
+     "canli_csv_16k": 39.64,
+     "aday_10yil_338k": 827.34
+    }
+   },
+   "dogrulanmamis_bf16_agirlik_8bit_momentum": {
+    "durum_gb": 81.6,
+    "adim_basina_disk_gb": 217.6,
+    "yerel_diske_sigar": true,
+    "ucretsiz_drivea_sigar": false,
+    "ram_e_sigar": false,
+    "hesap_sn": 95.6,
+    "disk_sn": 2605.9,
+    "adim_sn": 2701.6,
+    "dongu_basina_adim": 14.0,
+    "dongu_basina_ornek": 895,
+    "bir_epok_icin_dongu": {
+     "canli_csv_16k": 18.09,
+     "aday_10yil_338k": 377.58
+    },
+    "kayit_yukle_sn": 1954.4,
+    "kalici_yer_yeterliyse_dongu_basina_adim": 13.3,
+    "kalici_yer_yeterliyse_bir_epok_icin_dongu": {
+     "canli_csv_16k": 19.07,
+     "aday_10yil_338k": 398.16
+    }
+   },
+   "hukum": "DONGULER_ARASI_SURDURULEMEZ"
+  }
+ },
+ "tohum_sayim": {
+  "tera_tohum_r4": {
+   "toplam": 27199380594,
+   "egitilebilir": 189635698,
+   "tam_egitilen": 87399538,
+   "lora_v": 102236160,
+   "lora_u_sabit": 153354240,
+   "egitilebilir_oran": 0.00697,
+   "kayit_gb": 1.14,
+   "blok_param": 848586752,
+   "rank": 4,
+   "esik": 1048576
+  },
+  "tera_tohum_r8": {
+   "toplam": 27199380594,
+   "egitilebilir": 291871858,
+   "tam_egitilen": 87399538,
+   "lora_v": 204472320,
+   "lora_u_sabit": 306708480,
+   "egitilebilir_oran": 0.01073,
+   "kayit_gb": 1.75,
+   "blok_param": 848586752,
+   "rank": 8,
+   "esik": 1048576
+  }
+ },
+ "t3": {
+  "61": {
+   "son": {
+    "auc": 0.7615646806521954,
+    "brier": 0.19939045108780354,
+    "p_std": 0.2578517488702832,
+    "kod": "ACIK",
+    "gamma_oran": null,
+    "epok": 20,
+    "egitim_kayip": 0.7993389343221983
+   },
+   "en_iyi_auc": 0.7629236713564188,
+   "en_iyi_epok": 17,
+   "sn": 98.8,
+   "egitilebilir": 489818,
+   "toplam": 1320282
+  },
+  "62": {
+   "son": {
+    "auc": 0.7632123818263514,
+    "brier": 0.19820176221687819,
+    "p_std": 0.2300088591291388,
+    "kod": "ACIK",
+    "gamma_oran": null,
+    "epok": 20,
+    "egitim_kayip": 0.8045397823055586
+   },
+   "en_iyi_auc": 0.7647059706526057,
+   "en_iyi_epok": 18,
+   "sn": 122.5,
+   "egitilebilir": 489818,
+   "toplam": 1320282
+  },
+  "63": {
+   "son": {
+    "auc": 0.7688079610035716,
+    "brier": 0.19651919354351718,
+    "p_std": 0.21818122965978595,
+    "kod": "ACIK",
+    "gamma_oran": null,
+    "epok": 20,
+    "egitim_kayip": 0.7994843671719233
+   },
+   "en_iyi_auc": 0.7693073250399541,
+   "en_iyi_epok": 19,
+   "sn": 97.7,
+   "egitilebilir": 489818,
+   "toplam": 1320282
+  },
+  "kapi": {
+   "auc_son": [
+    0.7616,
+    0.7632,
+    0.7688
+   ],
+   "acik": [
+    "ACIK",
+    "ACIK",
+    "ACIK"
+   ],
+   "gecti": true
+  }
+ },
+ "tera_tohum_t4": {
+  "kaynak": "Colab T4 (ücretsiz katman GPU'su, kullanıcının hesabı), 2026-11-07 ~15:00-15:18 TSİ; değerler Colab çıktısından ELLE aktarıldı",
+  "olc": {
+   "yapi": "tera_tohum",
+   "yerlesim": "standart",
+   "bs": 64,
+   "f": 25,
+   "amp": false,
+   "param": 27199380594,
+   "aktif": 2210503794,
+   "kurulum_sn": 2.9,
+   "adim_sn": [
+    87.44,
+    85.8,
+    85.473
+   ],
+   "adim_sn_medyan": 85.636,
+   "ornek_sn": 0.7,
+   "tepe_vram_gb": 11.09,
+   "tahmin_gb": {
+    "egitilebilir": 1.9,
+    "lora_u": 0.61,
+    "blok_calisma": 6.79,
+    "aktivasyon": 2.35,
+    "toplam": 11.65,
+    "kayit": 1.14
+   },
+   "tahmin_orani": 1.051,
+   "K3_gecti": true,
+   "sigdi": true,
+   "deterministik": false,
+   "dongu_basina_epok": {
+    "canli_csv_16k": 1.6,
+    "aday_10yil_338k": 0.1,
+    "sentetik_6000": 4.2
+   }
+  },
+  "devam": {
+   "veri": "data/colab_veri.npz --n-satir 2000",
+   "deterministik": true,
+   "adim_sn_deterministik": [
+    105.84,
+    105.65,
+    106.02,
+    106.96
+   ],
+   "kayip_kesintisiz_4": [
+    1.1377,
+    1.0749,
+    1.0873,
+    1.068
+   ],
+   "kayip_kesintili_2_2": [
+    1.1377,
+    1.0749,
+    1.0873,
+    1.068
+   ],
+   "kayiplar_tam_hassasiyette_ayni": true,
+   "kimlik_ayni": true,
+   "model_tensor": 719,
+   "bit_denk_tensor": 719,
+   "kayit_bayt": 1234165368,
+   "kayit_sn": [
+    21.56,
+    18.41,
+    64.84
+   ],
+   "taban_parmak_izi": 9.797999,
+   "yeni_surecte_devam": "DEVAM: kayit_000000002 (epok 0, adım 2)"
+  },
+  "T4_gecti": true
+ },
+ "t5": {
+  "kaynak": "Colab T4, 2026-11-07 ~16:20-21:15 TSİ; değerler Colab çıktısından ELLE aktarıldı. DÜZELTME (21:30): Kaynaklar panelinde hesapta Colab Pro aboneliği görüldü (194,25 işlem birimi, T4 ≈1,15 birim/sa) — donanım ücretsiz katmanla aynı T4 (15 GB), ama bu koşular işlem birimi düşmüş olabilir",
+  "kurulum": {
+   "yapi": "tera_tohum",
+   "veri": "sentetik --n-satir 3000 (2.250 eğitim / 750 test)",
+   "epok": 1,
+   "adim": 36,
+   "bs": 64,
+   "yerlesim": "standart",
+   "deterministik": false,
+   "tohum": 42
+  },
+  "baslangic": {
+   "auc": 0.5153281089998862,
+   "brier": 0.268568680115395,
+   "p_std": 1.988969628635233e-06,
+   "kod": "KAPALI"
+  },
+  "T5": {
+   "lr": 0.001,
+   "adim_kayip_ort_4lu": [
+    1.4661,
+    1.777,
+    2.3205
+   ],
+   "adim_sn": [
+    126.23,
+    141.32,
+    226.5
+   ],
+   "sonuc": "IRAKSADI — 12. adımda durduruldu, epok bitirilmedi",
+   "gecti": false
+  },
+  "T5b": {
+   "lr": 0.00018,
+   "adim_kayip_ort_4lu": [
+    1.0764,
+    1.0974,
+    1.1794,
+    1.0419,
+    1.0318,
+    1.0509,
+    1.0553,
+    1.0278,
+    1.022
+   ],
+   "adim_sn": [
+    120.81,
+    131.37,
+    137.92,
+    152.17,
+    164.13,
+    177.52,
+    190.1,
+    199.52,
+    195.76
+   ],
+   "epok": {
+    "auc": 0.646116594606895,
+    "brier": 0.3317772441665028,
+    "p_std": 6.279823769931456e-06,
+    "kod": "KAPALI",
+    "egitim_kayip": 1.06474833521578
+   },
+   "kayit_gb": 1.23,
+   "kayit_sn": 14.38,
+   "gecti": false,
+   "neden": "AUC ≥ 0,55 sağlandı (0,646) ama gövde KAPALI (p std 6,3e-6 < 1e-4) — kapı ikisini birden ister"
+  },
+  "T5c": {
+   "lr": 0.00018,
+   "lr_vektor": 0.001,
+   "adim_kayip_ort_4lu": [
+    1.0555,
+    1.1001,
+    1.0336,
+    1.0486,
+    1.0635,
+    1.1339,
+    1.0109,
+    1.1104,
+    1.0336
+   ],
+   "adim_sn": [
+    124.99,
+    138.73,
+    149.95,
+    159.81,
+    175.88,
+    189.22,
+    206.07,
+    224.5,
+    207.91
+   ],
+   "epok": {
+    "auc": 0.6422516782341563,
+    "brier": 0.28083923863994853,
+    "p_std": 2.4723038074156594e-05,
+    "kod": "KAPALI",
+    "egitim_kayip": 1.065584166182
+   },
+   "kayit_gb": 1.23,
+   "kayit_sn": 21.44,
+   "gecti": false,
+   "neden": "AUC ≥ 0,55 sağlandı (0,642) ama gövde KAPALI (p std 2,47e-5 < 1e-4) — kapı ikisini birden ister; T5b'ye göre p std ×3,9 ve Brier 0,332 → 0,281 (taban 0,25'ten hâlâ kötü)"
+  }
+ },
+ "t6": {
+  "kaynak": "Colab T4 (hesapta Colab Pro aboneliği; T4 ≈1,15 işlem birimi/sa), 2026-11-07 21:05 → 2026-11-08 10:02 TSİ; değerler Colab çıktısından ve son kaydın meta.json'undan ELLE aktarıldı",
+  "kurulum": {
+   "yapi": "tera_tohum",
+   "veri": "sentetik --n-satir 3000 (2.250 eğitim / 750 test)",
+   "epok": 4,
+   "adim": 144,
+   "bs": 64,
+   "yerlesim": "standart",
+   "deterministik": false,
+   "tohum": 42,
+   "lr": 0.00018,
+   "lr_vektor": 0.001
+  },
+  "baslangic": {
+   "auc": 0.5153281089998862,
+   "brier": 0.268568680115395,
+   "p_std": 1.988969628635233e-06,
+   "kod": "KAPALI"
+  },
+  "adim_kayip_ort_8li": [
+   1.0698,
+   1.0499,
+   1.076,
+   1.0192,
+   1.1307,
+   1.0444,
+   1.0218,
+   0.9918,
+   1.014,
+   0.9856,
+   1.0089,
+   1.0064,
+   0.9927,
+   0.9924,
+   0.9644,
+   0.9708,
+   1.0011,
+   1.0073
+  ],
+  "adim_sn": [
+   138.07,
+   160.78,
+   189.07,
+   221.31,
+   270.77,
+   344.15,
+   351.74,
+   367.25,
+   309.99,
+   388.17,
+   379.54,
+   366.97,
+   376.28,
+   372.44,
+   379.91,
+   384.12,
+   373.01,
+   321.04
+  ],
+  "epoklar": [
+   {
+    "epok": 1,
+    "auc": 0.6366871942200478,
+    "brier": 0.41905418893906426,
+    "p_std": 1.263102858214777e-05,
+    "kod": "KAPALI",
+    "egitim_kayip": 1.068818
+   },
+   {
+    "epok": 2,
+    "auc": 0.6414481169643873,
+    "brier": 0.2855609803586826,
+    "p_std": 3.4167204945743156e-05,
+    "kod": "KAPALI",
+    "egitim_kayip": 1.030515
+   },
+   {
+    "epok": 3,
+    "auc": 0.5827028103310957,
+    "brier": 0.2526104345946889,
+    "p_std": 1.6679136366864016e-05,
+    "kod": "KAPALI",
+    "egitim_kayip": 0.997283
+   },
+   {
+    "epok": 4,
+    "auc": 0.528668648310388,
+    "brier": 0.25341684180392215,
+    "p_std": 1.3056655625542026e-05,
+    "kod": "KAPALI",
+    "egitim_kayip": 0.98661
+   }
+  ],
+  "donguler": [
+   {
+    "baslangic_adim": 0,
+    "bitis_adim": 72,
+    "adim_sayisi": 72,
+    "neden": "adim_siniri",
+    "adim_sn_medyan": 236.3,
+    "baslangic": "2026-11-07T18:05:07+00:00",
+    "bitis": "2026-11-07T23:14:54+00:00",
+    "kayit_gb": 1.23,
+    "kayit_sn": 64.58
+   },
+   {
+    "baslangic_adim": 72,
+    "bitis_adim": 144,
+    "adim_sayisi": 72,
+    "neden": "bitti",
+    "adim_sn_medyan": 377.9,
+    "baslangic": "2026-11-07T23:24:17+00:00",
+    "bitis": "2026-11-08T07:02:12+00:00",
+    "kayit_gb": 1.23,
+    "kayit_sn": 52.54,
+    "devam_satiri": "DEVAM: kayit_000000072 (epok 2, adım 72)"
+   }
+  ],
+  "ara_kayit_sn_mb_sn": [
+   [
+    24,
+    10.85,
+    113.7
+   ],
+   [
+    41,
+    16.74,
+    73.7
+   ],
+   [
+    52,
+    62.81,
+    19.6
+   ],
+   [
+    62,
+    67.47,
+    18.3
+   ],
+   [
+    82,
+    18.52,
+    66.6
+   ],
+   [
+    92,
+    61.34,
+    20.1
+   ],
+   [
+    102,
+    90.05,
+    13.7
+   ],
+   [
+    112,
+    59.7,
+    20.7
+   ],
+   [
+    122,
+    24.86,
+    49.6
+   ],
+   [
+    132,
+    43.15,
+    28.6
+   ],
+   [
+    142,
+    72.13,
+    17.1
+   ]
+  ],
+  "teshis_adim_suresi": "adım 138 → ~380 sn; yeni süreçte (döngü 2) sıfırlanmadı → süreç-içi birikim değil, model durumuna bağlı; sistem RAM 2,9/12,7 GB (sızıntı yok), GPU güç sınırında (68,7/70 W, SM 1305/1590 MHz, 77 °C), python tek çekirdek %100",
+  "gecti": false,
+  "neden": "son epok (4) AUC 0,529 < 0,55 VE gövde KAPALI (p std 1,31e-5 < 1e-4) — iki koşul da sağlanmadı. AUC 2. epokta tepe yaptı (0,641) sonra düştü; p std hiçbir epokta eşiğin %35'ini geçmedi; eğitim kaybı 1,069 → 0,987 düşerken test ayrımı kayboldu. Döngü devri çalıştı (adım 72'den devam, kimlik eşleşti)."
+ },
+ "t7": {
+  "kaynak": "Colab T4 (Colab Pro hesabı), 2026-11-08 ~10:26-12:20 TSİ; değerler Colab çıktısından ELLE aktarıldı",
+  "teshis_once": {
+   "gamma_ort_abs": 0.006535098342283163,
+   "gamma_en_buyuk": 0.08088824898004532,
+   "gamma_ilk": 0.0001,
+   "direction_head_net3_weight_norm": 0.78289,
+   "direction_head_net3_bias_norm": 0.03289,
+   "kaynak": "T6 son kaydı (kayit_000000144), eğitimsiz okuma"
+  },
+  "kurulum": {
+   "yapi": "tera_tohum",
+   "veri": "sentetik --n-satir 3000 (2.250 eğitim / 750 test)",
+   "epok": 1,
+   "adim": 36,
+   "bs": 64,
+   "yerlesim": "standart",
+   "deterministik": false,
+   "tohum": 42,
+   "lr": 0.00018,
+   "lr_vektor": 0.001,
+   "lr_cikis": 0.001
+  },
+  "adim_kayip_ort_4lu": [
+   1.0486,
+   1.0728,
+   1.2316,
+   1.2987,
+   1.0526,
+   1.025,
+   1.0359,
+   1.0147,
+   1.0496
+  ],
+  "adim_sn": [
+   125.57,
+   139.57,
+   148.86,
+   159.39,
+   170.16,
+   187.82,
+   200.44,
+   228.85,
+   211.2
+  ],
+  "epok": {
+   "auc": 0.5922851006940494,
+   "brier": 0.2915022485971589,
+   "p_std": 2.7680003475839035e-05,
+   "kod": "KAPALI",
+   "egitim_kayip": 1.0921730531
+  },
+  "kayit_gb": 1.23,
+  "kayit_sn": 79.93,
+  "gecti": false,
+  "neden": "AUC 0,592 ≥ 0,55 ama gövde KAPALI (p std 2,77e-5 < 1e-4). Çıkış katmanı lr'si 1,8e-4 → 1e-3 (5,6×) yayılımı yalnız 1,12× artırdı (T5c 2,47e-5) → teşhis ÇÜRÜDÜ: darboğaz çıkış katmanında değil, temsilin örnekler arası değişkenliğinde. Kayıp 12–16. adımda 1,23–1,30'a çıkıp geri döndü (ıraksama eşiği 1,5 aşılmadı).",
+  "gamma_olcumu_egitimsiz": {
+   "kaynak": "Colab T4, 2026-11-08 ~12:20-12:28 TSİ; tam 27B tera_tohum, tohum 42, sentetik 3000, eğitim YOK, γ doldurularak",
+   "sonuc": [
+    {
+     "gamma": 0.0001,
+     "auc": 0.5153281089998862,
+     "brier": 0.268568680115395,
+     "p_std": 1.988969628635233e-06,
+     "kod": "KAPALI"
+    },
+    {
+     "gamma": 0.01,
+     "auc": 0.5305211059278644,
+     "brier": 0.2631617684864205,
+     "p_std": 0.00034392976110672114,
+     "kod": "ACIK"
+    },
+    {
+     "gamma": 0.1,
+     "auc": 0.5100907384230288,
+     "brier": 0.26190783829976394,
+     "p_std": 0.0011688400155061504,
+     "kod": "ACIK"
+    }
+   ],
+   "okuma": "yayılım γ ile büyüyor; eğitimle γ ort. 0,0065'e çıkabilmişti (T6) → darboğaz γ başlangıcı (T8 ön-kaydı)"
+  }
+ },
+ "t8": {
+  "kaynak": "Colab T4 (Colab Pro hesabı), 2026-11-08 ~12:37-14:42 TSİ; değerler Colab çıktısından ELLE aktarıldı",
+  "kurulum": {
+   "yapi": "tera_tohum",
+   "veri": "sentetik --n-satir 3000 (2.250 eğitim / 750 test)",
+   "epok": 1,
+   "adim": 36,
+   "bs": 64,
+   "yerlesim": "standart",
+   "deterministik": false,
+   "tohum": 42,
+   "lr": 0.00018,
+   "lr_vektor": 0.001,
+   "gamma_baslangic": 0.1
+  },
+  "baslangic": {
+   "auc": 0.5100907384230288,
+   "brier": 0.26190783855613253,
+   "p_std": 0.001168840178121392,
+   "kod": "ACIK"
+  },
+  "adim_kayip_ort_4lu": [
+   1.1155,
+   1.1049,
+   1.0417,
+   1.1715,
+   1.0518,
+   1.0047,
+   1.0146,
+   1.047,
+   1.0478
+  ],
+  "adim_sn": [
+   195.74,
+   185.69,
+   182.5,
+   188.83,
+   190.93,
+   210.51,
+   237.51,
+   252.65,
+   222.65
+  ],
+  "epok": {
+   "auc": 0.56816048469678,
+   "brier": 0.35752308880798866,
+   "p_std": 8.313936177590251e-05,
+   "kod": "KAPALI",
+   "egitim_kayip": 1.0666124622
+  },
+  "kayit_gb": 1.23,
+  "kayit_sn": 45.06,
+  "gecti": false,
+  "neden": "AUC 0,568 ≥ 0,55 sağlandı AMA p std 8,31e-5 < 1e-4 → KAPALI (eşiğin %83'ü). Yayılım eğitimde 1,17e-3 → 8,3e-5 (14× küçüldü), Brier 0,262 → 0,358 (sabit tahminden kötü) → büyük matrislerin adımı çıktı ortalamasını savuruyor (T9 ön-kaydı: μP/Adam lr ∝ 1/fan_in)."
+ },
+ "t9": {
+  "kaynak": "Colab T4 (Colab Pro hesabı), 2026-11-08 ~14:48-16:50 TSİ; değerler Colab çıktısından ELLE aktarıldı",
+  "kurulum": {
+   "yapi": "tera_tohum",
+   "veri": "sentetik --n-satir 3000 (2.250 eğitim / 750 test)",
+   "epok": 1,
+   "adim": 36,
+   "bs": 64,
+   "yerlesim": "standart",
+   "deterministik": false,
+   "tohum": 42,
+   "lr": 3.125e-05,
+   "lr_vektor": 0.001,
+   "lr_cikis": 0.001,
+   "gamma_baslangic": 0.1
+  },
+  "baslangic": {
+   "auc": 0.5100907384230288,
+   "brier": 0.26190783771083054,
+   "p_std": 0.0011688407423101445,
+   "kod": "ACIK"
+  },
+  "adim_kayip_ort_4lu": [
+   1.0536,
+   1.0222,
+   1.0151,
+   1.0296,
+   0.9956,
+   1.016,
+   1.0003,
+   1.0106,
+   0.9922
+  ],
+  "adim_sn": [
+   208.76,
+   197.31,
+   195.07,
+   195.08,
+   199.08,
+   205.69,
+   212.86,
+   222.29,
+   188.89
+  ],
+  "epok": {
+   "auc": 0.5818459153487314,
+   "brier": 0.2778819015492844,
+   "p_std": 0.0005624527639571209,
+   "kod": "ACIK",
+   "egitim_kayip": 1.0150218506654103
+  },
+  "kayit_gb": 1.23,
+  "kayit_sn": 30.09,
+  "gecti": true,
+  "neden": "ön-kayıtlı kapı GEÇTİ: AUC 0,582 ≥ 0,55 VE gövde ACIK (p std 5,62e-4 ≥ 1e-4). Yayılım eğitimde 1,17e-3 → 5,6e-4 (T8'de 14× çökmüştü, burada 2×). Kapısız ek ölçüt Brier < 0,25 SAĞLANMADI (0,278) → olasılık hâlâ taban-orandan kötü kalibre. ACIK koşulunun başlangıçta yapı gereği sağlandığı ön-kayıtta yazılıydı; bilgi taşıyan kısım AUC ve yayılımın eğitimden sonra eşik üstünde kalması. Sentetik görev (Bayes AUC 0,839), tek epok, tek tohum."
+ },
+ "t10": {
+  "kaynak": "Colab T4 (Colab Pro hesabı), 2026-11-08 ~17:25-20:57 TSİ; değerler Colab çıktısından ELLE aktarıldı",
+  "kurulum": {
+   "yapi": "tera_tohum",
+   "veri": "data/colab_veri.npz (canlı 1 dk, 16.198 satır × 25; 12.958 eğitim / purge 35 / 3.205 test)",
+   "epok": 1,
+   "adim_plan": 202,
+   "bs": 64,
+   "yerlesim": "standart",
+   "deterministik": false,
+   "tohum": 42,
+   "lr": 3.125e-05,
+   "lr_vektor": 0.001,
+   "lr_cikis": 0.001,
+   "gamma_baslangic": 0.1,
+   "sure_saat": 10.5,
+   "kayit_dizini": "/content/t10 (çalışma zamanının YEREL diski)"
+  },
+  "baslangic": {
+   "auc": 0.4944509866686605,
+   "brier": 0.25841954973608766,
+   "p_std": 0.0006787354601622191,
+   "kod": "ACIK"
+  },
+  "adim_kayip_ort_16li": [
+   [
+    16,
+    1.0601,
+    130.71
+   ],
+   [
+    32,
+    1.0289,
+    172.91
+   ],
+   [
+    48,
+    1.0104,
+    223.61
+   ],
+   [
+    64,
+    1.0057,
+    278.78
+   ]
+  ],
+  "ara_kayitlar": [
+   [
+    28,
+    45.42,
+    27.2
+   ],
+   [
+    47,
+    55.15,
+    22.4
+   ],
+   [
+    62,
+    62.34,
+    19.8
+   ]
+  ],
+  "durum": "BİTTİ — iki döngü, makine değişimiyle (Drive) devam; kapı GEÇMEDİ",
+  "neden": "GERÇEK veride AUC 0,502 (yazı-tura) < 0,55 VE gövde KAPALI (p std 3,0e-5; başlangıç 6,8e-4 → eğitimde çöktü); Brier 0,260 > taban ≈0,250 (sabit tahminden kötü). Ön-kayıtlı önsel beklenti (kenar yok) doğrulandı. Döngü altyapısı: döngü 1 süre bütçesiyle adım 133'te Drive'a kayıtla durdu; döngü 2 YENİ makinede 'DEVAM: kayit_000000133' ile sürüp 203'te bitti.",
+  "ders": "Döngüler arası devam yalnız SÜREÇ yeniden başlatmasında sınandı (T6, aynı makine); MAKİNE değişince yerel disk gider → kayıt dizini Google Drive'da olmalı (kullanıcı Drive bağlantısını onaylamalı). Pro çalışma zamanı ≤24 sa, ücretsiz ≤12 sa.",
+  "gecti": false,
+  "T10c": {
+   "kaynak": "Colab T4 (Colab Pro), 2026-11-08 22:24 → 2026-11-09 08:49 TSİ; kayıt dizini MyDrive/nihai_colab/kayit/t10",
+   "baslangic": {
+    "auc": 0.49414509874474966,
+    "brier": 0.2584196198162675,
+    "p_std": 0.0006787167377628902,
+    "kod": "ACIK"
+   },
+   "adim_kayip_ort_16li": [
+    [
+     16,
+     1.0584,
+     129.12
+    ],
+    [
+     32,
+     1.0313,
+     172.63
+    ],
+    [
+     48,
+     1.0065,
+     232.18
+    ],
+    [
+     64,
+     1.0025,
+     280.34
+    ],
+    [
+     80,
+     1.0026,
+     330.08
+    ],
+    [
+     96,
+     0.9884,
+     370.05
+    ],
+    [
+     112,
+     0.9885,
+     403.71
+    ],
+    [
+     128,
+     0.9843,
+     430.38
+    ]
+   ],
+   "drive_ara_kayitlar": [
+    [
+     61,
+     10.68,
+     115.5
+    ],
+    [
+     95,
+     15.41,
+     80.1
+    ],
+    [
+     123,
+     11.77,
+     104.8
+    ]
+   ],
+   "dongu1": {
+    "neden": "sure",
+    "bitis_adim": 133,
+    "epok": 0,
+    "kayit_gb": 1.23,
+    "kayit_sn": 9.81,
+    "drive_dogrulama": "flush_and_unmount sonrası Drive'da kayit_000000123 + kayit_000000133 (1,2 GB'şar)"
+   },
+   "dongu2": {
+    "durum": "BİTTİ",
+    "makine": "YENİ çalışma zamanı (eski makine flush sonrası silindi, 2026-11-09 ~08:55)",
+    "drive_onayi": "kullanıcı yazılı izin verdi ('benim yerime onaylayıp başlayabilirsin'); onay penceresi window.open yamasıyla denetlenebilir sekmede açıldı, 'Google Drive for desktop' hesabı devam + tüm izinler; şifre istenmedi",
+    "devam_satiri": "DEVAM: kayit_000000133 (epok 0, adım 133)",
+    "baslangic": "2026-11-09 12:37 TSİ",
+    "adim_kayip_ort_16li": [
+     [
+      144,
+      0.985,
+      450.05
+     ],
+     [
+      160,
+      0.9775,
+      447.94
+     ],
+     [
+      176,
+      0.9685,
+      426.82
+     ],
+     [
+      192,
+      0.9876,
+      441.29
+     ]
+    ],
+    "drive_ara_kayitlar": [
+     [
+      158,
+      13.61,
+      90.7
+     ],
+     [
+      183,
+      6.22,
+      198.3
+     ]
+    ],
+    "bitis": {
+     "neden": "bitti",
+     "adim": 203,
+     "kayit_gb": 1.23,
+     "kayit_sn": 18.75,
+     "bitis_saat": "2026-11-09 ~21:18 TSİ"
+    }
+   }
+  },
+  "epok": {
+   "auc": 0.5020520387206213,
+   "brier": 0.260209124393862,
+   "p_std": 3.0481606803143992e-05,
+   "kod": "KAPALI",
+   "egitim_kayip": 0.99786718461313
+  },
+  "test_taban_orani": 0.4973
+ },
+ "olc": []
+}

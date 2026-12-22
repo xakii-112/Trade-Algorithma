@@ -216,6 +216,15 @@ def _efts_hits(since: str, until: str, *, max_filings: int) -> tuple[list[dict],
     return hits[:max_filings], total
 
 
+def _kimlik(m: dict) -> tuple[str, str] | str | None:
+    """Tur-185 (13O-2): `ticker=None` kayıtların `(None, pdufa_date)` üzerinde çarpışmasını önler."""
+    t = m.get("ticker")
+    if t:
+        return str(t).strip().upper()
+    co = (m.get("company") or "").strip().lower()
+    return ("__co__", co) if co else None
+
+
 def _upcoming(mentions: list[dict], ref: date) -> dict:
     """as_of anında BİLİNEN (file_date <= as_of) ve günü gelmemiş gün-hassasiyetli tarihler.
 
@@ -227,8 +236,9 @@ def _upcoming(mentions: list[dict], ref: date) -> dict:
     for m in known:
         if m.get("precision") != "day" or not m.get("pdufa_date") or m["pdufa_date"] < ref_s:
             continue
-        key = (m.get("ticker"), m["pdufa_date"])
-        r = rows.setdefault(key, {"ticker": key[0], "company": m.get("company"), "pdufa_date": key[1],
+        kid = _kimlik(m)
+        key = (kid if kid is not None else ("__anon__", id(m)), m["pdufa_date"])
+        r = rows.setdefault(key, {"ticker": m.get("ticker"), "company": m.get("company"), "pdufa_date": m["pdufa_date"],
                                   "first_seen": m["file_date"], "last_seen": m["file_date"], "n_mentions": 0,
                                   "revised": False, "context": m.get("context")})
         r["n_mentions"] += 1
@@ -237,10 +247,14 @@ def _upcoming(mentions: list[dict], ref: date) -> dict:
             r["last_seen"], r["context"] = m["file_date"], m.get("context")
         r["revised"] = r["revised"] or bool(m.get("revised"))
     for r in rows.values():
-        r["possibly_superseded"] = any(
-            m.get("ticker") == r["ticker"] and m.get("revised") and m.get("pdufa_date") not in (None, r["pdufa_date"])
-            and m["file_date"] > r["last_seen"] for m in known)
-    up = sorted(rows.values(), key=lambda r: (r["pdufa_date"], r["ticker"] or ""))
+        r_kid = _kimlik(r)
+        r["possibly_superseded"] = (
+            r_kid is not None and any(
+                _kimlik(m) == r_kid and m.get("revised") and m.get("pdufa_date") not in (None, r["pdufa_date"])
+                and m["file_date"] > r["last_seen"] for m in known
+            )
+        )
+    up = sorted(rows.values(), key=lambda r: (r["pdufa_date"], r["ticker"] or "", r["company"] or ""))
     return {"as_of": ref_s, "upcoming": up, "n_upcoming": len(up)}
 
 

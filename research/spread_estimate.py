@@ -51,9 +51,9 @@ def _pair_mask(index: pd.Index, interval_min: float) -> np.ndarray:
     büyük gösterir. Bar aralığının 2 katından uzun boşluklar elenir."""
     if len(index) < 2:
         return np.zeros(0, dtype=bool)
-    ts = pd.to_datetime(pd.Series(index))
+    ts = pd.to_datetime(pd.Series(index), utc=True)
     gap_min = ts.diff().dt.total_seconds().to_numpy()[1:] / 60.0
-    return np.isfinite(gap_min) & (gap_min <= 2.0 * interval_min)
+    return np.isfinite(gap_min) & (gap_min > 0.0) & (gap_min <= 2.0 * interval_min)
 
 
 def corwin_schultz(df: pd.DataFrame, interval_min: float = 1.0) -> np.ndarray:
@@ -67,19 +67,19 @@ def corwin_schultz(df: pd.DataFrame, interval_min: float = 1.0) -> np.ndarray:
         return np.zeros(0, dtype=float)
     h = df["high"].to_numpy(dtype=float)
     l = df["low"].to_numpy(dtype=float)
-    ok = np.isfinite(h) & np.isfinite(l) & (h > 0) & (l > 0)
+    ok = np.isfinite(h) & np.isfinite(l) & (h > 0) & (l > 0) & (h >= l)
     h = np.where(ok, h, np.nan)
     l = np.where(ok, l, np.nan)
 
-    hl = np.log(h / l) ** 2
+    hl = (np.log(h) - np.log(l)) ** 2
     beta = hl[:-1] + hl[1:]
     h2 = np.maximum(h[:-1], h[1:])
     l2 = np.minimum(l[:-1], l[1:])
-    gamma = np.log(h2 / l2) ** 2
+    gamma = (np.log(h2) - np.log(l2)) ** 2
 
     with np.errstate(invalid="ignore"):
         alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / _K - np.sqrt(gamma / _K)
-        s = 2.0 * (np.exp(alpha) - 1.0) / (1.0 + np.exp(alpha))
+        s = 2.0 * np.tanh(0.5 * alpha)
     s = np.where(np.isfinite(s), s, np.nan)
     s = np.clip(s, 0.0, None)                       # negatif tahmin → 0 (konvansiyon)
     mask = _pair_mask(df.index, interval_min)

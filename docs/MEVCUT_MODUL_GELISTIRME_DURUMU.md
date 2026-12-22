@@ -139,7 +139,7 @@ MainHub'a üretilmemişti (süit 4131 geçti · 2 kaldı) → `tools.sync_mainhu
   eksik kalemler puanlanmaz. [Mohanram çalışması](https://www-2.rotman.utoronto.ca/facbios/file/rast%20growth.pdf).
   SEC kuyruğu süreç içindeki çağrıları seri işler; 429 bekleme süresi paylaşılır. Birden fazla
   süreç için ortak IP hız limiti garantisi yoktur. [SEC hız sınırı](https://www.sec.gov/filergroup/announcements-old/new-rate-control-limits).
-- **Dolt:** 10.69 GB yerel `C:\Users\Kagan\dolt_cache\option_chain__master.csv` salt okunur süzüldü;
+- **Dolt:** 10.69 GB yerel `C:\Users\<kullanici>\dolt_cache\option_chain__master.csv` salt okunur süzüldü;
   bütün dosyanın yeni parquet kopyası oluşturulmadı. AAPL, 2024-01-01–2024-06-30:
   **11.226 satır / 78 kayıt günü**, pazartesi/çarşamba/cuma (tatil kayıtları da mevcut).
   İşlem modeli yalnız NYSE seanslarını kullanır. Kesin kotasyon saati, işlem hacmi ve teslimat

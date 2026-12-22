@@ -41,6 +41,7 @@ kalır. Sessiz ölüm YOK: neden `status()["last_error"]` ile görünür (Tur-12
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -93,9 +94,10 @@ def resolve_mode() -> str:
 
 
 def _envf(name: str, default: float) -> float:
-    """Env'den float oku; bozuk değer varsayılana düşer (canlı taramayı düşürmez)."""
+    """Env'den float oku; bozuk veya sonlu-olmayan değer varsayılana düşer (Tur-161 11Y-11)."""
     try:
-        return float(os.getenv(name) or default)
+        val = float(os.getenv(name) or default)
+        return val if math.isfinite(val) else default
     except (TypeError, ValueError):
         return default
 
@@ -261,6 +263,13 @@ def shadow_verdict(symbol: str, df, sig, *, strategy: str | None = None,
     `AI_VERDICT_LOG=off` ölçümü de kapatır (maliyet: aday başına bir `decide()`)."""
     if (os.getenv("AI_VERDICT_LOG") or "").strip().lower() in _VERDICT_LOG_OFF:
         return None
+    # Tur-132 (BULGU-132-Y10, Gemini 5. denetim): docstring "advise()'ten TEK fark kipe bakmamasıdır" diyor ama
+    # Tur-99'un `kapsam_disi` kapısı burada YOKTU → quant_trend adayında `decide(record_episode=True)` çağrılıyor,
+    # kapsam dışı karar `ai_decisions`/`ai_episodes`e yazılıyor ve veto=1 dönüyordu (canlı advise: KAPSAM_DISI,
+    # veto=False, decide çağrılmaz). Ölçüm yolu artık karar yoluyla AYNI sözleşmeyi taşır.
+    yon = side or getattr(getattr(sig, "action", None), "value", None)
+    if kapsam_disi(sig, strategy) and yon in ("LONG", "SHORT"):
+        return {"action": KAPSAM_DISI, "post": None, "veto": 0, "side": yon}
     sonuc = _judge(symbol, df, sig, strategy, side, kanal="olcum")
     if sonuc is None:
         return None

@@ -14,6 +14,7 @@ Kullanım (bağımsız):
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -52,7 +53,7 @@ from nihai.config import (
     SCREEN_RS_SHORT_DAYS,
     SCREEN_RUNUP_DAYS,
 )
-from nihai.execution.backtest import backtest_symbol, load_bars
+from nihai.execution.backtest import backtest_symbol, load_bars, mc_iflas
 from nihai.execution.screen import nasdaq100_tickers, sp500_tickers
 
 # B7/B8 — hibrit skorlama için benchmark (SPY) ufuk→getiri sözlüğü. Tarama başına BİR
@@ -129,14 +130,19 @@ def olculemeyen_strateji() -> str | None:
 
 def _passes_filters(r: dict) -> bool:
     """Eleme: yeterli işlem + min expectancy + max ruin (MC açıksa)."""
-    if r["trades"] < AUTO_SCREEN_MIN_TRADES:
+    trades = r.get("trades")
+    if isinstance(trades, bool) or trades is None or not math.isfinite(float(trades)) or trades < AUTO_SCREEN_MIN_TRADES:
         return False
-    if r["expectancy"] < AUTO_SCREEN_MIN_EXPECTANCY:
+    # Tur-128 (BULGU-128-81, Gemini 3. tur): NaN metrik `<`/`>` kıyaslarında False döner → elenmiyor, hibrit z-skorunda
+    # ortalamayı/std'yi NaN yapıp TÜM evrenin birleşik skorunu NaN'a çeviriyordu. Ölçülemeyen beklenti/iflas elenir.
+    exp = r.get("expectancy")
+    if isinstance(exp, bool) or exp is None or not math.isfinite(float(exp)) or float(exp) < AUTO_SCREEN_MIN_EXPECTANCY:
         return False
     if AUTO_SCREEN_MAX_RUIN > 0:
         ruin = r.get("ruin_prob")
-        if ruin is not None and ruin > AUTO_SCREEN_MAX_RUIN:
-            return False
+        if ruin is not None:
+            if isinstance(ruin, bool) or not math.isfinite(float(ruin)) or float(ruin) < 0.0 or float(ruin) > AUTO_SCREEN_MAX_RUIN:
+                return False
     return True
 
 
@@ -183,7 +189,8 @@ def _scan_one(sym: str) -> dict | None:
             return None
         if r.total_return_pct is None or r.max_drawdown_pct is None or r.sharpe_annualized is None:
             return None
-        ruin = (r.monte_carlo or {}).get("ruin_probability")
+        # Tur-136 (BULGU-136-Y5): sıra-permütasyonu ile yerine koyarak bootstrap iflasının BÜYÜĞÜ.
+        ruin = mc_iflas(r.monte_carlo)
         row = {
             "symbol": sym, "trades": r.trades_count,
             "win_rate_pct": round(r.win_rate * 100, 1),
@@ -279,14 +286,19 @@ def scan_universe(*, stop_event: threading.Event | None = None,
 
     done = 0
     try:
-        with Executor(**ex_kwargs) as ex:
+        # Tur-132 (BULGU-132-M14, Gemini 5. denetim): `with Executor(...)` çıkışında `__exit__` KOŞULSUZ
+        # `shutdown(wait=True)` çağırıyor, durdurma dalındaki `shutdown(wait=False, cancel_futures=True)`ı ezip kapanışı
+        # çalışan tüm işler bitene dek bekletiyordu. Havuz elle kapatılır: durdurulduysa beklemeden.
+        ex = Executor(**ex_kwargs)
+        durduruldu = False
+        try:
             # _scan_one modül-seviye (picklable) → process worker olarak güvenli.
             futures = {ex.submit(_scan_one, sym): sym for sym in symbols}
             for fut in as_completed(futures):
                 done += 1
                 if stop_event is not None and stop_event.is_set():
                     logger.info("[auto-screen] durdurma sinyali — bekleyen işler iptal ediliyor")
-                    ex.shutdown(wait=False, cancel_futures=True)
+                    durduruldu = True
                     break
                 try:
                     row = fut.result()
@@ -297,11 +309,21 @@ def scan_universe(*, stop_event: threading.Event | None = None,
                     rows.append(row)
                     if progress:
                         progress(done, n, futures[fut])
+        finally:
+            ex.shutdown(wait=not durduruldu, cancel_futures=durduruldu)
     except Exception as e:
         # Process havuzu kurulamazsa (örn. spawn/pickle sorunu) seri yola düş — tarama
         # asla tümden çökmesin.
         logger.warning(f"[auto-screen] paralel havuz hatası ({e}) — seri yola düşülüyor")
-        rows = [r for r in (_scan_one(s) for s in symbols) if r is not None]
+        # Tur-134 (BULGU-134-M5, Gemini 6. denetim): yedek seri yol `stop_event`i yok sayıp kapanış sırasında tüm
+        # evreni senkron tarıyordu (kapatmayı bloklar). Her sembolden önce durdurma bayrağına bakılır.
+        rows = []
+        for s in symbols:
+            if stop_event is not None and stop_event.is_set():
+                break
+            r = _scan_one(s)
+            if r is not None:
+                rows.append(r)
 
     return _rank(rows)
 
@@ -311,12 +333,27 @@ def _zscores(vals: list[float]) -> list[float]:
     n = len(vals)
     if n == 0:
         return []
-    mean = sum(vals) / n
-    var = sum((v - mean) ** 2 for v in vals) / n
+    # Tur-128 (BULGU-128-81): ölçülemeyen (NaN/inf) değer nötr 0 alır ve ortalama/std'ye GİRMEZ — tek NaN eskiden tüm
+    # z'leri NaN yapıyordu.
+    sonlu = [v for v in vals if math.isfinite(v)]
+    if not sonlu:
+        return [0.0] * n
+    mean = sum(sonlu) / len(sonlu)
+    var = sum((v - mean) ** 2 for v in sonlu) / len(sonlu)
     std = var ** 0.5
     if std < 1e-9:
         return [0.0] * n
-    return [(v - mean) / std for v in vals]
+    return [(v - mean) / std if math.isfinite(v) else 0.0 for v in vals]
+
+
+def _sonlu_ya_da_yok(v: object) -> bool:
+    """None (metrik yok → sona sıralanır) ya da sonlu sayı."""
+    if v is None:
+        return True
+    try:
+        return math.isfinite(float(v))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
 
 
 def _rank(rows: list[dict]) -> list[dict]:
@@ -324,14 +361,23 @@ def _rank(rows: list[dict]) -> list[dict]:
     z(backtest_metrik) + w·z(setup_score); değilse yalnızca backtest metriği."""
     # sıralama metriği (CSV başlığıyla uyum: 'sharpe' kolonu ≈ 'sharpe_annualized')
     sort_key = "sharpe" if AUTO_SCREEN_SORT == "sharpe" else AUTO_SCREEN_SORT
-    kept = [r for r in rows if _passes_filters(r)]
+    # Tur-132 (BULGU-132-Y7, Gemini 5. denetim): `_passes_filters` yalnız expectancy/ruin'in sonluluğuna bakıyordu.
+    # Sıralama metriğindeki tek NaN Timsort'un zayıf-sıra aksiyomunu kırıp en kötü sembolü (−5,0) en iyinin (+4,0)
+    # önüne koyuyordu; +inf doğrudan başa geçiyordu. Ölçülemeyen (sonlu olmayan) metrik sıralanamaz → elenir.
+    kept = [r for r in rows if _passes_filters(r) and _sonlu_ya_da_yok(r.get(sort_key))]
 
     if SCREEN_HYBRID_ENABLED and kept and any("setup_score" in r for r in kept):
-        bt_z = _zscores([float(r.get(sort_key) or 0.0) for r in kept])
-        su_z = _zscores([float(r.get("setup_score") or 0.0) for r in kept])
+        # Tur-163 (BULGU-163-1): ölçülmemiş metrik `or 0.0` ile 0 sayılıyordu → 0 z-skorunun ortalama/std'sine girip
+        # negatif metrikli sembollerin ÖNÜNE geçebiliyordu (hibrit olmayan kipte aynı satır SONA gider). NaN olarak geçer:
+        # `_zscores` onu nötr 0 sayar ve istatistiğe katmaz; metriği olmayan satır yine SONA sıralanır.
+        def _ya_nan(v: object) -> float:
+            return float("nan") if v is None else float(v)  # type: ignore[arg-type]
+
+        bt_z = _zscores([_ya_nan(r.get(sort_key)) for r in kept])
+        su_z = _zscores([_ya_nan(r.get("setup_score")) for r in kept])
         for r, b, s in zip(kept, bt_z, su_z, strict=False):
             r["combined_score"] = round(b + SCREEN_HYBRID_SETUP_WEIGHT * s, 4)
-        kept.sort(key=lambda r: -r.get("combined_score", 0.0))
+        kept.sort(key=lambda r: (r.get(sort_key) is None, -r.get("combined_score", 0.0)))
         logger.info(f"[auto-screen] tarama bitti (HİBRİT): {len(rows)} sonuç, {len(kept)} "
                     f"filtreyi geçti — sıralama z({sort_key})+{SCREEN_HYBRID_SETUP_WEIGHT}·z(setup)")
     else:
@@ -389,8 +435,11 @@ def scan_and_update(*, stop_event: threading.Event | None = None) -> list[str]:
         meta_by_sym = {r["symbol"]: {"score": r.get(metric), "metric": metric,
                                      "risk_mult": _confidence_risk_mult(r.get("trades", CONFIDENCE_COMFORT_TRADES))}
                        for r in ranked[:FOCUSED_TOP_N]}
+        # Tur-132 (BULGU-132-Y8, Gemini 5. denetim): filtreden geçen sayı FOCUSED_TOP_N'den azken `focused_n`
+        # FOCUSED_TOP_N veriliyordu → `partition` ELENMİŞ alfabetik ilk sembolleri odak (TV/quant) katmanına alıyordu
+        # (log "odak 1" derken katmanda 5 sembol). Odak sınırı gerçekten seçilenlerin sayısıdır.
         new_list = watchlist.replace(focused + rest, meta_by_sym=meta_by_sym,
-                                     source="dual", mark_scan=True, focused_n=FOCUSED_TOP_N)
+                                     source="dual", mark_scan=True, focused_n=len(focused))
         logger.info(f"[auto-screen] iki-katman: odak {len(focused)} (sıralı/TV) + "
                     f"geniş {len(rest)} (yf) = {len(new_list)} sembol")
         return new_list
@@ -398,6 +447,11 @@ def scan_and_update(*, stop_event: threading.Event | None = None) -> list[str]:
     if AUTO_SCREEN_TOP_N <= 0:
         universe = build_universe(AUTO_SCREEN_UNIVERSE)
         if stop_event is not None and stop_event.is_set():
+            return watchlist.current()
+        if not universe:
+            # Tur-132 (BULGU-132-Y8): ağ/Wikipedia hatasında `build_universe` [] dönünce pin'siz canlı watchlist
+            # tümden siliniyordu.
+            logger.warning("[auto-screen] HEPSİ modu: evren boş geldi (ağ?) — watchlist DEĞİŞTİRİLMEDİ")
             return watchlist.current()
         new_list = watchlist.replace(universe, source="universe", mark_scan=True)
         logger.info(f"[auto-screen] HEPSİ modu: watchlist = tüm evren "
@@ -466,7 +520,10 @@ class AutoScreener:
     def _loop(self) -> None:
         # İlk tarama hemen (mevcut watchlist tohumla çalışırken arka planda taze liste hazırlanır)
         next_due = 0.0 if self.run_immediately else self.interval_sec
-        waited = next_due
+        # Tur-132 (BULGU-132-Y6, Gemini 5. denetim): `waited = next_due` ile `run_immediately=False` ilk turda
+        # `waited >= next_due` (14400 ≥ 14400) olup taramayı HEMEN başlatıyordu (`--screen-now` sonrası 0 sn'de
+        # ikinci 500 sembollük tarama). Sayaç sıfırdan başlar.
+        waited = 0.0
         ertelendi = False
         while not self._stop.is_set():
             if waited >= next_due and girdi_tazelenmedi():

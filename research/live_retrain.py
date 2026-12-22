@@ -86,7 +86,9 @@ def _purged_gate(df: pd.DataFrame, kind: str, *, folds: int = 5, embargo_frac: f
     gate_es: list[tuple[float, float]] = []
     for tr_idx, te_idx in purged_folds(n, folds, embargo, purge=purge):
         ytr = y[tr_idx]
-        if len(np.unique(ytr)) < 2:
+        # Tur-166 (12Y-10): tek sınıflı TEST fold'unda AUC tanımsız (`_auc` 0,5 uydurur) →
+        # ortalamayı sahte 0,5'e çekmesin; o fold değerlendirilmez.
+        if len(np.unique(ytr)) < 2 or len(np.unique(y[te_idx])) < 2:
             continue
         model = _build_model(kind, X[tr_idx], ytr, l2=l2)
         pte = model.predict_proba(X[te_idx])
@@ -111,8 +113,12 @@ def _purged_gate(df: pd.DataFrame, kind: str, *, folds: int = 5, embargo_frac: f
         ge = np.array([g for g, _ in gate_es])
         be = np.array([b for _, b in gate_es])
         pos = int((ge > be).sum())
+        # Tur-132 (BULGU-132-Y22, Gemini 5. denetim): < 5 işlemli fold'lar `gate_es`e hiç girmiyor, kural yalnız AKTİF
+        # fold sayısına bakıyordu → 5 fold'dan 4'ü boşken TEK fold'la `pos ≥ len(ge) − 1 = 0` sağlanıp durable=True.
+        # Değerlendirilen fold'ların en fazla BİRİ boş/kaybeden olabilir; en az 3 aktif fold şart.
+        n_deg = len(aucs)
         durable = (mean_auc > 0.53 and ge.mean() > be.mean()
-                   and pos >= len(ge) - 1 and ge.mean() > 0)
+                   and len(ge) >= max(3, n_deg - 1) and pos >= n_deg - 1 and ge.mean() > 0)
         if separated is not None:
             durable = durable and separated
         return {"mean_auc": mean_auc, "pos_folds": pos, "n_folds": len(ge),
@@ -143,7 +149,9 @@ def assess(df: pd.DataFrame, *, kinds: list[str], train_frac: float = 0.6,
         split_res: dict[str, dict | None] = {}
         for sp, splitter in (("time", split_time), ("symbol", split_symbol)):
             tr, te = splitter(df, train_frac)
-            if len(tr) < 20 or len(te) < 20:
+            # Tur-166 (12Y-10): tek sınıflı eğitim diliminde model kurulamaz (lojistik/GBM
+            # istisna atar ya da sabit tahmin verir) → bölme "değerlendirilemedi" sayılır.
+            if len(tr) < 20 or len(te) < 20 or len(np.unique(tr["label"])) < 2:
                 split_res[sp] = None
                 continue
             model = _build_model(kind, tr[FEATURE_NAMES].to_numpy(float),

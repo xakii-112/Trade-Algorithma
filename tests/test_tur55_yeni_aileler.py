@@ -52,8 +52,10 @@ def test_semada_HEM_beta_ayarli_HEM_duz_fazlalik_var():
 def test_makro_doldurma_SINIRLI(monkeypatch):
     """Haftalık seri sınırsız ileri doldurulamaz (Tur-51)."""
     gunler = pd.DatetimeIndex(pd.bdate_range("2021-01-04", periods=60))
+    # Tur-132 (BULGU-132-Y20): NFCI Cuma'ya tarihlenir, ertesi Çarşamba yayımlanır (yayın gecikmesi 5 gün) → gözlem gerçek
+    # takvimdeki gibi Cuma; bilinir hâle geldiği Çarşamba işlem günü olduğundan doldurma sayısı yine tam LIMIT + 1.
     seyrek = pd.DataFrame({"T10Y2Y": [1.0], "NFCI": [-0.5]},
-                          index=[pd.Timestamp("2021-01-04")])
+                          index=[pd.Timestamp("2021-01-08")])
     monkeypatch.setattr(BM.fred_data, "get_all", lambda *a, **k: seyrek)
     d = BM.makro_gunluk(gunler, "2021-01-01")
     dolu = int(d["NFCI"].notna().sum())

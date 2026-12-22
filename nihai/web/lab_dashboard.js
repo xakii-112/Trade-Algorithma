@@ -77,7 +77,7 @@ function labToolFields() {
         if(s.type==='choice') input='<select'+attrs+'>'+s.choices.map(v=>'<option'+(v===s.default?' selected':'')+'>'+labEsc(v)+'</option>').join('')+'</select>';
         else if(s.type==='dataset') input='<select'+attrs+' required>'+labDatasetOptions()+'</select>';
         else if(s.type==='bool') input='<input type="checkbox" name="'+labEsc(key)+'"'+(s.default?' checked':'')+'>';
-        else input='<input'+attrs+' type="'+(s.type==='number'?'number':s.type==='date'?'date':'text')+'" value="'+labEsc(s.default)+'" required'+(s.type==='number'?' min="'+s.min+'" max="'+s.max+'" step="1"':' maxlength="400"')+'>';
+        else input='<input'+attrs+' type="'+(s.type==='number'?'number':s.type==='date'?'date':'text')+'" value="'+labEsc(s.default)+'" required'+(s.type==='number'?' min="'+labEsc(s.min)+'" max="'+labEsc(s.max)+'" step="1"':' maxlength="400"')+'>';
         return '<label>'+labEsc(s.label)+input+'</label>';
     }).join('');
 }
@@ -119,7 +119,7 @@ async function labRefresh(){
             document.querySelectorAll('.lab-dataset').forEach(select=>select.innerHTML=labDatasetOptions());labToolFields();
         }
         const list=await labFetch('jobs');
-        labEl('lab-job-select').innerHTML='<option value="">İş seçin</option>'+list.jobs.map(j=>'<option value="'+j.job_id+'">'+
+        labEl('lab-job-select').innerHTML='<option value="">İş seçin</option>'+list.jobs.map(j=>'<option value="'+labEsc(j.job_id)+'">'+
             labEsc(new Date(j.created_at*1000).toLocaleString('tr-TR')+' · '+(j.parameters.tool||j.kind)+' · '+(labLabels[j.status]||j.status))+'</option>').join('');
         labEl('lab-job-select').value=labJob;
     }catch(error){labError(error,'lab-job-state');}
@@ -131,7 +131,8 @@ async function labSelectJob(jobId){
 }
 async function labPollJob(jobId){
     try{
-        const data=await labFetch('jobs/'+jobId);if(labJob!==jobId)return;
+        const qId=encodeURIComponent(jobId);
+        const data=await labFetch('jobs/'+qId);if(labJob!==jobId)return;
         labEl('lab-job-state').textContent=(labLabels[data.status]||data.status)+' · '+data.elapsed_seconds+' sn'+(data.error?' · '+data.error:'');
         labEl('lab-job-log').textContent=data.log||'Henüz çıktı yok.';
         const epochs=(data.log||'').split('\n').filter(s=>s.startsWith('EPOCH ')).flatMap(s=>{try{return [JSON.parse(s.slice(6))];}catch{return [];}});
@@ -139,7 +140,7 @@ async function labPollJob(jobId){
         labEl('lab-cancel').disabled=data.status!=='running';
         if(['running','unobserved'].includes(data.status)){labTimer=setTimeout(()=>labPollJob(jobId),2000);return;}
         labEl('lab-download').disabled=false;
-        const report=await labFetch('jobs/'+jobId+'/report');if(labJob!==jobId)return;
+        const report=await labFetch('jobs/'+qId+'/report');if(labJob!==jobId)return;
         labRenderReport(report);
         if(data.kind==='screener'&&data.status==='completed'){labReadScreen();if(typeof loadAllData==='function')loadAllData();}
         if(data.kind==='edge_lab'&&data.status==='completed')labReadEdge();
@@ -195,14 +196,28 @@ function labRenderReport(report){
         }
     }
 }
-async function labCancel(){if(!labJob||!confirm('Bu işin çalışan süreci ve alt işleri durdurulsun mu? Tamamlanmamış hesap kaybolabilir.'))return;try{await labFetch('jobs/'+labJob+'/cancel',{});await labPollJob(labJob);}catch(error){labError(error);}}
-async function labDownload(){try{const data=await labFetch('jobs/'+labJob+'/report');const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='nihai-'+labJob+'.json';a.click();URL.revokeObjectURL(url);}catch(error){labError(error);}}
-async function labReadEdge(){const data=await labRead('research/edge-lab/summary','lab-edge');if(data)labEl('lab-edge').innerHTML='<p class="lab-note">'+data.families+' aile · '+data.runs+' koşu</p>'+labTable(data.entries,['candidate','all_passed','failed_gates','dsr','n_trials','n_rows','ts']);}
+async function labCancel(){if(!labJob||!confirm('Bu işin çalışan süreci ve alt işleri durdurulsun mu? Tamamlanmamış hesap kaybolabilir.'))return;try{await labFetch('jobs/'+encodeURIComponent(labJob)+'/cancel',{});await labPollJob(labJob);}catch(error){labError(error);}}
+async function labDownload(){try{const data=await labFetch('jobs/'+encodeURIComponent(labJob)+'/report');const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='nihai-'+labJob+'.json';a.click();URL.revokeObjectURL(url);}catch(error){labError(error);}}
+async function labReadEdge(){const data=await labRead('research/edge-lab/summary','lab-edge');if(data)labEl('lab-edge').innerHTML='<p class="lab-note">'+labEsc(data.families)+' aile · '+labEsc(data.runs)+' koşu</p>'+labTable(data.entries,['candidate','all_passed','failed_gates','dsr','n_trials','n_rows','ts']);}
 async function labReadScreen(){const data=await labRead('screener/last-report','lab-screen');if(data)labEl('lab-screen').innerHTML='<p class="lab-note">'+labEsc(data.file||data.reason)+'</p>'+labTable(data.rows);}
 async function labScreener(event){event.preventDefault();const data=labForm('lab-screener',['top_n']);if(data&&confirm('Tarama sonunda izleme listesi sıralanmış sonuçlarla güncellenecek. Başlatılsın mı?'))await labStart('screener/run-now',data);}
 const labTaxQuery=()=>labEl('lab-tax-year').value?'year='+encodeURIComponent(labEl('lab-tax-year').value):'';
 async function labReadTax(){await labRead('reports/tax-8949?'+labTaxQuery(),'lab-tax');}
-function labTaxDownload(section){window.location.href='/api/reports/tax-8949/download?section='+section+'&'+labTaxQuery();}
+async function labTaxDownload(section){
+    try{
+        const headers={};
+        if(typeof window!=='undefined'&&window.__WEB_TOKEN__)headers['X-Auth-Token']=window.__WEB_TOKEN__;
+        const q=labTaxQuery();
+        const url='/api/reports/tax-8949/download?section='+encodeURIComponent(section)+(q?'&'+q:'');
+        const res=await fetch(url,{headers});
+        if(!res.ok)throw new Error('İndirme başarısız (HTTP '+res.status+').');
+        const blob=await res.blob();
+        const obj=URL.createObjectURL(blob);
+        const a=document.createElement('a');
+        a.href=obj;a.download='form-8949-'+section+'.csv';a.click();
+        URL.revokeObjectURL(obj);
+    }catch(error){labError(error,'lab-tax');}
+}
 async function labStrategyLoad(){try{const data=await labFetch('strategy/status');labEl('lab-active-strategy').innerHTML=data.strategies.map(s=>'<option>'+labEsc(s)+'</option>').join('');const form=labEl('lab-strategy');for(const key of ['strategy','min_votes','stop_atr','target_atr'])form.elements[key].value=data[key];}catch(error){labError(error);}}
 async function labStrategySave(event){event.preventDefault();const data=labForm('lab-strategy',['min_votes','stop_atr','target_atr']);if(!data||!confirm('Yeni sinyaller bu strateji ve parametrelerle üretilecek. Kaydedilsin mi?'))return;try{const r=await labFetch('strategy/set-active',data);showToast(r.message,'success');}catch(error){labError(error);}}
 async function labReadGuards(){const r=await labRead('guards/blocked-signals','lab-guards');if(r)labEl('lab-guards').innerHTML='<p class="lab-note">'+labEsc(r.note+' '+r.scope)+'</p>'+labTable(r.rows);}
@@ -220,7 +235,7 @@ async function labReadHub(){
     const rows=Object.entries(s.tick_latency||{}).map(([kind,m])=>({akış:kind,örnek:m.samples,son_ms:m.last?.delay_ms??null,p50_ms:m.p50_ms,p95_ms:m.p95_ms,azami_ms:m.max_ms,negatif:m.negative_samples,damga_yok:m.missing_timestamps,son_tick:m.last?new Date(m.last.received_at*1000).toLocaleTimeString('tr-TR'):null}));
     labEl('lab-hub').innerHTML='<p class="lab-note">'+labEsc(s.latency_note||'Bu hub sürümü ham tick gecikmesi ölçmüyor; güncel sürümle yeniden başlatın.')+'</p>'+labTable(rows)+'<details><summary>Abonelik ve bağlantı ayrıntıları</summary>'+labObject(s)+'</details>';
 }
-async function labHub(action){if(confirm('Hub (nihai.data.hub_server) işlemi: '+({start:'başlat',stop:'durdur',restart:'yeniden başlat',sync:'ortak dosyaları eşitle'}[action])+'. Onaylıyor musunuz?'))await labStart('hub/'+action,{confirmed:true});}
+async function labHub(action){if(confirm('Hub (nihai.data.hub_server) işlemi: '+({start:'başlat',stop:'durdur',restart:'yeniden başlat'}[action])+'. Onaylıyor musunuz?'))await labStart('hub/'+action,{confirmed:true});}
 async function labReadWatchdogs(){await labRead('system/watchdogs','lab-watchdogs');}
 async function labPing(){if(!confirm('Mevcut kanıt sağlığı kontrol edilsin ve sağlıklıysa yapılandırılmış dış deadman adresine ping gönderilsin mi?'))return;try{const r=await labFetch('system/deadman/ping',{confirmed:true});labEl('lab-watchdogs').innerHTML=labObject(r);}catch(error){labError(error,'lab-watchdogs');}}
 async function labTelegramTest(){if(!confirm('Yapılandırılmış Telegram sohbetine bir test bildirimi gönderilsin mi?'))return;try{const r=await labFetch('telegram/send-test',{confirmed:true});showToast(r.message,'success');await labRead('telegram/status','lab-telegram');}catch(error){labError(error,'lab-telegram');}}
@@ -251,7 +266,7 @@ function labLiveChart(id, labels, datasets, type='line'){
 async function labTelegramChart(event){event.preventDefault();const data=labForm('lab-telegram-chart',['lookback']);if(data)await labStart('telegram/chart',data);}
 async function labSendChart(id){
     if(!confirm('Önizlediğiniz grafik yapılandırılmış Telegram sohbetine gönderilsin mi?'))return;
-    try{const r=await labFetch('telegram/chart/'+id+'/send',{confirmed:true});showToast(r.message,'success');}catch(error){labError(error);}
+    try{const r=await labFetch('telegram/chart/'+encodeURIComponent(id)+'/send',{confirmed:true});showToast(r.message,'success');}catch(error){labError(error);}
 }
 async function labReviewPromotion(){await labStart('ml/promote-shadow',{interval:labEl('lab-promotion-interval').value});}
 async function labActivate(id){if(confirm('İncelenen model, strateji ve bar aralığında meta kapısı canlı sinyalleri filtreleyecek. Kanıt yeniden denetlensin ve uygunsa terfi edilsin mi?'))await labStart('ml/activate-shadow',{review_job:id,confirmed:true});}
@@ -302,14 +317,18 @@ async function labReadDeadman(){
 function labDeadmanView(data,elapsed){
     if(!data)return {alarm:elapsed>45,text:elapsed>45?'Deadman sağlık bağlantısı kurulamadı.':'Sağlık ölçümü bekleniyor.',rows:[]};
     const open=data.market_open===true&&!data.project_stopped;
-    const rows=Object.entries(data.files).map(([name,f])=>{
-        const left=f.age_min==null?null:(f.limit_min+(data.grace_min||0)-f.age_min)*60-elapsed;
+    const graceMin=data.grace_min||0;
+    const rows=Object.entries(data.files||{}).map(([name,f])=>{
+        const rawLeft=f.age_min==null?null:(f.limit_min+graceMin-f.age_min);
+        const left=rawLeft==null?null:(f.stale===false&&open&&rawLeft<0?Math.max(0,(f.limit_min+graceMin)*60-elapsed):rawLeft*60-elapsed);
         return {name,left};
     });
     if(elapsed>45)return {alarm:true,text:'Deadman sağlık bağlantısı kesildi; durum doğrulanamıyor.',rows};
     const expired=rows.filter(r=>r.left!==null&&r.left<0);
-    const alarm=open&&expired.length>0;
-    return {alarm,text:alarm?'Kanıt akışı gecikti: '+expired.map(r=>r.name).join(', '):!open?
+    const backendStale=data.verdict==='BAYAT'||(Array.isArray(data.stale)&&data.stale.length>0);
+    const alarm=backendStale||(open&&expired.length>0);
+    const names=alarm?((Array.isArray(data.stale)&&data.stale.length>0)?data.stale:expired.map(r=>r.name)):[];
+    return {alarm,text:alarm?'Kanıt akışı gecikti: '+names.join(', '):!open?
         ({SEANS_KAPALI:'Seans kapalı; alarm beklemede.',PROJE_KAPALI:'Proje kapalı; alarm beklemede.',BILINMIYOR:'Seans durumu bilinmiyor.'}[data.verdict]||data.verdict):
         rows.some(r=>r.left===null)?'Bazı kaynaklarda henüz ölçüm yok.':'Kanıt akışı eşik içinde.',rows};
 }

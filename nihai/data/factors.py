@@ -43,6 +43,7 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from nihai.atomic_io import atomic_write_text
 from nihai.config import DATA_DIR
 
 BASE = ("https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/")
@@ -123,9 +124,15 @@ def french_factors(dataset: str = "ff5_daily", *, max_age_days: int = MAX_AGE_DA
     if fetch and not taze:
         ham = _indir(dosya)
         if ham is not None:
-            d = _ayristir(ham, kolonlar)
+            # Tur-132 (BULGU-132-Y26, Gemini 5. denetim): "fail-soft" belgelenmişken ayrıştırma try DIŞINDAYDI —
+            # Dartmouth HTML hata sayfası / bozuk ZIP döndürünce önbelleğe düşmek yerine BadZipFile ile çöküyordu.
+            try:
+                d = _ayristir(ham, kolonlar)
+            except Exception as e:  # noqa: BLE001 — bozuk indirme: diskteki önbellekle devam
+                logger.warning(f"[faktor] {dataset} indirmesi ayrıştırılamadı ({type(e).__name__}: {e}); önbellek")
+                d = pd.DataFrame()
             if not d.empty:
-                d.to_csv(dest)
+                atomic_write_text(dest, d.to_csv(), newline="")     # Tur-204: yarım yazım önbelleği bozmasın
     if not dest.exists():
         return pd.DataFrame()
     try:
@@ -184,11 +191,20 @@ def factor_attribution(returns: pd.Series, factors: pd.DataFrame | None = None, 
     r.index = pd.DatetimeIndex(r.index).tz_localize(None).normalize()
     f = factors.copy()
     f.index = pd.DatetimeIndex(f.index).tz_localize(None).normalize()
-    ortak = r.index.intersection(f.index)
+    # Tur-132 (BULGU-132-Y26, Gemini 5. denetim): (1) `normalize` sonrası aynı güne düşen birden çok getiri `r.loc[ortak]`ı
+    # `f.loc[ortak]`tan UZUN yapıp yayınlama hatası veriyordu → aynı günün getirileri BİLEŞİKLENİR; (2) `intersection`
+    # sıralamaz, `_hac_se` ardışık OLMAYAN gözlemler arasında otokorelasyon gecikmesi kurup alpha_t'yi −1,91 yerine
+    # −3,27 (sahte anlamlı) veriyordu → iki seri ve kesişim kronolojik.
+    r = ((1.0 + r.astype(float)).groupby(level=0).prod() - 1.0).sort_index()
+    f = f[~f.index.duplicated(keep="last")].sort_index()
+    ortak = r.index.intersection(f.index).sort_values()
     if len(ortak) < 60:
         return None
     y = r.loc[ortak].to_numpy(dtype=float)
     rf = f.loc[ortak, "rf"].to_numpy(dtype=float) if "rf" in f.columns else np.zeros(len(ortak))
+    # Tur-202 (BULGU-202-22): risksiz faiz kolonu olmayan sette (yalnız momentum) rf = 0 sayılıp sonuç yine "fazlalık"
+    # diye etiketleniyordu → alfa faiz kadar şişik ve etiketi yanlış. Düşülmeyen faiz düşülmüş gibi raporlanmaz.
+    fazlalik = bool(fazlalik) and "rf" in f.columns
     if fazlalik:
         y = y - rf
     adlar = [c for c in f.columns if c != "rf"]

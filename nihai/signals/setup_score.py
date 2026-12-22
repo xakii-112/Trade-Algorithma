@@ -14,9 +14,11 @@ Look-ahead-güvenli: yalnızca verilen df'in son KAPANMIŞ barına kadarki veri 
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
 from nihai.signals.strategy import adx, rsi
@@ -31,9 +33,11 @@ def _ext_enabled() -> bool:
 def _ext_weight() -> float:
     """Ek-gösterge bileşenlerinin toplu ağırlığı (agresif test için yükseltilebilir)."""
     try:
-        return float(os.getenv("SETUP_EXT_WEIGHT", "1.0"))
+        w = float(os.getenv("SETUP_EXT_WEIGHT", "1.0"))
     except ValueError:
         return 1.0
+    # Tur-132/Tur-200 (17O-4): nan/inf/negatif/aşırı büyük ağırlık skoru zehirlemez.
+    return w if (math.isfinite(w) and 0.0 <= w <= 10.0) else 1.0
 
 
 def _extended_components(df: pd.DataFrame) -> dict[str, float]:
@@ -82,13 +86,14 @@ class SetupScore:
 
 
 def _pct_return(close: pd.Series, bars: int) -> float | None:
-    """Son `bars` bar getirisi (%). Yetersiz veri → None."""
-    if len(close) <= bars:
+    """Son `bars` bar getirisi (%). Yetersiz veri veya geçersiz ufuk → None."""
+    if isinstance(bars, bool) or not isinstance(bars, int) or bars < 1 or len(close) <= bars:
         return None
-    prev = float(close.iloc[-1 - bars])
-    if prev <= 0:
+    prev, son = float(close.iloc[-1 - bars]), float(close.iloc[-1])
+    # Tur-132 (BULGU-132-M16): `prev = inf` → son/inf − 1 = −1 → SONLU sahte −%100 getiri.
+    if not (np.isfinite(prev) and np.isfinite(son)) or prev <= 0:
         return None
-    return (float(close.iloc[-1]) / prev - 1.0) * 100.0
+    return (son / prev - 1.0) * 100.0
 
 
 def benchmark_returns(bench_df: pd.DataFrame | None,
@@ -119,28 +124,37 @@ def compute_setup_score(df: pd.DataFrame | None,
     if df is None or df.empty or "close" not in df.columns or len(df) < 30:
         return SetupScore(0.0, {"reason": "yetersiz_veri"})
 
-    c = df["close"].dropna()
+    # Tur-132 (BULGU-132-M16): `.dropna()` ±inf'i bırakıyordu → close[-1] = inf `rs_short = inf` yayıyordu.
+    c = df["close"].astype(float).replace([np.inf, -np.inf], np.nan).dropna()
+    if len(c) < 30:     # Tur-128 (BULGU-128-21): tümü/çoğu NaN kapanış `c.iloc[-1]` IndexError veriyordu
+        return SetupScore(0.0, {"reason": "yetersiz_veri"})
     price = float(c.iloc[-1])
     comp: dict[str, float] = {}
 
+    # Tur-127 (BULGU-127-18): ölçülemeyen bileşen (NaN) NÖTR 0 alır — Tur-31 ilkesi ("ölçüm yokluğu ne
+    # ödüllendirilir ne cezalandırılır"). Eskiden NaN SMA −20, NaN ADX −10 ceza; NaN hacim ortalaması +8 bonus
+    # yazıyordu (30–49 barlık yeni listelenmiş hisse sıralamada sistematik geri düşüyordu). Yeterli veride bit-denk.
     # Trend: fiyat uzun SMA'nın üstünde mi (veri yetiyorsa 200, yoksa 50)
     sma_long_p = 200 if len(c) >= 200 else 50
     sma_long = float(c.rolling(sma_long_p).mean().iloc[-1])
-    comp["trend"] = 20.0 if price > sma_long else -20.0
+    comp["trend"] = 0.0 if not np.isfinite(sma_long) else (20.0 if price > sma_long else -20.0)
 
     # ADX — trend gücü
     try:
         adx_v = float(adx(df).iloc[-1])
     except Exception:
-        adx_v = 0.0
-    comp["adx"] = 20.0 if adx_v >= 25 else (8.0 if adx_v >= 18 else -10.0)
+        adx_v = float("nan")
+    comp["adx"] = (0.0 if not np.isfinite(adx_v) else
+                   20.0 if adx_v >= 25 else (8.0 if adx_v >= 18 else -10.0))
 
     # RSI bölgesi — aşırı-alımı cezalandır, sağlıklı momentumu ödüllendir
     try:
         rsi_v = float(rsi(c).iloc[-1])
     except Exception:
-        rsi_v = 50.0
-    if 45 <= rsi_v <= 68:
+        rsi_v = float("nan")
+    if not np.isfinite(rsi_v):
+        comp["rsi"] = 0.0
+    elif 45 <= rsi_v <= 68:
         comp["rsi"] = 15.0
     elif 68 < rsi_v <= 74:
         comp["rsi"] = 3.0
@@ -154,42 +168,65 @@ def compute_setup_score(df: pd.DataFrame | None,
     # MA mesafesi (SMA50) — fazla uzamış girişleri cezalandır
     sma50 = float(c.rolling(min(50, len(c))).mean().iloc[-1])
     dist_pct = (price / sma50 - 1.0) * 100.0 if sma50 > 0 else 0.0
-    comp["distance"] = (10.0 if abs(dist_pct) <= 3 else
+    # Tur-128 (BULGU-128-21): ölçülemeyen SMA50 eskiden dist=0 → +10 ÖDÜL alıyordu (BULGU-127-18 kuralına aykırı).
+    comp["distance"] = (0.0 if not (np.isfinite(sma50) and sma50 > 0) else
+                        10.0 if abs(dist_pct) <= 3 else
                         4.0 if abs(dist_pct) <= 6 else
                         -10.0 if abs(dist_pct) >= 9 else 0.0)
 
     # Aşırı-uzama: son `runup_bars` bar koşusu çok dikse cezalandır (KISA ufuk)
-    run = _pct_return(c, runup_bars)
-    if run is not None:
-        comp["runup"] = -10.0 if run > 12 else (5.0 if 0 <= run <= 6 else 0.0)
+    if (isinstance(runup_bars, bool) or not isinstance(runup_bars, (int, float))
+            or not math.isfinite(float(runup_bars))):
+        rb = 0
+    else:
+        rb = int(runup_bars)
+    if rb >= 1:
+        run = _pct_return(c, rb)
+        if run is not None:
+            comp["runup"] = -10.0 if run > 12 else (5.0 if 0 <= run <= 6 else 0.0)
 
-    # Geri-çekilme: son `runup_bars`-bar tepeden makul geri-çekilme (taze giriş) iyi
-    n = min(runup_bars, len(df))
-    hi = float(df["high"].iloc[-n:].max()) if "high" in df.columns else price
-    pull = (hi - price) / hi * 100.0 if hi > 0 else 0.0
-    comp["pullback"] = 8.0 if pull <= 3 else (-8.0 if pull >= 8 else 0.0)
+        # Geri-çekilme: son `runup_bars`-bar tepeden makul geri-çekilme (taze giriş) iyi
+        n = min(rb, len(df))
+        hi = float(df["high"].iloc[-n:].max()) if "high" in df.columns else price
+        pull = (hi - price) / hi * 100.0 if hi > 0 else 0.0
+        # Tur-128 (BULGU-128-21): tümü NaN `high` → pull 0 → +8 sahte ödül; ölçülemeyen bileşen nötr.
+        comp["pullback"] = (0.0 if not (np.isfinite(hi) and hi > 0) else
+                            8.0 if pull <= 3 else (-8.0 if pull >= 8 else 0.0))
+    else:
+        comp["pullback"] = 0.0
 
     # Hacim oranı — sağlıklı katılım
     if "volume" in df.columns and len(df) >= 20:
         vma = float(df["volume"].iloc[-20:].mean())
-        vr = float(df["volume"].iloc[-1]) / vma if vma > 0 else 1.0
-        comp["volume"] = 8.0 if 0.8 <= vr <= 2.0 else (-8.0 if vr > 3 else 0.0)
+        v_son = float(df["volume"].iloc[-1])
+        if np.isfinite(vma) and vma > 0 and np.isfinite(v_son):
+            vr = v_son / vma
+            comp["volume"] = 8.0 if 0.8 <= vr <= 2.0 else (-8.0 if vr > 3 else 0.0)
+        else:
+            comp["volume"] = 0.0          # hacim ölçülemedi → nötr (eskiden vr=1,0 → sahte +8)
 
     # B8 — benchmark'a görel güç (RS): sembol getirisi − SPY getirisi (UZUN ufuk)
     rs_short = rs_long = None
-    if bench_returns:
+    if isinstance(bench_returns, dict) and bench_returns:
         sym_s, sym_l = _pct_return(c, rs_horizons[0]), _pct_return(c, rs_horizons[1])
-        if sym_s is not None and rs_horizons[0] in bench_returns:
-            rs_short = sym_s - bench_returns[rs_horizons[0]]
+        bs = bench_returns.get(rs_horizons[0])
+        if (sym_s is not None and bs is not None and not isinstance(bs, bool)
+                and math.isfinite(float(bs))):
+            rs_short = sym_s - float(bs)
             comp["rs_short"] = max(-25.0, min(rs_short * 2.0, 25.0))
-        if sym_l is not None and rs_horizons[1] in bench_returns:
-            rs_long = sym_l - bench_returns[rs_horizons[1]]
+        bl = bench_returns.get(rs_horizons[1])
+        if (sym_l is not None and bl is not None and not isinstance(bl, bool)
+                and math.isfinite(float(bl))):
+            rs_long = sym_l - float(bl)
             comp["rs_long"] = max(-30.0, min(rs_long * 2.5, 40.0))
 
     # Madde 2 — ek göstergeler (flag ile, varsayılan KAPALI → mevcut çıktı değişmez)
     if _ext_enabled():
         w = _ext_weight()
         for k, val in _extended_components(df).items():
-            comp[k] = round(val * w, 2)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                scaled = float(val) * w
+                if math.isfinite(scaled):
+                    comp[k] = round(scaled, 2)
 
     return SetupScore(round(sum(comp.values()), 2), comp, rs_short, rs_long)

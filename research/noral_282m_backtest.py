@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import time
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
@@ -103,26 +102,26 @@ def indir(kok: Path, semboller: list[str], bekle_sn: float) -> None:
     ~2 milyon bar = GB'larca bellek. Tek iş parçacığı + parça arası bekleme: anahtar canlı hub ile ortak
     (iki indirici 200 istek/dk sınırına dayandı — ölçüldü). Düzeltme kipi `split`: canlı gün-içi barla ve
     Tur-94 setiyle aynı (Tur-91).
-    """
-    os.environ["ALPACA_HIST_ADJUSTMENT"] = "split"
-    from nihai.data import alpaca_history as H
-    from nihai.data.data_provider import rth_mask
 
+    Çekim + seans süzgeci 2026-11-08'den beri `research.veri_deposu.sip_parca`dır (520 sembollük veri deposuyla
+    ORTAK; istek kısıcı ≤150/dk + 429'da Retry-After). Eski yol çekim HATASINI boş df olarak alıp diske
+    yazıyordu → o yıl kalıcı "veri yok" sayılıyordu; artık hata yazılmaz, sonraki koşu yeniden dener.
+    """
+    from research.veri_deposu import alpaca_kur, sip_parca
+
+    alpaca_kur()
     for sym in semboller:
         for a, z in _yil_pencereleri():
             f = kok / "sip_rth" / f"{sym}_{a[:4]}.parquet"
             if f.exists():
                 continue
             t0 = time.time()
-            df = H.get_history(sym, "1m", start=a, end=z, feed="sip", use_cache=False)
-            ham = len(df)
-            if ham:
-                df = df[rth_mask(df.index, 1)]
-                df = df[~df.index.duplicated(keep="last")]
+            df = sip_parca(sym, pd.Timestamp(a), pd.Timestamp(z))
+            if df is None:
+                print(f"{sym} {a[:4]}: çekim HATASI — yazılmadı, sonraki koşu yeniden dener", flush=True)
+                continue
             _yaz(df, f)
-            sn = time.time() - t0
-            print(f"{sym} {a[:4]}: ham {ham} → seans {len(df)} bar, {sn:.1f} sn, ~{ham / 10000 / max(sn, 1e-9) * 60:.0f} sayfa/dk",
-                  flush=True)
+            print(f"{sym} {a[:4]}: seans {len(df)} bar, {time.time() - t0:.1f} sn", flush=True)
             time.sleep(bekle_sn)
     print("INDIR BITTI", flush=True)
 
@@ -309,7 +308,10 @@ def mc(kok: Path, semboller: list[str], izle: bool) -> None:
             if h.exists():
                 continue
             df = pd.read_parquet(kok / "satir" / f"{s}.parquet")
-            o = df[pd.to_datetime(df["entry_time"]).dt.normalize().isin(gunler)] if len(df) else df
+            # Tur-134 (BULGU-134-O6, Gemini 6. denetim): UTC ofsetli `entry_time` tz-siz `gunler` ile 0 eşleşme veriyordu
+            # (tüm satırlar sessizce atlanıyordu). `hazirla` ile aynı ayrıştırma: karışık biçim → UTC → tz düş.
+            _gun = pd.to_datetime(df["entry_time"], format="mixed", utc=True).dt.tz_localize(None).dt.normalize()
+            o = df[_gun.isin(gunler)] if len(df) else df
             t0 = time.time()
             r = [sh.pwin(dict(zip(FEATURE_NAMES, map(float, x), strict=True)), "LONG" if u > 0.5 else "SHORT")
                  for x, u in zip(o[FEATURE_NAMES].to_numpy(), o["is_long"], strict=True)]
@@ -537,9 +539,16 @@ def seri_ozet(x_pct: np.ndarray) -> dict:
     x = np.asarray(x_pct, float) / 100.0
     eq = np.cumprod(1.0 + x)
     sd = x.std(ddof=1)
-    return {"gun": len(x), "toplam_pct": float((eq[-1] - 1) * 100), "yillik_pct": float((eq[-1] ** (252.0 / len(x)) - 1) * 100),
+    # Tur-134 (BULGU-134-Y8, Gemini 6. denetim): `eq[-1] <= 0` (iflas) denetlenmiyordu → 252/len çift tamsayıyken
+    # negatif servetin çift kuvveti +%16,4 MİLYON yıllık getiri, kesirliyken NaN (JSON bozulur). `coklu_piyasa`
+    # kardeşindeki koruma: iflasta yıllık getiri tanımsız (None), toplam −%100'ün altına inmez.
+    iflas = bool(len(eq) and float(np.min(eq)) <= 0.0)
+    yillik = None if iflas or not len(x) else float((eq[-1] ** (252.0 / len(x)) - 1) * 100)
+    return {"gun": len(x), "toplam_pct": float(max(eq[-1] - 1, -1.0) * 100) if iflas else float((eq[-1] - 1) * 100),
+            "yillik_pct": yillik, "iflas": iflas,
             "sharpe": float(x.mean() / sd * np.sqrt(252)) if sd > 0 else None,
-            "mdd_pct": float((eq / np.maximum.accumulate(eq) - 1).min() * 100)}
+            # Tur-132 (BULGU-132-M7): tepe başlangıç 1,0'ı içerir (ilk gün kaybı silinmesin); en çok %100.
+            "mdd_pct": float(np.maximum(eq / np.maximum(np.maximum.accumulate(eq), 1.0) - 1, -1.0).min() * 100)}
 
 
 def gunluk_seriler(d: pd.DataFrame, tut: np.ndarray, spy: pd.Series, surekli: bool = False) -> dict:
@@ -610,7 +619,9 @@ def _hukum(s: dict) -> dict:
     """Ön-kayıtlı üçlü koşul (eğitim öncesi dönem)."""
     k, g = s.get("kapi", {}), s.get("kapi_g1", {})
     kosul = {"brier_t<-1.645": (s.get("t_gun") is not None and s["t_gun"] < -1.645),
-             "kapi_t>1.645": k.get("t_gun", 0.0) > 1.645, "gecikmede_isaret": g.get("fazlalik", -1.0) > 0}
+             # Tur-134 (BULGU-134-O6): `t_gun: None` → TypeError; ölçülemeyen koşul geçmiş sayılmaz.
+             "kapi_t>1.645": (k.get("t_gun") is not None and k["t_gun"] > 1.645),
+             "gecikmede_isaret": (g.get("fazlalik") is not None and g["fazlalik"] > 0)}
     return {"kosullar": kosul, "hukum": "BECERI_VAR" if all(kosul.values()) else "BECERI_YOK",
             "cikti_cokmus": bool(s.get("p_std", 1.0) < 1e-3)}
 
@@ -640,13 +651,19 @@ def rapor(kok: Path, semboller: list[str]) -> dict:
         mcd["taban"] = mcd["gun"].map(sip.groupby("gun")["taban"].first()).fillna(mcd["taban"])
         ic = mcd["p_mc"].notna().to_numpy()
         pm = mcd["p_mc"][ic]
-        out["canli_yol"] = {"satir": len(mcd), "gun": int(mcd["gun"].nunique()), "mc_ic_std_ort": float(mcd["mc_std"].mean()),
-                            "p_tekil_deger": int(pm.nunique()), "p_en_sik_deger": float(pm.mode().iloc[0]),
-                            "p_en_sik_pay": float((pm == pm.mode().iloc[0]).mean()),
-                            "p_yuzdelik": {str(q): float(pm.quantile(q)) for q in (0.01, 0.25, 0.5, 0.75, 0.99)},
-                            **dilim_karnesi(mcd, ic, "p_mc", rng, 100.0, {**donem, **yillar})}
-        out["hukum"]["canli_yol"] = _hukum(out["canli_yol"].get("oncesi", {}))
-        out["gunluk"]["canli_yol_ornek_gunler"] = _gunluk(mcd, ic, "p_mc", spy, False)
+        if pm.empty:
+            # Tur-134 (BULGU-134-O6, Gemini 6. denetim): tüm MC satırları dağılım-dışı (p_mc hep NaN) iken
+            # `pm.mode().iloc[0]` IndexError atıp raporu düşürüyordu → ölçülemedi kaydı.
+            out["canli_yol"] = {"satir": len(mcd), "neden": "TUM_SATIRLAR_OOD"}
+        else:
+            out["canli_yol"] = {"satir": len(mcd), "gun": int(mcd["gun"].nunique()),
+                                "mc_ic_std_ort": float(mcd["mc_std"].mean()),
+                                "p_tekil_deger": int(pm.nunique()), "p_en_sik_deger": float(pm.mode().iloc[0]),
+                                "p_en_sik_pay": float((pm == pm.mode().iloc[0]).mean()),
+                                "p_yuzdelik": {str(q): float(pm.quantile(q)) for q in (0.01, 0.25, 0.5, 0.75, 0.99)},
+                                **dilim_karnesi(mcd, ic, "p_mc", rng, 100.0, {**donem, **yillar})}
+            out["hukum"]["canli_yol"] = _hukum(out["canli_yol"].get("oncesi", {}))
+            out["gunluk"]["canli_yol_ornek_gunler"] = _gunluk(mcd, ic, "p_mc", spy, False)
     # besleme farkı: aynı semboller, iki beslemenin de bulunduğu eğitim-öncesi pencere
     f = kok / "tahmin" / "_iex2y.parquet"
     if f.exists():

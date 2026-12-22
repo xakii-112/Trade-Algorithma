@@ -19,12 +19,21 @@ def _tmp_episodes(tmp_path, monkeypatch):
     monkeypatch.setattr(episodic, "EPISODES_FILE", tmp_path / "ai_episodes.jsonl")
 
 
+# Tur-109: test takvimi 2026-07 sabit tarihleriyle yazılmıştı; `resolve_pending` son 90 günü okur → takvim 2026-10-12'yi
+# geçince 9 test kendiliğinden kırmızıya döndü (kod değişmeden). Tarihler aynı göreli düzenle bugüne kaydırılır.
+_KAYMA = (pd.Timestamp.now(tz="UTC").normalize() - pd.Timedelta(days=10)) - pd.Timestamp("2026-07-24", tz="UTC")
+
+
+def _g(gun: str) -> str:
+    return (pd.Timestamp(gun, tz="UTC") + _KAYMA).strftime("%Y-%m-%d")
+
+
 class _Provider:
     """Deterministik günlük bar sağlayıcı: kapanışlar `closes`, index günlük UTC."""
 
     def __init__(self, closes: list[float], son_tarih: str = "2026-07-24"):
         self.closes = closes
-        self.son_tarih = son_tarih
+        self.son_tarih = _g(son_tarih)
         self.cagrilar: list[str] = []
 
     def get_bars(self, symbol, interval, lookback_bars=None):   # noqa: ARG002
@@ -35,6 +44,7 @@ class _Provider:
 
 
 def _ekle(action: str, symbol: str = "AAA", ts_gun: str = "2026-07-14") -> episodic.Episode:
+    ts_gun = _g(ts_gun)
     ep = episodic.append_episode(kind="ai_decision", symbol=symbol, features={"ret_5": 0.01},
                                  summary=f"event_breakout: {action}",
                                  tags=["event_breakout", action.lower()])

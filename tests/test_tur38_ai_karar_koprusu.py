@@ -307,9 +307,11 @@ def test_record_ai_kolonlarini_diske_yazar():
 ])
 def test_bozuk_verdikt_kaydi_engellemez(bozuk):
     """Gölge katman tahmin satırından daha az önemlidir: bozuk verdikt → boş hücre."""
-    from nihai.execution import prediction_tracker as pt
+    # Tur-201: `hash(str)` süreçten sürece değişir; iki parametre aynı adı alınca kayıt "tekrar" sayılıp 0 dönüyordu.
+    import zlib
 
-    assert pt.record([_satir(symbol=f"AIX{abs(hash(str(bozuk))) % 9999}",
+    from nihai.execution import prediction_tracker as pt
+    assert pt.record([_satir(symbol=f"AIXB{zlib.crc32(str(bozuk).encode())}",
                              _ai=bozuk)], "1m") == 1
     row = _son_satir(pt.PRED_LOG)
     assert row["ai_action"] == "" and row["ai_veto"] == ""

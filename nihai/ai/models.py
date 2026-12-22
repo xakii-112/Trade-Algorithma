@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pickle
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -53,7 +54,9 @@ PARAM_TIERS: list[str] = ["logistic", "elasticnet", "gbm_small", "mlp"]
 # (tests/test_ai_models.py::test_neural_tiers_literal_kopya_eslesir).
 NEURAL_TIERS: list[str] = ["deep_mlp", "quant_transformer", "quant_transformer_xl",
                            "quant_transformer_moe", "quant_transformer_moe_xl",
-                           "quant_transformer_ultra", "quant_transformer_mega"]
+                           "quant_transformer_ultra", "quant_transformer_mega",
+                           "quant_transformer_giga", "quant_transformer_tera",
+                           "quant_transformer_peta"]
 ALL_TIERS: list[str] = PARAM_TIERS + NEURAL_TIERS
 
 
@@ -68,6 +71,49 @@ def _neural_mod() -> Any:
 def _utc_now_iso() -> str:
     """UTC ts (tz-aware, saniye çözünürlüğü) — memory.py/router.py ile aynı konvansiyon."""
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+# Tur-130 (BULGU-130-15, Gemini 3. denetim): `pickle.loads` doğrulamasız çalışıyordu → değiştirilmiş bir .pkl
+# yükleme anında süreç yetkisiyle KEYFİ KOD yürütür (`__reduce__` → os.system). Sklearn tahmincisi pickle'sız
+# taşınamadığı için çözüm KISITLI unpickler.
+# Gemini'nin ikinci incelemesi (DOĞRULANDI, `echo` çalıştı): ilk sürüm modül ÖNEKİYLE (sklearn./numpy./scipy.) izin
+# veriyordu — protokol 4 STACK_GLOBAL NOKTALI ad çözer: ("sklearn.datasets._base", "os.system") önek kuralını geçip
+# os.system döndürüyordu; ayrıca izinli `builtins.getattr` ile `fn.__globals__` üzerinden de kaçılıyordu. Artık
+# KESİN (modül, ad) listesi: dört sklearn katmanının gerçekten ürettiği globaller (pickle kaydı ile çıkarıldı;
+# numpy 1.x `numpy.core` eşdeğerleri dahil), hiçbir yerleşik yok, noktalı ad reddedilir. Bilinmeyen global → None
+# (model yeniden eğitilir; fail-safe).
+_PICKLE_IZINLI_TAM = frozenset({
+    ("numpy", "dtype"), ("numpy", "ndarray"),
+    ("numpy._core.multiarray", "_reconstruct"), ("numpy._core.multiarray", "scalar"),
+    ("numpy.core.multiarray", "_reconstruct"), ("numpy.core.multiarray", "scalar"),
+    ("numpy.random._mt19937", "MT19937"), ("numpy.random._pcg64", "PCG64"),
+    ("numpy.random._pickle", "__bit_generator_ctor"), ("numpy.random._pickle", "__generator_ctor"),
+    ("numpy.random._pickle", "__randomstate_ctor"),
+    ("numpy.random.bit_generator", "SeedSequence"), ("numpy.random.bit_generator", "__pyx_unpickle_SeedSequence"),
+    ("sklearn._loss._loss", "CyHalfBinomialLoss"), ("sklearn._loss.link", "Interval"),
+    ("sklearn._loss.link", "LogitLink"), ("sklearn._loss.loss", "HalfBinomialLoss"),
+    ("sklearn.ensemble._hist_gradient_boosting.binning", "_BinMapper"),
+    ("sklearn.ensemble._hist_gradient_boosting.gradient_boosting", "HistGradientBoostingClassifier"),
+    ("sklearn.ensemble._hist_gradient_boosting.predictor", "TreePredictor"),
+    ("sklearn.linear_model._logistic", "LogisticRegression"),
+    ("sklearn.neural_network._multilayer_perceptron", "MLPClassifier"),
+    ("sklearn.neural_network._stochastic_optimizers", "AdamOptimizer"),
+    ("sklearn.pipeline", "Pipeline"),
+    ("sklearn.preprocessing._label", "LabelBinarizer"), ("sklearn.preprocessing._label", "LabelEncoder"),
+    ("sklearn.preprocessing._polynomial", "PolynomialFeatures"),
+})
+
+
+class _KisitliUnpickler(pickle.Unpickler):
+    def find_class(self, module: str, name: str) -> Any:
+        if "." not in name and (module, name) in _PICKLE_IZINLI_TAM:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(f"izinsiz global: {module}.{name}")
+
+
+def _guvenli_pickle_yukle(veri: bytes) -> Any:
+    import io
+    return _KisitliUnpickler(io.BytesIO(veri)).load()
 
 
 def _build_estimator(tier: str, seed: int) -> Any:
@@ -239,10 +285,20 @@ class CapacityModel:
         json_path = Path(f"{base}.json")
         pkl_path = Path(f"{base}.pkl")
         payload = {**self.meta(), "feature_names": list(self.feature_names)}
-        atomic_write_text(json_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        # Tur-130 (BULGU-130-15): önce GÖVDE (.pkl), sonra meta (.json) — eskiden json önce yazılıyordu; pkl yazımı
+        # düşerse yeni meta eski gövdeyle eşleşirdi. Ara dosya hata yolunda temizlenir.
         pkl_tmp = tmp_path(pkl_path)   # yazana özel ara dosya (eşzamanlı yazan çakışmasın)
-        pkl_tmp.write_bytes(pickle.dumps(self._model))
-        atomic_replace(pkl_tmp, pkl_path)
+        try:
+            # Tur-131 (BULGU-131-B9): `atomic_write_text` gibi fsync — elektrik kesintisinde yeniden adlandırılan
+            # dosya boş/yarım gövde taşımasın.
+            with open(pkl_tmp, "wb") as fh:
+                fh.write(pickle.dumps(self._model))
+                fh.flush()
+                os.fsync(fh.fileno())
+            atomic_replace(pkl_tmp, pkl_path)
+        finally:
+            pkl_tmp.unlink(missing_ok=True)
+        atomic_write_text(json_path, json.dumps(payload, ensure_ascii=False, indent=2))
 
     @classmethod
     def load(cls, path_base: Path) -> CapacityModel | None:
@@ -274,19 +330,27 @@ class CapacityModel:
             obj.trained_at = getattr(wrapped, "trained_at", None)
             return obj
         try:
-            model_obj = pickle.loads(pkl_path.read_bytes())
-        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ValueError):
+            model_obj = _guvenli_pickle_yukle(pkl_path.read_bytes())
+        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ValueError, ImportError, TypeError,
+                IndexError, KeyError, MemoryError, OverflowError, RecursionError):
+            # Tur-130: ModuleNotFoundError/TypeError da fail-soft sözleşmesini kırıyordu. Tur-131 (BULGU-131-B9):
+            # izinli sınıfla kurulan 34 baytlık `ndarray((10**15,), uint8)` MemoryError ile çağıranı düşürüyordu.
+            return None
+        # Tur-131 (BULGU-131-B9): gövdenin TÜRÜ denetlenmiyordu — `pickle.dumps(123)` is_fitted=True ile yüklenip
+        # ilk predict_proba'da AttributeError veriyordu. Kayıtlı sklearn katmanlarının hepsi predict_proba taşır.
+        if not callable(getattr(model_obj, "predict_proba", None)):
             return None
         n_features = raw.get("n_features")
         names = raw.get("feature_names")
         if not isinstance(names, list) or not names:
             try:
-                names = [f"f{i}" for i in range(int(n_features or 0))]
-            except (TypeError, ValueError):
+                n_ad = int(n_features or 0)
+                names = [f"f{i}" for i in range(n_ad)] if 0 <= n_ad <= 1_000_000 else []
+            except (TypeError, ValueError, OverflowError):
                 names = []
         try:
             seed = int(raw.get("seed", 42))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):    # Tur-131: JSON `Infinity` → OverflowError
             seed = 42
         try:
             obj = cls(tier=str(raw["tier"]), feature_names=[str(nm) for nm in names], seed=seed)
@@ -295,7 +359,7 @@ class CapacityModel:
         obj._model = model_obj
         try:
             obj.n_features_ = int(n_features) if n_features is not None else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             obj.n_features_ = None
         trained_at = raw.get("trained_at")
         obj.trained_at = str(trained_at) if trained_at is not None else None
@@ -314,6 +378,9 @@ def recommend_tier(n_samples: int, n_features: int, allow_neural: bool = False) 
     v3 (allow_neural=True; varsayılan False → v2 davranışı BİT-DENK, eski çağıranlar
     etkilenmez) — plan BÖLÜM D eşikleri, YALNIZ torch kuruluyken (yoksa dürüstçe mlp'de
     durur, fail-soft):
+      n ≥ 1.350.000.000 → quant_transformer_peta (v12/Tur-120)
+      n ≥ 350.000.000 → quant_transformer_tera   (v11/Tur-115)
+      n ≥ 66.000.000  → quant_transformer_giga   (v10/Tur-114)
       n ≥ 26.000.000  → quant_transformer_mega   (v8/Tur-36)
       n ≥ 10.000.000  → quant_transformer_ultra  (v7/Tur-35)
       n ≥ 3.600.000   → quant_transformer_moe_xl (v6/Tur-34)
@@ -346,8 +413,21 @@ def recommend_tier(n_samples: int, n_features: int, allow_neural: bool = False) 
 
     v8 MEGA eşiği (26M) AYNI oranın beşinci uygulamasıdır: ÖLÇÜLDÜ (f=96) 2.014.146.906 /
     771.874.072 = 2,61 → 10M × 2,61 ≈ 26M. Bu basamağın canlı modeli YOKTUR ve
-    PLANLANMIYOR (2,01 milyar float32 ≈ 8 GB ağırlık + ≈24 GB AdamW durumu — bu donanımda
-    eğitim imkânsız; ACI DERS #5)."""
+    PLANLANMIYOR (2,01 milyar float32 ≈ 8 GB ağırlık + 16,09 GB AdamW durumu [Tur-114
+    ÖLÇÜMÜ; Tur-36'nın "≈24 GB"ı durum + gradyan toplamıydı] + 8 GB gradyan — bu donanımda
+    eğitim imkânsız; ACI DERS #5).
+
+    v10 GIGA eşiği (66M) AYNI oranın altıncı uygulamasıdır: ÖLÇÜLDÜ (f=96) 5.106.685.850 /
+    2.014.146.906 = 2,54 → 26M × 2,54 ≈ 66M. Canlı logdan BEŞ mertebe uzak; 5,1 milyar
+    float32 ≈ 20,4 GB yalnız AĞIRLIK (makinenin tüm belleği 23,7 GB) → canlı modeli YOK.
+
+    v11 TERA eşiği (350M) aynı oranın yedinci uygulamasıdır: ÖLÇÜLDÜ (f=96) 27.206.798.106 /
+    5.106.685.850 = 5,33 → 66M × 5,33 ≈ 352M → 350M. ≈109 GB float32 ağırlık — canlı modeli YOK.
+
+    v12 PETA eşiği (1,35 milyar) aynı oranın sekizinci uygulamasıdır: ÖLÇÜLDÜ (f=96)
+    104.642.038.554 / 27.206.798.106 = 3,85 → 350M × 3,85 ≈ 1,35 milyar. ≈418 GB float32
+    ağırlık — canlı modeli YOK; yalnız tohumlu yerleşimde eğitilebilir
+    (research/tur120_peta.py)."""
     try:
         n, f = int(n_samples), int(n_features)
     except (TypeError, ValueError):
@@ -355,6 +435,12 @@ def recommend_tier(n_samples: int, n_features: int, allow_neural: bool = False) 
     if f <= 0:
         return "logistic"
     if allow_neural and _neural_mod().TORCH_AVAILABLE:
+        if n >= 1_350_000_000:
+            return "quant_transformer_peta"
+        if n >= 350_000_000:
+            return "quant_transformer_tera"
+        if n >= 66_000_000:
+            return "quant_transformer_giga"
         if n >= 26_000_000:
             return "quant_transformer_mega"
         if n >= 10_000_000:

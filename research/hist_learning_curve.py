@@ -15,7 +15,7 @@ Tasarım (`capacity_data_sweep`in öğrenme eğrisi, ama DOĞRU test kümesiyle)
 Kart KAYDEDİLMEZ, canlıya hiçbir şey girmez — bu bir ÖLÇÜMdür (kayıt `train_neural --register`in işi).
 
 Kullanım (repo kökünden):
-    python -m research.hist_learning_curve --hist C:\\Users\\Kagan\\nihai_hist\\meta_dataset_hist_1m_2y.csv \
+    python -m research.hist_learning_curve --hist C:\\Users\\<kullanici>\\nihai_hist\\meta_dataset_hist_1m_2y.csv \
         --tier quant_transformer_moe_xl --device cuda --optimizer adafactor --amp --batch-size 128 \
         --json data/hist_learning_curve_moe_xl_2026-09-24.json
 """

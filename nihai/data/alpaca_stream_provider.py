@@ -32,8 +32,13 @@ import pandas as pd
 from loguru import logger
 
 from nihai.config import INTERVAL_MINUTES
-from nihai.data.alpaca_provider import AlpacaProvider, quote_diverges
-from nihai.data.data_provider import DataProvider, Interval, Quote, resample_bars, rth_mask
+from nihai.data.alpaca_provider import (
+    QUOTE_SANITY_REF_TTL_SEC,
+    AlpacaProvider,
+    gun_ici_mi,
+    quote_diverges,
+)
+from nihai.data.data_provider import DataProvider, Interval, Quote, bar_bitis_utc, resample_bars, rth_mask
 
 _OHLCV = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
 
@@ -60,7 +65,6 @@ def _aggregate_minutes(minutes: pd.DataFrame, interval: Interval) -> pd.DataFram
 # alpaca-py DataStream._run_forever monkeypatch — handler henüz abone değilken (dinamik
 # sembol modu) veya DNS/bağlantı hatasında alpaca-py iç döngüsü `await asyncio.sleep(0)`
 # ile %100 CPU spin + log flood yapar. Yamalı sürüm üstel backoff ile yeniden bağlanır.
-# (MainHub kopyasıyla ÖZDEŞ tutulur — entegrasyon ıraksamasını önlemek için.)
 try:
     import asyncio
     import logging
@@ -77,10 +81,18 @@ try:
             if not self._stop_stream_queue.empty():
                 self._stop_stream_queue.get(timeout=1)
                 return
-            await asyncio.sleep(0)
+            # Tur-128 (BULGU-128-79): yukarıdaki yorumun kapattığı %100 CPU döngüsü `sleep(0)` ile sürüyordu (sıfır
+            # bekleme = olay döngüsüne her turda geri dönüp hemen yeniden sorma). Kısa gerçek uyku.
+            await asyncio.sleep(0.05)
 
         log = logging.getLogger("alpaca")
         log.info(f"started {self._name} stream (monkeypatched)")
+        # Tur-132 (BULGU-132-Y4, Gemini 5. denetim): `stop_ws()` döngü başlamadan çağrıldıysa (kuyrukta durdurma
+        # mesajı var) `_should_run = True` onu eziyor ve akış yine de bağlanıyordu.
+        if not self._stop_stream_queue.empty():
+            self._stop_stream_queue.get(timeout=1)
+            log.info(f"{self._name} stream stopped before start")
+            return
         self._should_run = True
         self._running = False
         backoff = 1.0
@@ -108,7 +120,10 @@ try:
                 else:
                     log.warning(f"Error during websocket communication ({type(e).__name__}): {e}. Retrying in {backoff:.0f}s...")
 
-                await asyncio.sleep(backoff)
+                # Tur-132 (BULGU-132-Y4): tek parça `sleep(backoff)` (≤ 60 sn) `stop()`a uyanmıyordu → 0,5 sn dilim.
+                bitis = time.monotonic() + backoff
+                while self._should_run and self._stop_stream_queue.empty() and time.monotonic() < bitis:
+                    await asyncio.sleep(0.5)
                 backoff = min(backoff * 2.0, 60.0)
             finally:
                 await asyncio.sleep(0.1)
@@ -144,6 +159,29 @@ def _channel_plan(symbols: list[str], budget: int) -> tuple[list[str], list[str]
     return symbols, quotes, symbols[:max(0, budget - len(quotes))]
 
 
+# Tur-132 (BULGU-132-4): işlem ↔ kotasyon tazelik toleransı (sn). IEX'te ikisi ayrı kanallardan gelir; bu kadar
+# fark normal akış gecikmesinin çok üstüdür.
+_TAZELIK_FARK_SN = 60.0
+
+
+def _sn_farki(kotasyon_ts: Any, islem_ts: Any) -> float | None:
+    """(kotasyon − işlem) saniye; damga okunamazsa None (naive damga UTC sayılır)."""
+    try:
+        a, b = pd.Timestamp(kotasyon_ts), pd.Timestamp(islem_ts)
+        a = a.tz_localize("UTC") if a.tzinfo is None else a
+        b = b.tz_localize("UTC") if b.tzinfo is None else b
+        return float((a - b).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _akis_sembolu(symbol: str) -> str:
+    """Akış anahtarı: Alpaca çift-sınıf hisselerde NOKTA kullanır (BRK.B); watchlist TİRE (BRK-B) taşır.
+    Tur-132 (BULGU-132-Y4): REST tarafı (`_to_alpaca_symbol`) çeviriyordu, akış çevirmiyordu → `BRK-B` aboneliği
+    reddediliyor, akışın gönderdiği `BRK.B` kotasyonu `get_quote("BRK-B")`de hiç bulunmuyordu."""
+    return symbol.upper().replace("-", ".")
+
+
 class AlpacaStreamProvider(DataProvider):
     name = "alpaca_stream"
 
@@ -154,10 +192,11 @@ class AlpacaStreamProvider(DataProvider):
         self._feed = (feed or os.getenv("ALPACA_FEED") or "iex").lower()
         self._max_symbols = max_symbols or int(os.getenv("STREAM_MAX_SYMBOLS", "30"))
         env_syms = [s.strip().upper() for s in os.getenv("STREAM_SYMBOLS", "").split(",") if s.strip()]
-        self._wanted: list[str] = (symbols or env_syms)[: self._max_symbols]
+        self._wanted: list[str] = [_akis_sembolu(s) for s in (symbols or env_syms)][: self._max_symbols]
 
         self._rest = rest or AlpacaProvider()       # seed + fallback (yfinance opsiyonu içinde)
         self._minutes: dict[str, deque] = {}        # symbol -> deque[(ts, o,h,l,c,v)]
+        self._minutes_mono: dict[str, float] = {}   # symbol -> son canlı dakika barı alım zamanı (monotonic)
         self._quotes: dict[str, Quote] = {}
         self._trades: dict[str, tuple[float, Any]] = {}  # symbol -> (son işlem fiyatı, ts)
         self._seed: dict[tuple[str, str], tuple[float, pd.DataFrame, int]] = {}  # (sym,interval)->(t, df, lookback)
@@ -218,7 +257,8 @@ class AlpacaStreamProvider(DataProvider):
                 with self._lock:
                     self._server_subs = None     # yeni bağlantının onayı yok (eski onay yanıltır)
                 self._connection_attempts += 1
-                wanted = sorted(set(self._wanted) | self._subscribed)
+                with self._lock:          # Tur-132 (Y4): abonelik kümeleri kilit altında okunur/yazılır
+                    wanted = sorted(set(self._wanted) | self._subscribed)
                 if wanted:
                     bars, quotes, trades = _channel_plan(wanted, self._max_symbols)
                     self._stream.subscribe_bars(self._on_bar, *bars)
@@ -226,8 +266,9 @@ class AlpacaStreamProvider(DataProvider):
                         self._stream.subscribe_quotes(self._on_quote, *quotes)
                     if trades:
                         self._stream.subscribe_trades(self._on_trade, *trades)
-                    self._subscribed.update(wanted)
-                    self._trade_syms = set(trades)
+                    with self._lock:
+                        self._subscribed.update(wanted)
+                        self._trade_syms = set(trades)
                 self._stream_ok = True
                 logger.info(f"[alpaca_stream] bağlandı, {len(self._subscribed)} sembol abone")
                 self._stream.run()   # bloklar (kendi asyncio döngüsü)
@@ -248,11 +289,21 @@ class AlpacaStreamProvider(DataProvider):
         ts = getattr(bar, "timestamp", None)
         if not sym or ts is None:
             return
+        try:
+            o, h, lo, c = float(bar.open), float(bar.high), float(bar.low), float(bar.close)
+            v = float(bar.volume or 0)
+        except (TypeError, ValueError):
+            return
+        if not (all(math.isfinite(x) and x > 0 for x in (o, h, lo, c)) and math.isfinite(v) and v >= 0):
+            return
         row = (pd.Timestamp(ts).tz_convert("UTC") if pd.Timestamp(ts).tzinfo else pd.Timestamp(ts, tz="UTC"),
-               float(bar.open), float(bar.high), float(bar.low), float(bar.close), float(bar.volume or 0))
+               o, h, lo, c, v)
         with self._lock:
             buf = self._minutes.setdefault(sym, deque(maxlen=2000))
             buf.append(row)
+            if not hasattr(self, "_minutes_mono"):
+                self._minutes_mono = {}
+            self._minutes_mono[sym] = time.monotonic()
             self._message_counts["bars"] += 1
             self._last_message_at = time.time()
 
@@ -261,9 +312,18 @@ class AlpacaStreamProvider(DataProvider):
         sym = str(getattr(q, "symbol", "")).upper()
         if not sym:
             return
-        bid = float(getattr(q, "bid_price", 0) or 0)
-        ask = float(getattr(q, "ask_price", 0) or 0)
+        try:
+            bid = float(getattr(q, "bid_price", 0) or 0)
+            ask = float(getattr(q, "ask_price", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(bid) and bid >= 0 and math.isfinite(ask) and ask >= 0):
+            return
+        if bid > 0 and ask > 0 and bid > ask:
+            return
         last = (bid + ask) / 2 if (bid > 0 and ask > 0) else max(bid, ask)
+        if not (math.isfinite(last) and last > 0):
+            return
         ts = getattr(q, "timestamp", None) or datetime.now(UTC)
         with self._lock:
             self._quotes[sym] = Quote(symbol=sym, bid=bid, ask=ask, last=last, timestamp=ts,
@@ -277,8 +337,12 @@ class AlpacaStreamProvider(DataProvider):
         """Gerçek son işlem fiyatı (Midas'ın gösterdiği gibi) — bid/ask orta noktası değil."""
         received = time.time()
         sym = str(getattr(t, "symbol", "")).upper()
-        price = float(getattr(t, "price", 0) or 0)
-        if not sym or price <= 0:
+        try:
+            price = float(getattr(t, "price", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        # Tur-134 (BULGU-134-M1c): `inf <= 0` / `nan <= 0` False → sonsuz/NaN fiyat işlem önbelleğine yazılıyordu.
+        if not sym or not math.isfinite(price) or price <= 0:
             return
         ts = getattr(t, "timestamp", None) or datetime.now(UTC)
         with self._lock:
@@ -328,19 +392,29 @@ class AlpacaStreamProvider(DataProvider):
         return result
 
     def _ensure_subscribed(self, symbol: str) -> None:
-        """STREAM_SYMBOLS boşsa, erişilen sembolleri dinamik abone et (cap'li)."""
-        sym = symbol.upper()
-        if sym in self._subscribed or not self._stream_ok or self._stream is None:
-            return
-        # Bütçe KANAL sayısıdır (trades+quotes, bkz. `_channel_plan`); dinamik ekleme trades açmaz.
-        if len(self._subscribed) + len(self._trade_syms) >= self._max_symbols:
-            return  # ücretsiz IEX limiti — sessizce REST'e bırak
-        try:
-            self._stream.subscribe_bars(self._on_bar, sym)
-            self._stream.subscribe_quotes(self._on_quote, sym)
+        """STREAM_SYMBOLS boşsa, erişilen sembolleri dinamik abone et (cap'li).
+
+        Tur-132 (BULGU-132-Y4, Gemini 5. denetim): bütçe denetimi + ekleme kilitsizdi — iki iş parçacığı aynı anda
+        geçip `max_symbols`ı aşıyordu (3/2 → sunucu aboneliği ATOMİK reddeder). Yer kilit altında AYRILIR, abone
+        çağrısı kilit DIŞINDA yapılır (akış iş parçacığı geri çağrılarda aynı kilidi alır → kilitlenme olmasın),
+        hata olursa yer geri verilir."""
+        sym = _akis_sembolu(symbol)
+        with self._lock:
+            stream = self._stream
+            if sym in self._subscribed or not self._stream_ok or stream is None:
+                return
+            # Bütçe KANAL sayısıdır (trades+quotes, bkz. `_channel_plan`); dinamik ekleme trades açmaz.
+            if len(self._subscribed) + len(self._trade_syms) >= self._max_symbols:
+                return  # ücretsiz IEX limiti — sessizce REST'e bırak
             self._subscribed.add(sym)
-            logger.info(f"[alpaca_stream] +{sym} abone ({len(self._subscribed)}/{self._max_symbols})")
+            n = len(self._subscribed)
+        try:
+            stream.subscribe_bars(self._on_bar, sym)
+            stream.subscribe_quotes(self._on_quote, sym)
+            logger.info(f"[alpaca_stream] +{sym} abone ({n}/{self._max_symbols})")
         except Exception as e:
+            with self._lock:
+                self._subscribed.discard(sym)
             logger.debug(f"[alpaca_stream] {sym} abone hatası: {e}")
 
     def stop(self) -> None:
@@ -357,7 +431,7 @@ class AlpacaStreamProvider(DataProvider):
     # -----------------------------------------------------------------
     def _minutes_df(self, symbol: str) -> pd.DataFrame:
         with self._lock:
-            buf = list(self._minutes.get(symbol.upper(), ()))
+            buf = list(self._minutes.get(_akis_sembolu(symbol), ()))
         if not buf:
             return pd.DataFrame()
         df = pd.DataFrame(buf, columns=["ts", "open", "high", "low", "close", "volume"]).set_index("ts")
@@ -379,9 +453,22 @@ class AlpacaStreamProvider(DataProvider):
         fresh = self._rest.get_bars(symbol, interval, lookback_bars + 5)
         if fresh is not None and not fresh.empty:
             with self._lock:
+                # Tur-186 (14Y-8): sınırsız sembol/aralık taleplerinde bellek şişmesini önle.
+                if key not in self._seed and len(self._seed) >= 512:
+                    en_eski = min(self._seed.items(), key=lambda kv: kv[1][0])[0]
+                    self._seed.pop(en_eski, None)
                 self._seed[key] = (now, fresh, lookback_bars)
             return fresh
         return hit[1] if hit else pd.DataFrame()
+
+    def _tohumu_yenile(self, symbol: str, interval: Interval, lookback_bars: int, en_az_sn: float = 60.0) -> pd.DataFrame:
+        """Tohumun TTL'ini erken bitirip yeniden çek (son çekimden `en_az_sn` geçmediyse eldekini ver)."""
+        key = (symbol.upper(), interval)
+        with self._lock:
+            hit = self._seed.get(key)
+            if hit and time.monotonic() - hit[0] >= en_az_sn:
+                self._seed[key] = (-math.inf, hit[1], hit[2])      # çekim düşerse `_get_seed` eskisini döndürür
+        return self._get_seed(symbol, interval, lookback_bars)
 
     def get_bars(self, symbol: str, interval: Interval, lookback_bars: int = 200) -> pd.DataFrame:
         self._ensure_subscribed(symbol)
@@ -389,6 +476,7 @@ class AlpacaStreamProvider(DataProvider):
         dk = self._minutes_df(symbol)
         # Tur-90 (BULGU-90-2, Madde 22): tampon uzatılmış seans dakikalarını da tutar; REST tohumu
         # artık yalnız normal seansı taşıdığı için canlı toplam da aynı süzgeçten geçer.
+        ham_bas = dk.index[0] if not dk.empty else None      # tamponun başı (seans süzgecinden önce)
         if not dk.empty:
             dk = dk[rth_mask(dk.index, 1)]
         live = _aggregate_minutes(dk, interval)
@@ -404,13 +492,27 @@ class AlpacaStreamProvider(DataProvider):
             # çakışan barda canlı kazanıyordu: akış kopunca o saat EKSİK dakikalardan kurulup
             # tamponda (2000 dk) durduğu sürece — yeniden seed'lendikten sonra bile — REST'in
             # tam barını eziyordu. Sağlıklı akışta iki kaynak aynı IEX işlemlerini toplar (eşit).
-            live = live[live.index > seed.index[-1]]
+            tum = live
+            live = tum[tum.index > seed.index[-1]]
+            # Tur-203 (BULGU-203-7): hub kova ortasında başladıysa tamponun ilk kovası EKSİK dakikalardan kurulur
+            # (11:40'ta açılan hub → "11:30" barı 20 dakikalık). Başı görülmemiş kova bar sayılmaz; seride boşluk da
+            # bırakılmaz: tohum (en çok dakikada bir) yenilenir, hâlâ kapsamıyorsa yalnız bitişik tohum döner.
+            eksik_bas = tum.index[0] < dk.index[0] and dk.index[0] == ham_bas
+            if eksik_bas:
+                if len(live) > 1 and live.index[0] == tum.index[0]:
+                    seed = self._tohumu_yenile(symbol, interval, lookback_bars)
+                    live = tum[tum.index > seed.index[-1]]
+                if not live.empty and live.index[0] == tum.index[0]:
+                    live = live.iloc[:0]
         elif interval == "1d" and not seed.empty and not live.empty:
             # Tur-90 (BULGU-90-3): kapanmış günler REST'in tam kaydıdır; tampon (2000 dk) onları
             # eksik tutabilir. Tohumun SON günü (REST çekim anındaki bugün, TTL 24 sa) canlıyla
             # BİRLEŞİR: açılış REST'ten, tepe/dip ikisinden, kapanış canlıdan, hacim büyüğünden.
+            # Tur-203 (BULGU-203-6): yalnız son gün HÂLÂ bugünse. Tohum dünde bitiyorsa o gün REST'te kapanmıştır;
+            # tampon (hub geç açıldı/akış koptu) dünün kapanışını gün ortasının fiyatıyla eziyordu → canlı quant kararı.
             son = seed.index[-1]
-            if son in live.index:
+            bugun = pd.Timestamp(datetime.now(UTC)).tz_convert("America/New_York").date()
+            if son in live.index and son.tz_localize("UTC").tz_convert("America/New_York").date() >= bugun:
                 s, c = seed.loc[son], live.loc[son]
                 seed = seed.copy()
                 seed.loc[son, ["high", "low", "close", "volume"]] = [
@@ -424,26 +526,48 @@ class AlpacaStreamProvider(DataProvider):
         merged = merged[~merged.index.duplicated(keep="last")].sort_index()
         # Madde 3 — oluşmakta olan son (yarı) barı dışla.
         if interval != "1d" and len(merged) > 1:
-            bar_delta = pd.Timedelta(minutes=INTERVAL_MINUTES.get(interval, 60))
-            last_ts = merged.index[-1]
-            if (datetime.now(UTC).replace(tzinfo=None) - last_ts.to_pydatetime()) < bar_delta:
+            # Tur-128 (BULGU-128-77): bar seans kapanışında biter (son kısmi saat barı kapanıştan sonra silinmesin).
+            if datetime.now(UTC).replace(tzinfo=None) < bar_bitis_utc(merged.index[-1],
+                                                                      INTERVAL_MINUTES.get(interval, 60)):
                 merged = merged.iloc[:-1]
         return merged.tail(lookback_bars)
 
     def _ref_close(self, symbol: str) -> float | None:
         """B-4 kapısı için ÜCRETSİZ referans kapanış: önce canlı dakika tamponu,
-        yoksa en son REST seed'i. Yeni veri çekmez (rate-limit dostu)."""
+        yoksa en son REST seed'i. Yeni veri çekmez (rate-limit dostu).
+
+        Tur-188 (BULGU-188-1): seed yalnız GÜN-İÇİ aralıktan ve son `QUOTE_SANITY_REF_TTL_SEC` içinde çekildiyse
+        çapa olur. Eskiden 1d seed'i (dünün kapanışı) da, yaşı ne olursa olsun, çapaydı → %3'ü aşan her gerçek
+        gün-içi hareketin kotasyonu reddedilip REST'e (aynı kusur) ve yfinance'e (gecikmeli) düşülüyordu."""
         sym = symbol.upper()
+        akis = _akis_sembolu(symbol)
+        simdi = time.monotonic()
+        with self._lock:
+            son_mono = getattr(self, "_minutes_mono", {}).get(akis)
         live = self._minutes_df(sym)
         if not live.empty:
-            try:
-                close = float(live["close"].iloc[-1])
-                if close > 0:
-                    return close
-            except (TypeError, ValueError, IndexError):
-                pass
+            taze = False
+            if son_mono is not None:
+                taze = (simdi - son_mono) <= QUOTE_SANITY_REF_TTL_SEC
+            else:
+                try:
+                    bar_ts = pd.Timestamp(live.index[-1])
+                    if bar_ts.tzinfo is None:
+                        bar_ts = bar_ts.tz_localize("UTC")
+                    yas = (datetime.now(UTC) - bar_ts.to_pydatetime()).total_seconds()
+                    taze = 0.0 <= yas <= QUOTE_SANITY_REF_TTL_SEC + 60.0
+                except (TypeError, ValueError, OverflowError, IndexError):
+                    taze = False
+            if taze:
+                try:
+                    close = float(live["close"].iloc[-1])
+                    if math.isfinite(close) and close > 0:
+                        return close
+                except (TypeError, ValueError, IndexError):
+                    pass
         with self._lock:
-            seeds = [v for (s, _iv), v in self._seed.items() if s == sym]
+            seeds = [v for (s, _iv), v in self._seed.items()
+                     if s == sym and gun_ici_mi(_iv) and (simdi - v[0]) <= QUOTE_SANITY_REF_TTL_SEC]
         best = max(seeds, key=lambda v: v[0], default=None)   # en son seed'lenen
         if best is None or best[1] is None or best[1].empty:
             return None
@@ -451,31 +575,53 @@ class AlpacaStreamProvider(DataProvider):
             close = float(best[1]["close"].iloc[-1])
         except (TypeError, ValueError, IndexError):
             return None
-        return close if close > 0 else None
+        return close if (math.isfinite(close) and close > 0) else None
 
     def get_quote(self, symbol: str) -> Quote | None:
         sym = symbol.upper()
+        akis = _akis_sembolu(symbol)
         self._ensure_subscribed(symbol)
         with self._lock:
-            q = self._quotes.get(sym)
-            tr = self._trades.get(sym)
+            q = self._quotes.get(akis)
+            tr = self._trades.get(akis)
         if q is not None and q.bid > 0 and q.ask > 0:
             # last = GERÇEK son işlem fiyatı (Midas gibi); yoksa bid/ask orta noktası.
-            if tr is not None and tr[0] > 0:
-                cand = Quote(symbol=sym, bid=q.bid, ask=q.ask, last=tr[0], timestamp=tr[1],
-                             spread_measured=q.spread_measured and self.is_quote_healthy(q)[0])
+            # Tur-132 (BULGU-132-4, Gemini 5. denetim K4): işlem ile kotasyonun ZAMANLARI kıyaslanmıyordu. IEX ABD
+            # hacminin ~%2–3'ünü gördüğünden son IEX işlemi 30+ dk eski kalabilir: 14:00'teki $100 işlem 14:30'daki
+            # 102,00/102,04 kotasyonunu ezip last=100 (bid'in $2 altı; %1,96 < B-4 eşiği %3) dönüyordu. Tersinde
+            # 30 dk bayat bid/ask, taze işlem damgası + spread_measured=True ile canlı NBBO gibi sunuluyordu.
+            # Kural: daha eski olan taraf `_TAZELIK_FARK_SN`'den fazla gerideyse ona güvenilmez.
+            fark = _sn_farki(q.timestamp, tr[1]) if tr is not None else None
+            if tr is not None and tr[0] > 0 and fark is not None and fark > _TAZELIK_FARK_SN:
+                cand = Quote(symbol=sym, bid=q.bid, ask=q.ask, last=q.last, timestamp=q.timestamp,
+                             spread_measured=q.spread_measured and self.is_quote_healthy(q)[0])   # işlem bayat
+            elif tr is not None and tr[0] > 0:
+                kotasyon_bayat = fark is not None and fark < -_TAZELIK_FARK_SN
+                # Tur-134 (BULGU-134-M1a, Gemini 6. denetim): kotasyon bayatken bayat bid/ask TAZE işlem damgasıyla
+                # dönüyordu → `mid` (98,02) %2 bayat ama taze görünüyordu. Bayat taraf ÖLÇÜLMEMİŞ (0) sayılır.
+                bid, ask = (0.0, 0.0) if kotasyon_bayat else (q.bid, q.ask)
+                cand = Quote(symbol=sym, bid=bid, ask=ask, last=tr[0], timestamp=tr[1],
+                             spread_measured=(not kotasyon_bayat) and q.spread_measured
+                             and self.is_quote_healthy(q)[0])
             else:
-                cand = q
+                # Tur-134 (BULGU-134-M1b): işlem akışı olmayan (varsayılan 30-sembol planı) dalda sağlık kapısı
+                # atlanıyordu → bid=10/ask=100 (ABSURD_SPREAD) `spread_measured=True` dönüyordu.
+                cand = Quote(symbol=sym, bid=q.bid, ask=q.ask, last=q.last, timestamp=q.timestamp,
+                             spread_measured=q.spread_measured and self.is_quote_healthy(q)[0])
             # B-4: IEX defteri pasifken stream'in son bid/ask'i BAYAT kalabilir
             # (ölçüm: AAPL %-6.4). Elimizdeki bar kapanışına karşı çapraz doğrula.
             ref = self._ref_close(sym)
-            if not quote_diverges(cand.last, ref):
+            if math.isfinite(cand.last) and cand.last > 0 and not quote_diverges(cand.last, ref):
                 return cand
+            ref_txt = f"{ref:.4f}" if (ref is not None and math.isfinite(ref)) else "None"
             logger.warning(
                 f"[alpaca_stream] {sym} önbellek kotasyonu ELENDİ (B-4): "
-                f"last={cand.last:.4f} vs bar kapanışı={ref:.4f} — REST'e düşülüyor"
+                f"last={cand.last:.4f} vs bar kapanışı={ref_txt} — REST'e düşülüyor"
             )
-        return self._rest.get_quote(symbol)   # stream yok/bayat → REST (kendi kapısı var)
+        rq = self._rest.get_quote(symbol)   # stream yok/bayat → REST (kendi kapısı var)
+        if rq is None or not (math.isfinite(rq.last) and rq.last > 0):
+            return None
+        return rq
 
     def get_option_chain(self, symbol: str, expiry: str | None = None) -> dict:
         return self._rest.get_option_chain(symbol, expiry)   # AlpacaProvider zaten yf-fallback

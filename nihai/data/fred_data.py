@@ -17,13 +17,18 @@ karar vermez, ağ hatasında fail-soft (boş seri) döner.
 """
 from __future__ import annotations
 
+import io
+import json
+import re
 import time
 from pathlib import Path
 
 import pandas as pd
 from loguru import logger
 
+from nihai.atomic_io import atomic_write_text
 from nihai.config import DATA_DIR
+from nihai.data.yol_guvenligi import guvenli_ad
 
 try:  # opsiyonel bağımlılık TÜM kapıyı düşürmemeli (Tur-26 dersi)
     import requests
@@ -38,6 +43,7 @@ TIMEOUT = 60
 # sonra olabilir (tatil, haftalık frekans). Toleranssız bayrak HER seride yanar ve
 # her yerde yanan uyarı hiç yanmıyor demektir (Tur-48).
 KIRPILMA_TOLERANS_GUN = 10
+_SERI_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_]{0,39}")
 
 
 def get(series: str, *, since: str = "2015-01-01", max_age_days: int = MAX_AGE_DAYS,
@@ -56,9 +62,19 @@ def get(series: str, *, since: str = "2015-01-01", max_age_days: int = MAX_AGE_D
         logger.warning("[fred] requests yok — seri alınamadı")
         return pd.Series(dtype=float)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    dest = Path(CACHE_DIR) / f"{series}.csv"
+    # Tur-131 (BULGU-131-K5): seri adı yol bileşenidir → FRED kimlik biçimi (harf/rakam/_) dışı reddedilir.
+    dest = Path(CACHE_DIR) / f"{guvenli_ad(series, _SERI_RE, 'FRED serisi')}.csv"
+    meta_p = dest.with_suffix(".meta.json")
+    since_ts = pd.Timestamp(since)
+    cached_since = None
+    if meta_p.exists():
+        try:
+            cached_since = json.loads(meta_p.read_text(encoding="utf-8")).get("since")
+        except (OSError, ValueError, TypeError):
+            cached_since = None
+    dar_onbellek = bool(cached_since and pd.Timestamp(cached_since) > since_ts)
 
-    taze = dest.exists() and (time.time() - dest.stat().st_mtime) / 86400.0 < max_age_days
+    taze = dest.exists() and (time.time() - dest.stat().st_mtime) / 86400.0 < max_age_days and not dar_onbellek
     if not fetch:
         if not dest.exists():
             return pd.Series(dtype=float)
@@ -67,7 +83,26 @@ def get(series: str, *, since: str = "2015-01-01", max_age_days: int = MAX_AGE_D
             r = requests.get(FRED_CSV, params={"id": series, "cosd": since},
                              timeout=TIMEOUT)
             r.raise_for_status()
-            dest.write_bytes(r.content)
+            d_new = pd.read_csv(io.BytesIO(r.content))
+            if d_new.shape[1] < 2 or d_new.empty:
+                raise ValueError("geçersiz veya boş FRED CSV")
+            parsed_dt = pd.to_datetime(d_new.iloc[:, 0], errors="coerce").dropna()
+            if parsed_dt.empty:
+                raise ValueError("geçersiz tarih sütunu (HTML/bakım yanıtı?)")
+            new_start = parsed_dt.min()
+            dar_kapsam = False
+            if dest.exists():
+                try:
+                    d_old = pd.read_csv(dest)
+                    if d_old.shape[1] >= 2 and not d_old.empty:
+                        old_dt = pd.to_datetime(d_old.iloc[:, 0], errors="coerce").dropna()
+                        if not old_dt.empty and since_ts > old_dt.min() + pd.Timedelta(days=KIRPILMA_TOLERANS_GUN) and new_start > old_dt.min():
+                            dar_kapsam = True
+                except (OSError, ValueError):
+                    pass
+            if not dar_kapsam:
+                atomic_write_text(dest, r.content.decode("utf-8", errors="replace"))
+                atomic_write_text(meta_p, json.dumps({"since": str(since)}))
         except Exception as e:                       # ağ hatası bayat kopyayı öldürmesin
             logger.warning(f"[fred] {series} indirilemedi: {e}")
             if not dest.exists():

@@ -125,12 +125,12 @@ def test_cli_kapisi_GERCEKTEN_eliyor():
     """Kapı ölü olmasın (Tur-60): bu turun iki kusuru, iki çağrı biçimi ve olmayan modül
     yakalanmalı; üretimdeki doğru komut geçmeli."""
     sahte = {
-        "a.py": "python -m tools.sync_mainhub --check     # sürüklenme var mı?",
+        "a.py": "python -m tools.pano_i18n --check     # olmayan bayrak",
         "b.py": "(`python -m nihai.data.dolt_options --bulk`)",
         "c.ps1": '$x = Start-Svc "k" @("-m", "research.forward_harness", "--boyle-bayrak-yok") 1',
         "d.md": "`python -m nihai.main`",
         "e.ps1": "$out = & $venvPy -m research.forward_harness --resolve --snapshot --report 2>&1 |",
-        "f.md": "python -m tools.sync_mainhub [--apply]",
+        "f.md": "python -m tools.pano_i18n [--hepsi]",
     }
     sorun = _cli_sorunlari(sahte)
     assert any(s.startswith("a.py") and "BAYRAK_YOK" in s and "--check" in s for s in sorun)
@@ -150,10 +150,7 @@ def test_ps1_uretim_cagrilari_GERCEKTEN_taraniyor():
 
 
 def test_BULGU_95_1_iki_komut_duzeltildi():
-    sync = (ROOT / "tools" / "sync_mainhub.py").read_text(encoding="utf-8")
-    assert "sync_mainhub --check" not in sync                 # olmayan bayrak
-    assert "test_tur58_mainhub_parity" not in sync            # olmayan test dosyası
-    assert "test_tur58_hub_koprusu.py" in sync and (ROOT / "tests" / "test_tur58_hub_koprusu.py").exists()
+    # (sync_mainhub yarısı: araç MainHub ile birlikte 2026-12-16'da kaldırıldı)
     quant = (ROOT / "nihai" / "web" / "api_quant.py").read_text(encoding="utf-8")
     assert "dolt_options --bulk" not in quant
     assert "D.bulk_csv('volatility_history')" in quant
@@ -166,9 +163,11 @@ def test_BULGU_95_1_iki_komut_duzeltildi():
 # ------------------------------------------------------------ BULGU-95-2: MC iflası
 def test_BULGU_95_2_iflas_YOL_ICINDE_sayilir():
     """[-120, +200], sermaye 100: +200 önce gelirse yol 100→300→180 (iflas yok); −120 önce
-    gelirse 100→−20→180 (yolda iflas). Nihai sermaye iki sırada da 180 → eski tanım 0,0 derdi."""
+    gelirse 100→−20 (yolda iflas). Tur-157 (BULGU-157-Y6): iflas EMİCİDİR — silinen hesap +200'ü alamaz, yol 0'da biter
+    (eskiden −20→180 "kurtuluyordu"; Tur-95 bu imkânsız yolu kilitliyordu)."""
     mc = bt.monte_carlo_paths([-120.0, 200.0], 100.0, 400, seed=3)
-    assert mc["final_equity_p05"] == mc["final_equity_p50"] == mc["final_equity_p95"] == 180.0
+    assert mc["final_equity_p05"] == 0.0 and mc["final_equity_p95"] == 180.0
+    assert mc["max_drawdown_p95"] <= 100.0
     assert 0.3 < mc["ruin_probability"] < 0.7
 
 
@@ -179,9 +178,13 @@ def test_yol_iflasi_NIHAI_iflastan_asla_kucuk_degil():
         pnls = [float(x) for x in rng.normal(-5, 60, int(rng.integers(3, 40)))]
         eq = float(rng.uniform(50, 400))
         mc = bt.monte_carlo_paths(pnls, eq, 200, seed=int(rng.integers(0, 1000)))
-        assert mc["ruin_probability"] >= (1.0 if mc["final_equity_p50"] <= 0 else 0.0)
-        # karıştırma toplamı değiştirmez; yalnız toplama SIRASI son bitlerde oynar (Tur-67: ~1e-13)
-        assert mc["final_equity_p05"] == pytest.approx(mc["final_equity_p95"], abs=1e-6)
+        # Tur-157 (BULGU-157-Y6): iflas emici → nihai sermaye ≤ 0 YALNIZ iflas eden yolda olur; medyan yol iflas ettiyse
+        # yolların en az yarısı iflas etmiştir (eskiden her yol aynı nihai sermayeye ulaştığı için 1,0 aranıyordu).
+        assert mc["ruin_probability"] >= (0.5 if mc["final_equity_p50"] <= 0 else 0.0)
+        # Tur-157 (BULGU-157-Y6): iflas emici → nihai sermaye negatif olamaz, düşüş %100'ü aşamaz
+        assert mc["final_equity_p05"] >= 0.0 and mc["max_drawdown_p95"] <= 100.0
+        if mc["ruin_probability"] == 0.0:       # iflassız: karıştırma toplamı değiştirmez (Tur-67: ~1e-13)
+            assert mc["final_equity_p05"] == pytest.approx(mc["final_equity_p95"], abs=1e-6)
 
 
 def test_madde52_kapisi_yol_icinde_iflasi_ARTIK_goruyor():
@@ -233,7 +236,7 @@ def _portfoy(**kw) -> tuple[bt.BacktestResult, dict]:
 
 def test_BULGU_95_3_kill_switch_ani_ve_girissiz_payi_tasinir():
     df = _sentetik(2, 900, 0.0, 0.02)
-    r = _tek(2)
+    r = _tek(2, disable_kill_switch=False)     # Tur-136: varsayılan canlı anahtar (KAPALI) → mekanizma açıkça açılır
     assert r.kill_switch_at is not None and 0 < (r.kill_switch_idle_pct or 0) < 100
     i = df.index.get_loc(pd.Timestamp(r.kill_switch_at))
     assert r.kill_switch_idle_pct == round(100 * (len(df) - 1 - i) / (len(df) - 1 - 60), 2)
@@ -242,23 +245,26 @@ def test_BULGU_95_3_kill_switch_ani_ve_girissiz_payi_tasinir():
 
 def test_kill_switch_YALNIZ_sonraki_girisleri_keser():
     """Tetiklenene kadarki işlemler kill-switch kapalı koşuyla BİREBİR aynı; fark yalnız sonrası."""
-    acik, kapali = _tek(2), _tek(2, disable_kill_switch=True)
+    acik, kapali = _tek(2, disable_kill_switch=False), _tek(2, disable_kill_switch=True)
     assert kapali.kill_switch_at is None and kapali.kill_switch_idle_pct is None
     assert kapali.trades_count > acik.trades_count
     assert kapali.trade_pnls[: acik.trades_count] == acik.trade_pnls
 
 
 def test_kill_switch_tetiklenmezse_alanlar_None():
-    r = _tek(1)
+    r = _tek(1, disable_kill_switch=False)
     assert r.trades_count >= 30 and r.kill_switch_at is None and r.kill_switch_idle_pct is None
     assert "KILL_SWITCH@" not in r.short_summary()
 
 
 def test_portfoy_kill_switch_ani_tasinir():
-    r, data = _portfoy(strategy_mode="event_breakout")
+    r, data = _portfoy(strategy_mode="event_breakout", disable_kill_switch=False)
     all_ts = sorted(set().union(*[set(d.index) for d in data.values()]))
     k = all_ts.index(pd.Timestamp(r.kill_switch_at))
-    assert r.kill_switch_idle_pct == round(100 * (len(all_ts) - k) / len(all_ts), 2)
+    # Tur-202 (BULGU-202-7): payda yalnız KARAR barları (ısınma ve son bar hariç); kilit k barının girişinden SONRA
+    # (faz 2) tetiklendi → engellenen kararlar k+1'den başlar.
+    karar = [t for t in all_ts if any(t in d.index and 60 <= d.index.get_loc(t) < len(d) - 1 for d in data.values())]
+    assert r.kill_switch_idle_pct == round(100 * sum(t > all_ts[k] for t in karar) / len(karar), 2)
     kapali, _ = _portfoy(strategy_mode="event_breakout", disable_kill_switch=True)
     assert kapali.kill_switch_at is None and kapali.trades_count > r.trades_count
 
@@ -295,30 +301,77 @@ def test_kill_switch_ani_KURALDAN_bagimsiz_dogrulanir(monkeypatch):
     _tek(2, disable_kill_switch=True)
     tetik = _tetik_zamani(kayit)
     df = _sentetik(2, 900, 0.0, 0.02)
-    acik = _tek(2)
+    acik = _tek(2, disable_kill_switch=False)
     assert tetik is not None
     assert df.index.get_loc(tetik) - 1 == df.index.get_loc(pd.Timestamp(acik.kill_switch_at))
 
     kayit.clear()
     _, data = _portfoy(strategy_mode="event_breakout", disable_kill_switch=True)
     tetik = _tetik_zamani(kayit)
-    r, _ = _portfoy(strategy_mode="event_breakout")
+    r, _ = _portfoy(strategy_mode="event_breakout", disable_kill_switch=False)
     all_ts = sorted(set().union(*[set(d.index) for d in data.values()]))
     assert tetik is not None
     assert all_ts.index(tetik) - 1 == all_ts.index(pd.Timestamp(r.kill_switch_at))
 
 
 # ------------------------------------------------------------ ALTIN değer + belirlenimcilik
-def test_backtest_motoru_ALTIN_deger_tek_sembol():
+def _n1_kapat(monkeypatch):
+    """Tur-195 (N1): özkaynak oranlı nominal tavanı + asgari stop mesafesi kapalı → eski motorla bit-denk."""
+    import nihai.config as _cfg
+    import nihai.risk.risk_manager as _rm
+    # risk_manager'ın okuduğu nesne + config modülününki (başka test reload ettiyse ikisi ayrı nesnedir)
+    for cfg in {id(c): c for c in (_cfg.CONFIG, _rm.CONFIG)}.values():
+        monkeypatch.setitem(vars(cfg.portfolio), "max_position_notional_pct", 0.0)
+        monkeypatch.setitem(vars(cfg.portfolio), "min_stop_distance_pct", 0.0)
+
+
+def test_backtest_motoru_ALTIN_deger_tek_sembol(monkeypatch):
     """Değişirse: strateji/risk/icra davranışı değişmiştir. Bilinçliyse yeni değeri gerekçesiyle
     tur raporuna yaz ve burayı güncelle; bilinçsizse bir gerileme yakaladın."""
     r = _tek(1)
-    assert (r.trades_count, round(r.final_equity or 0.0, 2)) == (46, 128931.70)
+    # Tur-128 (BULGU-128-11): (46, 128931.70) → (45, 128402.10). Tek fark: açılışı stopun ÖTESİNDE (gap) olan bir giriş
+    # artık `STOP_WRONG_SIDE` ile reddediliyor — canlıda aynı aday `reanchor_to_live`'ta STALE_PRICE_THROUGH_STOP alır
+    # (parite). Kontrol: kural geri alınınca değer birebir eskisine döner (rapor §2).
+    # Tur-136 (BULGU-136-O4): (45, 128402.10) → (45, 126607.65). Tek fark boyutun DOLUM fiyatıyla (açılış×1,001) sorulması
+    # (canlı `size_stock(entry=fill_px)` paritesi); kill-switch bu seride hiç tetiklenmez. Kontrol: `onkayit_boyutu()`
+    # içinde değer birebir eskisi.
+    # Tur-195 (N1): (45, 126607.65) → (45, 131742.32). Tek fark özkaynak oranlı nominal tavanı (%125) + asgari stop
+    # mesafesi (%1): işlem sayısı aynı, dar stoplu girişler küçüldü. Kontrol: iki kural kapalıyken değer birebir eskisi.
+    assert (r.trades_count, round(r.final_equity or 0.0, 2)) == (45, 131742.32)
+    with bt.onkayit_boyutu():
+        r0 = _tek(1)
+    assert (r0.trades_count, round(r0.final_equity or 0.0, 2)) == (45, 128402.10)
+    _n1_kapat(monkeypatch)
+    r1 = _tek(1)
+    assert (r1.trades_count, round(r1.final_equity or 0.0, 2)) == (45, 126607.65)
 
 
-def test_backtest_motoru_ALTIN_deger_portfoy():
-    r, _ = _portfoy(strategy_mode="ensemble")
-    assert (r.trades_count, round(r.final_equity or 0.0, 2)) == (85, 127522.87)
+def test_backtest_motoru_ALTIN_deger_portfoy(monkeypatch):
+    r, data = _portfoy(strategy_mode="ensemble")
+    # Tur-128 (BULGU-128-11): (85, 127522.87) → (85, 124054.09); tek fark yine stopu geçmiş açılıştaki girişin reddi.
+    # Tur-130 (BULGU-130-46): iki fazlı motor → (86, 120553.88). ESKİ değer eski sırayla birebir korunur; eski motor
+    # aynı üç sembolün 6 sıralamasında 6 FARKLI sonuç veriyordu (82–86 işlem, 117.855–125.238 $) — altın değer
+    # sembol listesinin sırasına bağlıydı.
+    # Tur-136: (86, 120553.88) → (157, 108217.81). İki neden, ayrı ayrı ölçüldü: (a) kill-switch varsayılanı artık canlı
+    # anahtar (KAPALI) — eski backtest kilidi 86. işlemde kesip sonraki zararı gizliyordu (açık kilitle 86 işlem); (b) boyut
+    # DOLUM fiyatıyla (açık kilitle 120553.88 → 119940.92). İkisi birden geri alınınca eski değer birebir.
+    # Tur-195 (N1): (157, 108217.81) → (157, 106090.33) ve açık kilitle (86, 119940.92) → (86, 117397.52). Tek fark
+    # özkaynak oranlı nominal tavanı + asgari stop mesafesi; ikisi kapalıyken iki değer de birebir eskisi.
+    assert (r.trades_count, round(r.final_equity or 0.0, 2)) == (157, 106090.33)
+    r_ks, _ = _portfoy(strategy_mode="ensemble", disable_kill_switch=False)
+    assert (r_ks.trades_count, round(r_ks.final_equity or 0.0, 2)) == (86, 117397.52)
+    with bt.onkayit_boyutu():
+        r_ks0, _ = _portfoy(strategy_mode="ensemble", disable_kill_switch=False)
+    assert (r_ks0.trades_count, round(r_ks0.final_equity or 0.0, 2)) == (86, 120553.88)
+    _n1_kapat(monkeypatch)
+    r1, _ = _portfoy(strategy_mode="ensemble")
+    assert (r1.trades_count, round(r1.final_equity or 0.0, 2)) == (157, 108217.81)
+    r1_ks, _ = _portfoy(strategy_mode="ensemble", disable_kill_switch=False)
+    assert (r1_ks.trades_count, round(r1_ks.final_equity or 0.0, 2)) == (86, 119940.92)
+    # Eski sıra yolu (dondurulmuş kopya motorun paritesi) eski BOYUTU korur; açık kilitle eski değer birebir.
+    eski = bt.backtest_portfolio(list(data), "1d", data=data, initial_equity=100_000.0, strategy_mode="ensemble",
+                                 sira_bagimsiz=False, disable_kill_switch=False)
+    assert (eski.trades_count, round(eski.final_equity or 0.0, 2)) == (85, 124054.09)
 
 
 def test_backtest_BELIRLENIMCI():

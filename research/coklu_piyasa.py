@@ -162,6 +162,7 @@ MODUL_SINIFI: dict[str, tuple[str, str]] = {
     "nihai.ai.neural": ("ai", "sinir ağı merdiveni (PyTorch)"),
     "nihai.ai.observatory": ("arac", "ölçüm modüllerini canlıya bağlayan gölge geçidi"),
     "nihai.ai.online": ("ai", "FTRL / Hedge / ADWIN çevrimiçi öğrenme"),
+    "nihai.ai.opsiyon_degerleme": ("arac", "opsiyon fiyatlama modelleri + \"değer mi?\" + strateji (Opsiyon Masası)"),
     "nihai.ai.option_flow": ("arac", "opsiyon OI/GEX toplamları"),
     "nihai.ai.options_math": ("arac", "IV/greek/SVI/SABR formülleri"),
     "nihai.ai.portfolio": ("arac", "portföy optimizasyonu (HRP/BL/CVaR) — öğrenmez, çözer"),
@@ -169,6 +170,7 @@ MODUL_SINIFI: dict[str, tuple[str, str]] = {
     "nihai.ai.reasoner": ("ai", "LLM ile yapılandırılmış akıl yürütme"),
     "nihai.ai.regime_hmm": ("ai", "Gauss HMM (Baum-Welch)"),
     "nihai.ai.registry": ("arac", "model kartı yaşam döngüsü"),
+    "nihai.ai.risk_geritest": ("arac", "VaR/ES geri testi + MCS — modelleri ÖLÇER (GARCH'ı yeniden uydurur, öğrenmez)"),
     "nihai.ai.router": ("ai", "LLM yönlendirici"),
     "nihai.ai.selfcheck": ("arac", "öz-değerlendirme sınavı"),
     "nihai.ai.shadow_runner": ("ai", "Quant Beyin gölge koşucusu"),
@@ -184,6 +186,10 @@ MODUL_SINIFI: dict[str, tuple[str, str]] = {
     "nihai.signals.meta_features": ("arac", "özellik çıkarımı"),
     "nihai.signals.meta_gate": ("ai", "eğitilmiş meta modelle sinyal kapısı"),
     "nihai.signals.quant": ("algoritma", "zaman serisi momentumu + σ ölçekli risk (Tur-97; sabit kural, öğrenmez)"),
+    "nihai.signals.quant_portfoy": ("algoritma", "quant hedef-ağırlık kurucusu + EWMAC (Tur-121; sabit kural, öğrenmez; "
+                                                 "salt-okunur plan)"),
+    "nihai.signals.quant_aileler": ("algoritma", "yedi quant sinyal ailesi — TSMOM/EWMAC/kırılım/birleşik/kesitsel/dönüş/"
+                                                 "52h (Tur-122; literatür sabitleri, öğrenmez)"),
     "nihai.signals.model_promotion": ("ai", "meta kapı modelinin kanıtlı terfisi"),
     "nihai.signals.setup_score": ("algoritma", "kurulum kalitesi skoru (kural)"),
     "nihai.signals.signal_engine": ("arac", "karar/işlem loglama"),
@@ -280,7 +286,9 @@ def seri_metrik(r: np.ndarray, gun: int) -> dict:
     if r.size < 20:
         return {"n": int(r.size)}
     eq = np.cumprod(1.0 + r)
-    tepe = np.maximum.accumulate(eq)
+    # Tur-132 (BULGU-132-M7, Gemini 5. denetim): tepe başlangıç sermayesi 1,0'ı içermiyordu → ilk gün −%50 çöküş
+    # `tepe = 1 + r[0]` sayılıp MDD %0 çıkıyordu. Özkaynak ≤ 0 düşüş %100'dür (>%100 değil).
+    tepe = np.maximum(np.maximum.accumulate(eq), 1.0)
     sd = float(r.std(ddof=1))
     yil = r.size / gun
     son = float(eq[-1])
@@ -289,7 +297,7 @@ def seri_metrik(r: np.ndarray, gun: int) -> dict:
             "cagr_pct": round(((son ** (1 / yil)) - 1) * 100, 2) if son > 0 and yil > 0 else None,
             "vol_pct": round(sd * math.sqrt(gun) * 100, 2),
             "sharpe": round(float(r.mean()) / sd * math.sqrt(gun), 3) if sd > 0 else None,
-            "mdd_pct": round(float(((tepe - eq) / tepe).max()) * 100, 2)}
+            "mdd_pct": round(float(np.minimum((tepe - eq) / tepe, 1.0).max()) * 100, 2)}
 
 
 def nw_alfa(y: np.ndarray, x: np.ndarray, gun: int) -> dict | None:
@@ -699,9 +707,19 @@ def piyasa_statarb_kos(arg: tuple[str, list[str]]) -> str:
     # Farklı borsa tatilleri: kapalı gün = önceki kapanış (getiri 0). Doldurulmasa her 60 günlük
     # pencerede bir tatil o enstrümanı panelden düşürürdü. Listelenmeden önce doldurma YOK.
     C = pd.DataFrame(kap).sort_index().ffill()
-    O = pd.DataFrame(acl).reindex(C.index).ffill()
+    # Tur-132 (BULGU-132-Y19, Gemini 5. denetim): yorum "kapalı gün = önceki KAPANIŞ" diyordu ama açılış `.ffill()` ile
+    # önceki AÇILIŞLA doluyordu → t'de 100 açılıp 115 kapanan, t+1 tatil, t+2'de 115 açılan hissede karar anında zaten
+    # bilinen O[t]→C[t] hareketi ileri getiriye (+%15, gerçek %0) giriyordu. Kapalı günün açılışı önceki kapanıştır.
+    O_ham = pd.DataFrame(acl).reindex(C.index)
+    O = O_ham.fillna(C.shift(1))
     R = np.log(C).diff()
     ileri = O.shift(-2) / O.shift(-1) - 1.0                      # karar t kapanışı → open[t+1]→open[t+2]
+    # Tur-134 (BULGU-134-H6, Gemini 6. denetim): Tur-132 dolgusu kapalı günün açılışına önceki kapanışı (115) yazıyordu;
+    # t+1 tatil, t+2'de %10 boşlukla açılan hissede ileri[t] = 126,5/115 − 1 = +%10 → strateji KAPALI borsada 115'ten
+    # işlem yapmış gibi tatil boşluğunu topluyordu. Açılışı GERÇEK olmayan günde işlem olmaz: t+1 ya da t+2 açılışı
+    # yoksa ileri[t] tanımsız (NaN; tüketici `nan_to_num` ile 0 sayar = pozisyon o aralıkta işlem görmedi).
+    gercek = (O_ham.notna() & (O_ham > 0)).astype(bool)
+    ileri = ileri.where(gercek.shift(-1, fill_value=False) & gercek.shift(-2, fill_value=False))
     tarih = C.index
     poz = pd.DataFrame(0.0, index=tarih, columns=C.columns)
     for k in range(60, len(tarih)):

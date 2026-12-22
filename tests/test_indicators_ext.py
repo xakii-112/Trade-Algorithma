@@ -36,10 +36,11 @@ def test_wma_weights_recent_more():
     assert wma(s, 3).iloc[2] > sma(s, 3).iloc[2]
 
 
-def test_tma_double_smoothing_warms_up_slower():
-    s = pd.Series(np.arange(1.0, 11.0))
-    # tma = sma(sma) → iki kat ısınma; geçerli değer sayısı tek sma'dan az
-    assert tma(s, 3).notna().sum() < sma(s, 3).notna().sum()
+def test_tma_toplam_penceresi_p_bar():
+    # Tur-131 (BULGU-131-M1): TMA(p) iki SMA'nın toplam penceresi TAM p bardır (eski sma(sma(s,p),p) = TMA(2p−1)).
+    s = pd.Series(np.arange(1.0, 51.0))
+    assert tma(s, 3).notna().sum() == sma(s, 3).notna().sum()
+    assert tma(s, 20).iloc[-1] == pytest.approx(40.5)          # doğrusal seride gecikme (p−1)/2 = 9,5 bar
 
 
 def _const(n=60, v=7.0):

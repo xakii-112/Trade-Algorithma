@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import sys
 import time
@@ -39,7 +40,7 @@ from loguru import logger
 
 from nihai import net
 from nihai.config import INITIAL_EQUITY, LOG_DIR
-from nihai.execution.backtest import backtest_symbol
+from nihai.execution.backtest import backtest_symbol, mc_iflas
 from nihai.signals.strategy import STRATEGY_MODES
 
 # --- Nasdaq-100 yedek liste (Wikipedia çekilemezse; zamanla bayatlayabilir) ---
@@ -196,17 +197,27 @@ def _screen_worker_init(cfg: dict) -> None:
     for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                "NUMEXPR_NUM_THREADS"):
         _os.environ[_v] = "1"
+    # Tur-130 (BULGU-130-65): ortam değişkenleri numpy/BLAS YÜKLENDİKTEN sonra (modül başında import) etkisizdir —
+    # sabitleme ölüydü. Yüklü kütüphanenin havuzu çalışma anında `threadpoolctl` ile sınırlanır (yoksa env yolu kalır).
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(1)
+    except Exception:  # noqa: BLE001 — opsiyonel bağımlılık
+        pass
     _set_screen_cfg(cfg)
 
 
-def _screen_one(sym: str) -> dict | None:
+def _screen_one(sym: str, cfg: dict | None = None) -> dict | None:
     """Tek sembolü backtest'le → satır dict'i (veri yok/hata → None). Modül-seviye +
     picklable → ProcessPoolExecutor worker olarak güvenli. backtest_symbol durumsuzdur
     (yfinance modül-seviye; hub/alpaca/tv her çağrıda izole sağlayıcı kurar).
 
     Paralel modda her worker, sembolü bitirdikten sonra throttle kadar bekler → yfinance
-    ban'ı önleme (Madde 48): efektif istek hızı backtest CPU süresine göre zaten düşüktür."""
-    cfg = _SCREEN_CFG
+    ban'ı önleme (Madde 48): efektif istek hızı backtest CPU süresine göre zaten düşüktür.
+
+    `cfg` verilirse global yerine o kullanılır (Tur-130, BULGU-130-65: thread kipinde iki eşzamanlı `run_screen`
+    global `_SCREEN_CFG` üzerinden birbirinin ayarını eziyordu)."""
+    cfg = cfg if cfg is not None else _SCREEN_CFG
     try:
         r = backtest_symbol(sym, interval=cfg["interval"], period=cfg["period"],
                             initial_equity=cfg["equity"], mc_iters=cfg["mc"],
@@ -216,7 +227,8 @@ def _screen_one(sym: str) -> dict | None:
             return None
         if r.total_return_pct is None or r.max_drawdown_pct is None or r.sharpe_annualized is None:
             return None
-        ruin = (r.monte_carlo or {}).get("ruin_probability")
+        # Tur-136 (BULGU-136-Y5): sıra-permütasyonu ile yerine koyarak bootstrap iflasının BÜYÜĞÜ.
+        ruin = mc_iflas(r.monte_carlo)
         return {
             "symbol": sym, "trades": r.trades_count, "win_rate_pct": round(r.win_rate * 100, 1),
             "expectancy": round(r.expectancy, 2), "total_return_pct": round(r.total_return_pct, 2),
@@ -275,15 +287,15 @@ def run_screen(symbols, *, interval, period, strategy_mode, equity, mc, throttle
         ex_kwargs["initializer"] = _screen_worker_init   # BLAS pin + cfg taşı
         ex_kwargs["initargs"] = (cfg,)
     else:
-        # Thread yolu: worker'lar parent process'i paylaşır → cfg'yi burada kur.
-        _set_screen_cfg(cfg)
+        # Thread yolu: worker'lar parent process'i paylaşır → cfg her göreve AÇIKÇA verilir (global yarışı yok).
         ex_kwargs["thread_name_prefix"] = "screen"
 
     rows = []
     done = 0
     try:
         with Executor(**ex_kwargs) as ex:
-            futures = {ex.submit(_screen_one, sym): sym for sym in symbols}
+            futures = ({ex.submit(_screen_one, sym): sym for sym in symbols} if use_process
+                       else {ex.submit(_screen_one, sym, cfg): sym for sym in symbols})
             for fut in as_completed(futures):
                 done += 1
                 sym = futures[fut]
@@ -368,9 +380,17 @@ def main():
         logger.error("Hiç sonuç yok (veri çekilemedi olabilir).")
         return
 
-    rows.sort(key=lambda r: (r.get(args.sort) is None, -(r.get(args.sort) or 0)))
+    # Tur-130 (BULGU-130-65): NaN metrik Timsort'un toplam sıra varsayımını bozuyordu (NaN her karşılaştırmada False)
+    # → sonlu olmayan değer None gibi sona.
+    def _sira(r: dict) -> tuple:
+        v = r.get(args.sort)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            return (False, -float(v))
+        return (True, 0.0)
+    rows.sort(key=_sira)
 
     out = LOG_DIR / f"screen_{args.universe}_{args.interval}_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    LOG_DIR.mkdir(parents=True, exist_ok=True)      # Tur-134 (BULGU-134-M34): ilk koşuda logs/ yoksa FileNotFoundError
     with out.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader()

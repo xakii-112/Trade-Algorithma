@@ -109,8 +109,11 @@ def _column_metrics(sub: np.ndarray, metric: str | Callable[[np.ndarray], float]
     if metric == "sharpe":
         mu = sub.mean(axis=0)
         sd = sub.std(axis=0)   # ddof=0 (popülasyon std) — deflated.py ile hizalı
+        # Tur-161 (11Y-2): sabit kesirli getiri kolonu (ör. 0.1) IEEE std~1e-17 artığıyla 1e15 Sharpe üretmesin
+        scale = np.maximum(np.max(np.abs(sub), axis=0), 1e-300)
+        tol = 1e-12 * scale
         with np.errstate(divide="ignore", invalid="ignore"):
-            sr = mu / sd
+            sr = np.where(sd > tol, mu / sd, 0.0)
         sr[~np.isfinite(sr)] = 0.0   # std=0 (sabit getiri) → sharpe 0
         return sr
     if metric == "mean":
@@ -202,13 +205,19 @@ def cscv_pbo(returns_matrix: object, s: int = 16, metric: str | Callable[[np.nda
         is_perf = _column_metrics(m[is_rows], metric)
         oos_perf = _column_metrics(m[oos_rows], metric)
 
-        n_star = int(np.argmax(is_perf))   # IS-en-iyi konfig (beraberlikte ilk = deterministik)
-        sel = float(oos_perf[n_star])
-        rank = _relative_rank(oos_perf, sel)
-        omega = rank / (n_configs + 1.0)
+        valid = np.isfinite(is_perf) & np.isfinite(oos_perf)
+        n_valid = int(np.count_nonzero(valid))
+        if n_valid < 2:
+            raise ValueError("metric kombinasyonda en az 2 sonlu konfigürasyon üretmedi")
+        is_sub = is_perf[valid]
+        oos_sub = oos_perf[valid]
+        n_star = int(np.argmax(is_sub))   # Tur-161 (11Y-2): sonlu olmayan sütun seçime/rank'e girmez
+        sel = float(oos_sub[n_star])
+        rank = _relative_rank(oos_sub, sel)
+        omega = rank / (n_valid + 1.0)
         omega = min(max(omega, _EPS), 1.0 - _EPS)
         logits.append(math.log(omega / (1.0 - omega)))
-        is_best_is.append(float(is_perf[n_star]))
+        is_best_is.append(float(is_sub[n_star]))
         is_best_oos.append(sel)
 
     logits_arr = np.asarray(logits, dtype=float)

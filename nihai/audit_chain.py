@@ -31,15 +31,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import socket
 import struct
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 
 from loguru import logger
 
-from nihai.atomic_io import tail_lines
+from nihai.atomic_io import dosya_kilidi, tail_lines
 from nihai.config import DATA_DIR
 
 CHAIN_PATH = Path(DATA_DIR) / "audit_chain.jsonl"
@@ -76,6 +78,33 @@ def _canonical(record: dict) -> str:
                       separators=(",", ":"))
 
 
+def _sonlulastir(x):
+    """Tur-134 (BULGU-134-K17, Gemini 7. denetim): `NaN`/`Infinity` geçersiz JSON'dur (RFC 8259) ve zinciri okuyan
+    standart araçları kırar (`_canonical` eski halkaları bit-denk doğrulayabilmek için `allow_nan`ı açık tutar).
+    YENİ halkada sonlu olmayan sayı `None` olur (ölçüm yokluğu); yapı ve diğer alanlar aynen kalır."""
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: _sonlulastir(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_sonlulastir(v) for v in x]
+    return x
+
+
+class _YinelenenAnahtar(ValueError):
+    """Zincir satırında aynı JSON anahtarı birden çok kez geçiyor."""
+
+
+def _tekil_anahtar(ciftler: list) -> dict:
+    """`json.loads` son-anahtar-kazanır kuralıyla yinelenen anahtarı SESSİZCE düşürür; doğrulamada reddedilir."""
+    d: dict = {}
+    for k, v in ciftler:
+        if k in d:
+            raise _YinelenenAnahtar(f"yinelenen JSON anahtarı: {k}")
+        d[k] = v
+    return d
+
+
 def son_halka(path: Path | str | None = None) -> tuple[str, int]:
     """Zincirin son (hash, seq) ikilisi; dosya yok/boş/bozuksa `(GENESIS, 0)`.
 
@@ -89,19 +118,40 @@ def son_halka(path: Path | str | None = None) -> tuple[str, int]:
     try:
         if not p.exists() or p.stat().st_size == 0:
             return GENESIS, 0
-        satirlar = tail_lines(p, 1)
+        # Tur-130 (BULGU-130-20, Gemini 3. denetim): `tail_lines` OSError'ı `[]` ile YUTUYORDU → DOLU zincir geçici
+        # PermissionError (OneDrive/AV) aldığında aşağıdaki dal (GENESIS, 0) dönüp zinciri çatallıyordu — Tur-128'in
+        # koruması tam da bu yoldan atlanıyordu. Hata artık yükselir; dolu dosyada boş-olmayan satır yoksa da bozuk.
+        satirlar = tail_lines(p, 1, hata_firlat=True)
         if not satirlar:
-            return GENESIS, 0
+            # Tur-135 (BULGU-135-8M4, Gemini 8. denetim): yalnız boşluktan oluşan dosyada `verify` ok=True, n=0 derken
+            # `append` kalıcı reddediyordu (çelişki). Boşluk-yalnız dosya BOŞ zincirdir → GENESIS.
+            if not p.read_bytes().strip():
+                return GENESIS, 0
+            raise ValueError("dolu zincir dosyasında okunabilir halka yok")
         son = json.loads(satirlar[-1])
         return str(son["hash"]), int(son["seq"]) + 1
-    except (OSError, ValueError, KeyError, TypeError):
-        logger.warning("[zincir] son halka okunamadı — GENESIS'ten devam")
-        return GENESIS, 0
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        # Tur-128 (BULGU-128-67, Gemini 3. tur): DOLU bir zincirin son halkası okunamıyorsa (geçici kilit/OSError,
+        # yarım satır) GENESIS'ten devam etmek zinciri KALICI olarak çatallardı (yeni seq 0, prev GENESIS → verify
+        # o satırda kırık). Ekleme reddedilir; çağıran (append) None döner ve bir sonraki olayda yeniden dener.
+        raise _ZincirOkunamadi(f"{type(e).__name__}: {e}") from e
+
+
+class _ZincirOkunamadi(OSError):
+    """Dolu zincirin son halkası okunamadı (ekleme yapılmaz)."""
+
+
+# Tur-128 (BULGU-128-67): `son_halka` + yazma arası SÜREÇ İÇİ kritik bölge. 8 tarama thread'i aynı anda ekleyince ikisi
+# aynı son halkayı okuyup aynı seq/prev ile yazıyor, zincir kalıcı çatallanıyordu. (Süreçler arası tek yazar: ana süreç.)
+_EKLEME_KILIDI = threading.Lock()
 
 
 def last_hash(path: Path | str | None = None) -> str:
-    """Zincirin son halkası; dosya yok/boş/bozuksa GENESIS."""
-    return son_halka(path)[0]
+    """Zincirin son halkası; dosya yok/boş ise GENESIS (okunamıyorsa da GENESIS — yalnız gösterim içindir)."""
+    try:
+        return son_halka(path)[0]
+    except _ZincirOkunamadi:
+        return GENESIS
 
 
 def append(record: dict, path: Path | str | None = None) -> dict | None:
@@ -115,16 +165,27 @@ def append(record: dict, path: Path | str | None = None) -> dict | None:
     p = Path(path) if path is not None else CHAIN_PATH
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        onceki, seq = son_halka(p)
-        govde = {
-            "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
-            "seq": seq,
-            "prev": onceki,
-            "payload": record,
-        }
-        govde["hash"] = _digest(onceki, _canonical(govde))
-        with open(p, "a", encoding="utf-8") as f:
-            f.write(_canonical(govde) + "\n")
+        # Tur-130 (BULGU-130-20): süreç-içi kilit tek başına yetmiyordu (pano/gece görevi ayrı süreçte ekleyebilir);
+        # dosya kilidi süreçler arası aynı (prev, seq) yarışını kapatır.
+        with _EKLEME_KILIDI, dosya_kilidi(p):
+            onceki, seq = son_halka(p)
+            govde = {
+                "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                "seq": seq,
+                "prev": onceki,
+                "payload": _sonlulastir(record),
+            }
+            govde["hash"] = _digest(onceki, _canonical(govde))
+            # Tur-134 (BULGU-134-K17): son satır `\n` ile bitmiyorsa (yarım kapanış / editör) yeni halka bir öncekinin
+            # UCUNA yapışıp iki halkayı tek bozuk satıra çeviriyor, zincir kalıcı `OKUNAMADI` oluyordu. Önce satır kapatılır.
+            onek = ""
+            if p.exists() and p.stat().st_size > 0:
+                with open(p, "rb") as fb:
+                    fb.seek(-1, 2)
+                    if fb.read(1) != b"\n":
+                        onek = "\n"
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(onek + _canonical(govde) + "\n")
         return govde
     except (OSError, ValueError, TypeError) as e:
         logger.warning(f"[zincir] eklenemedi: {type(e).__name__}: {e}")
@@ -142,14 +203,30 @@ def verify(path: Path | str | None = None) -> dict:
         return {"ok": True, "n": 0, "reason": "DOSYA_YOK", "broken_at": None}
     onceki = GENESIS
     n = 0
+    i = 0
     try:
         with open(p, encoding="utf-8") as f:
             for i, satir in enumerate(f):
                 if not satir.strip():
                     continue
-                kayit = json.loads(satir)
+                # Tur-134 (BULGU-134-K17, Gemini 7. denetim): ham satır KANONİK metne birebir eşit olmalı ve yinelenen
+                # anahtar taşımamalı. Eskiden `"payload":{SAHTE},"payload":{gerçek}` enjekte edilmiş satır (ilk anahtarı
+                # okuyan araçlar/grep SAHTE'yi görür) son-anahtar-kazanır kuralıyla `ok=True` geçiyordu.
+                try:
+                    kayit = json.loads(satir, object_pairs_hook=_tekil_anahtar)
+                except _YinelenenAnahtar:
+                    return {"ok": False, "n": n, "broken_at": i, "reason": "YINELENEN_ANAHTAR", "broken_seq": None}
                 if not isinstance(kayit, dict):
                     raise ValueError("Zincir kaydı nesne olmalı")
+                # Tur-128 (BULGU-128-67): şema ve sıra da doğrulanır — özete girmeyen fazladan üst-düzey anahtar
+                # (enjeksiyon) ve bozuk/atlanmış `seq` eskiden ok=True geçiyordu.
+                if set(kayit) != {"ts", "seq", "prev", "payload", "hash"}:
+                    return {"ok": False, "n": n, "broken_at": i, "reason": "SEMA_UYUSMUYOR",
+                            "broken_seq": kayit.get("seq")}
+                # Tur-135 (BULGU-135-8M4): `False == 0`, `True == 1`, `0.0 == 0` → `"seq": false` ok=True geçiyordu.
+                if type(kayit.get("seq")) is not int or kayit.get("seq") != n:
+                    return {"ok": False, "n": n, "broken_at": i, "reason": "SEQ_UYUSMUYOR",
+                            "broken_seq": kayit.get("seq")}
                 govde = {k: kayit[k] for k in ("ts", "seq", "prev", "payload")}
                 beklenen = _digest(onceki, _canonical(govde))
                 if kayit.get("prev") != onceki:
@@ -158,10 +235,16 @@ def verify(path: Path | str | None = None) -> dict:
                 if kayit.get("hash") != beklenen:
                     return {"ok": False, "n": n, "broken_at": i,
                             "reason": "HASH_UYUSMUYOR", "broken_seq": kayit.get("seq")}
+                # Özet tutsa bile ham metin kanonik değilse (boşluk/sıra oynatılmış, araçlara farklı görünen satır) kırık.
+                if satir.rstrip("\r\n") != _canonical(kayit):
+                    return {"ok": False, "n": n, "broken_at": i, "reason": "KANONIK_DEGIL",
+                            "broken_seq": kayit.get("seq")}
                 onceki = str(kayit["hash"])
                 n += 1
     except (OSError, ValueError, KeyError) as e:
-        return {"ok": False, "n": n, "broken_at": n, "reason": f"OKUNAMADI:{type(e).__name__}"}
+        # Tur-135 (BULGU-135-8M4): diğer dallar `broken_at` = DOSYA satırı (0 tabanlı) verirken bu dal halka sayacını
+        # veriyordu → boş satırlardan sonra yanlış satıra işaret ediyordu.
+        return {"ok": False, "n": n, "broken_at": i, "reason": f"OKUNAMADI:{type(e).__name__}"}
     return {"ok": True, "n": n, "head": onceki, "broken_at": None, "reason": None}
 
 
@@ -194,9 +277,22 @@ def merkle_root(path: Path | str | None = None) -> str | None:
 
 
 def seal(path: Path | str | None = None) -> dict:
-    """Gün sonu mührü: doğrulama + Merkle kökü tek çağrıda (operatöre taşınacak özet)."""
-    d = verify(path)
-    d["merkle_root"] = merkle_root(path) if d.get("ok") else None
+    """Gün sonu mührü: doğrulama + Merkle kökü tek çağrıda (operatöre taşınacak özet).
+
+    Tur-134 (BULGU-134-K17): iki okuma (verify → merkle_root) kilitsizdi; araya bir `append` girince mühürdeki
+    `n`/`head` N. halkaya, `merkle_root` (N+1). halkaya ait oluyordu (kendi içinde çelişkili mühür). Artık iki okuma
+    da `append` ile AYNI kilitler altında yapılır."""
+    p = Path(path) if path is not None else CHAIN_PATH
+    if not p.exists():
+        # Tur-135 (BULGU-135-8M4): olmayan yolda `dosya_kilidi` dizini ve `.lock` dosyasını OLUŞTURUYORDU (salt-okunur
+        # mühür çağrısının diske yan etkisi). Dosya yoksa mühürlenecek bir şey yoktur.
+        return {**verify(p), "merkle_root": None}
+    try:
+        with _EKLEME_KILIDI, dosya_kilidi(p):
+            d = verify(p)
+            d["merkle_root"] = merkle_root(p) if d.get("ok") else None
+    except OSError as e:
+        return {"ok": False, "n": 0, "broken_at": None, "reason": f"KILIT:{type(e).__name__}", "merkle_root": None}
     return d
 
 
@@ -217,15 +313,23 @@ def clock_drift(server: str = NTP_SERVER, timeout: float = NTP_TIMEOUT) -> dict:
     Ağ yoksa/zaman aşımında `measured=False` + `reason` döner — 0,0 ms DÖNMEZ
     ("sıfır kayma" ile "ölçemedim" aynı şey değildir; Tur-31 kuralı).
     """
-    paket = b"\x1b" + 47 * b"\0"
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s.settimeout(float(timeout))
+        # Tur-161 (11D-1): NaN/Inf/<=0/dev timeout OverflowError vermeden güvenli varsayılana düşer
+        t_sec = float(timeout)
+        if not (0.0 < t_sec <= 60.0):
+            t_sec = float(NTP_TIMEOUT)
+        s.settimeout(t_sec)
         t1 = time.time()
+        # Tur-130 (BULGU-130-32): istemcinin GÖNDERME damgası (40-47) yazılır; sunucu onu ORİJİN (24-31) olarak
+        # yankılar → yanıt bu isteğe ait mi denetlenir (rastgele/sahte paket kabul edilmez).
+        t1_ntp = t1 + NTP_EPOCH_DELTA
+        nonce = struct.pack("!II", int(t1_ntp), int((t1_ntp % 1.0) * 2 ** 32))
+        paket = b"\x1b" + 39 * b"\0" + nonce
         s.sendto(paket, (server, NTP_PORT))
         veri, _ = s.recvfrom(48)
         t4 = time.time()
-    except (OSError, ValueError) as e:   # socket.timeout ⊂ OSError (UP041)
+    except (OSError, ValueError, TypeError, OverflowError) as e:   # socket.timeout ⊂ OSError (UP041)
         return {"measured": False, "reason": f"{type(e).__name__}", "server": server,
                 "offset_ms": None, "roundtrip_ms": None, "warn": False}
     finally:
@@ -237,7 +341,16 @@ def clock_drift(server: str = NTP_SERVER, timeout: float = NTP_TIMEOUT) -> dict:
     # (bizim gönderdiğimizin yankısı), **32-39 ALINMA (T2)**, 40-47 GÖNDERME (T3).
     # T2'yi 24'ten okuyan bir uygulama, gönderdiğimiz SIFIR damgayı okur ve offset'i
     # NTP dönem farkı kadar (−2.208.988.800 s) kaydırır — ölçüldü: −1,99e12 ms.
+    # Tur-130 (BULGU-130-32): RFC 4330 §5 — LI = 3 (saat senkron değil), stratum 0 (Kiss-o'-Death) ya da > 15,
+    # sunucu-dışı kip, sıfır gönderme damgası ya da orijin yankısı tutmayan yanıt GEÇERSİZDİR. Eskiden KoD paketi
+    # measured=True, offset −4e12 ms ile sahte kayma alarmı veriyordu.
+    li, kip, stratum = veri[0] >> 6, veri[0] & 0x7, veri[1]
     rx_s, rx_f, tx_s, tx_f = struct.unpack("!IIII", veri[32:48])
+    # Tur-131 (BULGU-131-B4): ALINMA damgası da sıfır olamaz (t2 = −NTP_EPOCH_DELTA → −2e12 ms sahte kayma).
+    if li == 3 or not (1 <= stratum <= 15) or kip not in (4, 5) or tx_s == 0 or rx_s == 0 \
+            or veri[24:32] != nonce:
+        return {"measured": False, "reason": "GECERSIZ_NTP_YANITI", "server": server,
+                "offset_ms": None, "roundtrip_ms": None, "warn": False}
     t2 = (rx_s - NTP_EPOCH_DELTA) + rx_f / 2 ** 32
     t3 = (tx_s - NTP_EPOCH_DELTA) + tx_f / 2 ** 32
     offset = ((t2 - t1) + (t3 - t4)) / 2.0

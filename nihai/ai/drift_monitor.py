@@ -60,6 +60,16 @@ def _integer(value: Any, minimum: int) -> bool:
     return isinstance(value, Integral) and not isinstance(value, bool) and int(value) >= minimum
 
 
+# Tur-134 (BULGU-134-K1, Gemini 6. denetim): `bins` üst sınırı yoktu → kimliksiz `GET /api/quant/drift?bins=500000`
+# her sürekli özellik (30+) ve her haftalık kova için 500.001 kenarlı kuantil kurup canlı süreçte çok-GB bellek / uzun
+# CPU blokajı yaratıyordu. PSI'nin anlamlı olduğu aralık onlarca kovadır; üst sınırın ötesi ölçüm değil DoS'tur.
+BINS_MAX = 100
+
+
+def _bins_ok(bins: Any) -> bool:
+    return _integer(bins, 1) and int(bins) <= BINS_MAX
+
+
 def _reference_edges(reference: np.ndarray, bins: int) -> np.ndarray | None:
     with np.errstate(over="ignore", invalid="ignore"):
         edges = np.unique(np.quantile(reference, np.linspace(0, 1, bins + 1)))
@@ -91,7 +101,7 @@ def psi(reference: ArrayLike, current: ArrayLike, *, bins: int = 10,
     """
     a, b = _array(reference), _array(current)
     floor = _as_float(eps)
-    if (a is None or b is None or not _integer(bins, 1) or not _integer(kategorik_max, 0)
+    if (a is None or b is None or not _bins_ok(bins) or not _integer(kategorik_max, 0)
             or floor is None or not 0 < floor < 1):
         return None
     r, c = a[~np.isnan(a)], b[~np.isnan(b)]
@@ -158,7 +168,11 @@ def wasserstein_drift(reference: ArrayLike, current: ArrayLike) -> dict[str, Any
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         w1 = float(stats.wasserstein_distance(r, c))
         sd = float(np.std(r, ddof=1))
-        scaled = w1 / sd if sd > 0 and np.isfinite(sd) else None
+        mu_r = float(np.mean(r))
+        # Tur-166 (12O-8): sabit referansın yuvarlama artığı sd'si (≈1e-17) w1'i ~1e16 kat
+        # şişiriyordu — sıfır denetimi ölçeğe göreli (Tur-134).
+        scaled = (w1 / sd if (sd > 0 and np.isfinite(sd) and sd > 1e-12 * abs(mu_r))
+                  else None)
     if not np.isfinite(w1):
         return None
     return {"w1": w1, "w1_std": scaled if scaled is not None and np.isfinite(scaled) else None}
@@ -192,6 +206,11 @@ def fisher_rao_drift(reference: ArrayLike, current: ArrayLike) -> dict[str, Any]
         return None
     with np.errstate(over="ignore", invalid="ignore"):
         mr, sr, mc, sc = float(r.mean()), float(r.std(ddof=1)), float(c.mean()), float(c.std(ddof=1))
+    # Tur-166 (12O-8): sabit serinin yuvarlama artığı σ'sı (≈1e-17) normal yaklaşımına "gerçek"
+    # σ diye girip devasa sahte jeodezik üretiyordu.
+    if (not (np.isfinite(mr) and np.isfinite(sr) and np.isfinite(mc) and np.isfinite(sc))
+            or sr <= 1e-12 * abs(mr) or sc <= 1e-12 * abs(mc)):
+        return None
     distance = fisher_rao_normal(mr, sr, mc, sc)
     if distance is None:
         return None
@@ -212,7 +231,7 @@ def feature_drift_report(reference_df: pd.DataFrame, current_df: pd.DataFrame,
     a = _as_float(alpha)
     if (not isinstance(reference_df, pd.DataFrame) or not isinstance(current_df, pd.DataFrame)
             or not reference_df.columns.is_unique or not current_df.columns.is_unique
-            or not _integer(min_n, 2) or not _integer(bins, 1) or a is None or not 0 < a < 1):
+            or not _integer(min_n, 2) or not _bins_ok(bins) or a is None or not 0 < a < 1):
         return None
     if features is None:
         names = [name for name in reference_df.select_dtypes(include="number").columns
@@ -287,8 +306,9 @@ def load_live_features(path: str | PathLike[str], *, since: str | pd.Timestamp |
     Özelliklerdeki eksik değerler nötr doldurulmaz, ek şema kolonları korunur.
     """
     try:
-        with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
-            frame = pd.read_csv(handle, low_memory=False)
+        from nihai.defter_arsivi import csv_cerceve
+        # Tur-198: eski aylar `data/arsiv/live_features_log_<ay>.csv.gz`de (arşiv yoksa yalnız dosya, eskisiyle aynı)
+        frame = csv_cerceve(Path(path), low_memory=False, encoding="utf-8-sig")
         if "bar_ts" not in frame or frame.empty:
             return None
         # utc=True: naive ZATEN UTC sayılır, tz-aware UTC'ye çevrilir (tek sözleşme);
@@ -328,7 +348,7 @@ def time_sliced_psi(reference: ArrayLike, current_values: ArrayLike, current_tim
     dönem etiketleridir; dönem içindeki geleceği görmemek için kapanmış dönemleri verin.
     """
     r, values = _clean_1d(reference), _array(current_values)
-    if (r is None or values is None or not _integer(min_n, 2) or not _integer(bins, 1)
+    if (r is None or values is None or not _integer(min_n, 2) or not _bins_ok(bins)
             or not isinstance(freq, str) or np.count_nonzero(~np.isnan(values)) < 2):
         return None
     try:

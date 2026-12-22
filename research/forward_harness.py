@@ -23,9 +23,10 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime
 
 import numpy as np
 
@@ -78,8 +79,12 @@ HISTORY_FIELDS = [
 # ---------------------------------------------------------------------------
 def _auc(y: np.ndarray, p: np.ndarray) -> float | None:
     """ROC-AUC (tie-düzeltmeli rank). Tek sınıf varsa tanımsız → None."""
-    pos_n = int((y == 1).sum())
-    neg_n = int((y == 0).sum())
+    y_arr = np.asarray(y, dtype=float)
+    p_arr = np.asarray(p, dtype=float)
+    ok = np.isfinite(p_arr) & ((y_arr == 0.0) | (y_arr == 1.0))   # Tur-186 (14K-8): ikili dışı y süzülür
+    y, p = y_arr[ok], p_arr[ok]
+    pos_n = int((y == 1.0).sum())
+    neg_n = int((y == 0.0).sum())
     if pos_n == 0 or neg_n == 0:
         return None
     _, inv, counts = np.unique(p, return_inverse=True, return_counts=True)
@@ -100,12 +105,23 @@ def _brier(y: np.ndarray, p: np.ndarray) -> float:
 def _ece(y: np.ndarray, p: np.ndarray, bins: int = 10) -> float:
     """Beklenen Kalibrasyon Hatası: |tahmin-gerçekleşen| ortalaması, kova-ağırlıklı.
     0 = mükemmel kalibre; büyük = güven gerçekle uyumsuz."""
-    edges = np.linspace(0.0, 1.0, bins + 1)
+    y = np.asarray(y, dtype=float)
+    p = np.asarray(p, dtype=float)
+    if np.any(np.isfinite(p) & ((p < 0.0) | (p > 1.0))):
+        return float("nan")
+    ok = np.isfinite(p) & np.isfinite(y) & ((y == 0.0) | (y == 1.0))
+    y, p = y[ok], p[ok]
     n = len(p)
+    if n == 0:
+        return float("nan")
+    # Tur-157 (BULGU-157-O10, Gemini 9. nesil): `bins ≤ 0` boş döngüyle "kusursuz kalibrasyon" 0,0 dönüyordu; aralık dışı
+    # olasılık ölçülemez (learning/train_meta ile tek kural).
+    bins = max(1, int(bins))
+    from nihai.ai.learning import kova_indeksi  # Tur-154 (BULGU-154-2): tek kova tanımı
+    kova = np.array([kova_indeksi(float(x), bins) for x in p], dtype=int)
     err = 0.0
     for i in range(bins):
-        lo, hi = edges[i], edges[i + 1]
-        m = (p >= lo) & (p < hi if i < bins - 1 else p <= hi)
+        m = kova == i
         if not m.any():
             continue
         err += (m.sum() / n) * abs(p[m].mean() - y[m].mean())
@@ -138,6 +154,11 @@ def _col(rows: list[dict], name: str, *, label_fn=None) -> tuple[np.ndarray, np.
         try:
             p = float(v)
         except (ValueError, TypeError):
+            continue
+        if not math.isfinite(p):
+            # Tur-132 (BULGU-132-Y21, Gemini 5. denetim): "nan" metni float'a dönüp süzülmeden geçiyordu; `np.unique`
+            # NaN'ları EN YÜKSEK rütbeye koyduğu için y=1 satırları NaN olan defterde AUC 1,0000 çıkıyor, `_ece` ise
+            # NaN'ları kovalardan dışlayıp paydada tutarak hatayı yarıya indiriyordu. Ölçülmemiş olasılık satırı düşer.
             continue
         if label_fn is None:
             try:
@@ -175,9 +196,14 @@ def evaluate() -> dict:
         # sürekliliği için `hit_rate` (beraberlik = ıska) aynen yazılmaya devam eder.
         "hit_rate_excl_ties": base.get("hit_rate_excl_ties"),
         "tie_share": base.get("tie_share"),
+        # Tur-138 (BULGU-138-3): Tur-136'nın seans-kümeli etkin n'i (`report()`) buraya KOPYALANMIYORDU → gece görevinin
+        # hükmü pano hükmünden farklı olarak satırları hâlâ bağımsız sayıyordu (aynı `hukum`, farklı girdi).
+        "n_etkin_hukum": base.get("n_etkin_hukum"),
+        "n_seans_hukum": base.get("n_seans_hukum"),
         "avg_signed_ret_pct": base.get("avg_signed_ret_pct"),
         "buckets": base.get("buckets", {}),
         "meta_gate": base.get("meta_gate"),   # canlı kapı simülasyonu (ACI DERS #3)
+        "pwin_son_satir": base.get("pwin_son_satir"),   # Tur-144: pwin hükümlerinin veri yaşı
         "auc": {}, "brier": {}, "ece": {},
     }
     if not pt.PRED_LOG.exists():
@@ -203,73 +229,14 @@ def evaluate() -> dict:
 
 
 def _wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
-    """Binom oran için Wilson %95 güven aralığı (k başarı / n deneme). Normal-yaklaşımdan
-    küçük/orta örneklemde daha doğru; asla [0,1] dışına taşmaz. Dönüş: (alt, üst)."""
-    if n <= 0:
-        return 0.0, 1.0
-    phat = k / n
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (phat + z2 / (2 * n)) / denom
-    half = (z * float(np.sqrt(phat * (1 - phat) / n + z2 / (4 * n * n)))) / denom
-    return center - half, center + half
+    """Wilson %95 GA — Tur-112'den beri `prediction_tracker._wilson_ci` (tek kaynak)."""
+    return pt._wilson_ci(k, n, z)
 
 
 def _verdict(ev: dict) -> dict:
-    """Örneklem-kapılı dürüst verdict. Kapı altında ASLA kenar iddia etme.
-
-    label: NO_DATA | INSUFFICIENT | NO_EDGE | WEAK_POSITIVE | INVERTED.
-
-    Nokta-tahmin kenarı (|isabet-50%| ≥ EDGE_PP) TEK BAŞINA yetmez: kenar binom %95
-    güven aralığıyla da doğrulanmalı (honest-improvement 2026-07-09). GA 0.5'i içeriyorsa
-    'zayıf-pozitif'/'ters' iddiası gürültüdür → NO_EDGE. WEAK_POSITIVE yalnız GA ALT sınırı,
-    INVERTED yalnız GA ÜST sınırı 0.5'i net geçtiğinde döner (çoklu-örneklem dürüstlüğü)."""
-    n = ev.get("resolved", 0)
-    if not n or ev.get("hit_rate") is None:
-        return {"label": "NO_DATA", "edge_pp": 0.0,
-                "text": "Çözülmüş tahmin yok (önce --resolve / piyasa açık olmalı)."}
-    if n < MIN_RESOLVED or (ev.get("days_span") or 0) < MIN_DAYS:
-        return {"label": "INSUFFICIENT", "edge_pp": 0.0,
-                "text": (f"Yetersiz forward örneklem: {n} çözülmüş / {ev.get('days_span')} gün "
-                         f"(kapı ≥{MIN_RESOLVED} ve ≥{MIN_DAYS}g). Biriktirmeye devam; "
-                         "bu eşik altında kenar İDDİA EDİLMEZ (gürültüde desen tuzağı).")}
-    # Tur-83: beraberlik `hit`te ıska yazılır → yazı-tura tahmincinin beklenen isabeti 0,5
-    # değil (1 − beraberlik)/2'dir. 0,5'e kıyaslanan oran da, Wilson aralığının n'i de
-    # beraberlik HARİÇtir (`pt.verdict` ile aynı kural — kardeş hüküm sessizce ayrışmasın).
-    hx = ev.get("hit_rate_excl_ties")
-    hr = float(hx if hx is not None else ev["hit_rate"])
-    n_hukum = (int(round(n * (1.0 - float(ev.get("tie_share") or 0.0)))) if hx is not None
-               else int(n))
-    edge = abs(hr - 0.5) * 100.0
-    # Tur-106: rapor başlığı beraberlik DAHİL isabeti basar; hüküm oranı ayrıca adlandırılmazsa iki sayı çelişir görünür.
-    hk = " beraberlik hariç" if hx is not None else ""
-    if edge < EDGE_PP:
-        return {"label": "NO_EDGE", "edge_pp": round(edge, 1),
-                "text": f"İsabet ~%50 ({hr*100:.1f}%{hk}) → forward kenar YOK (offline OOS-AUC≈0.5 doğrulanır)."}
-    lo95, hi95 = _wilson_ci(int(round(hr * n_hukum)), n_hukum)
-    if hr > 0.5:
-        if lo95 <= 0.5:
-            return {"label": "NO_EDGE", "edge_pp": round(edge, 1),
-                    "text": (f"İsabet %{hr*100:.1f}{hk} ama %95 GA [{lo95*100:.1f},{hi95*100:.1f}] "
-                             "0.5'i içeriyor → kenar istatistiksel olarak doğrulanmadı (örneklemi büyüt).")}
-        return {"label": "WEAK_POSITIVE", "edge_pp": round(edge, 1),
-                "text": (f"İsabet %{hr*100:.1f}{hk} ({edge:.1f}pp üstün, %95 GA alt {lo95*100:.1f}>50) → "
-                         "zayıf-pozitif; örneklemi büyütüp doğrula.")}
-    if hi95 >= 0.5:
-        return {"label": "NO_EDGE", "edge_pp": round(edge, 1),
-                "text": (f"İsabet %{hr*100:.1f}{hk} ama %95 GA [{lo95*100:.1f},{hi95*100:.1f}] "
-                         "0.5'i içeriyor → ters kenar doğrulanmadı.")}
-    # TUR-47: bu satır *"fade/yön-çevirme test edilebilir"* diyordu — oysa o test 2026-06-25'te
-    # KOŞULDU ve CEVAP VERDİ (EDGE_FINDINGS §17-D, 5.936 tahmin, kronolojik 70/30):
-    # anti-kalibrasyon GERÇEK ve STABİL ama fade OOS'ta isabeti %54,6 yaparken ortalama
-    # getiriyi −0,071% (NEGATİF) bırakıyor — isabet ile beklenti KOPUK. Cevabı TAŞIMAYAN bir
-    # işaretçi, bir sonraki turu kapanmış bir kuyuyu yeniden kazmaya gönderir.
-    return {"label": "INVERTED", "edge_pp": round(edge, 1),
-            "text": (f"İsabet %{hr*100:.1f}{hk} (%95 GA üst {hi95*100:.1f}<50) → yön ölçümü ters "
-                     "tarafta. ⛔ Fade/yön-çevirme ZATEN ÖLÇÜLDÜ ve KAPANDI (§17-D): fade "
-                     "isabeti %54,6 çıkarıyor AMA ort. getiri −0,071% — isabet beklenti "
-                     "değildir. Yeniden koşacaksan yeni bir SORU ile koş "
-                     "(research/calibration_fade_test).")}
+    """Gece raporunun hükmü = panonunki (`pt.hukum`, Tur-112 tek kaynak); eşikler bu modülün env'den okunan
+    sabitleridir (çağrı anında okunur: testler `MIN_RESOLVED`/`MIN_DAYS`'i yamalar)."""
+    return pt.hukum(ev, min_resolved=MIN_RESOLVED, min_days=MIN_DAYS, edge_pp=EDGE_PP)
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +275,25 @@ def _shadow_promote(rows: list[dict]) -> dict:
     return rep
 
 
+def _son_dolu_gun(rows: list[dict], kolon: str) -> str | None:
+    """`kolon`u dolu son satırın kayıt günü (YYYY-MM-DD) — yoksa None.
+
+    Tur-143 (BULGU-143-2): yan rapor her gece TAZE üretilir ama içindeki pwin satırları 2026-09-24'te bitmişti; özet
+    dosyanın yaşına bakıp "taze" sanıyor, "Meta-kapı canlı sim"/"Kalibrasyon AUC(pwin)" satırlarını güncel gibi
+    basıyordu. Verinin kendi yaşı ayrıca taşınır."""
+    # Tur-157 (BULGU-157-Y10, Gemini 9. nesil): ham metin üstünde sözlüksel max — tek "None" satırı ('N' > '2') kazanıyordu.
+    son = max((g for r in rows if str(r.get(kolon) or "").strip() and _iso_gun(g := str(r.get("logged_at") or "")[:10])),
+              default="")
+    return son or None
+
+
+def _iso_gun(g: str) -> bool:
+    try:
+        return len(g) == 10 and date.fromisoformat(g).isoformat() == g
+    except ValueError:
+        return False
+
+
 def publish_side_reports(rows: list[dict] | None = None) -> dict[str, bool]:
     """B-1: gate_sim + coverage'ı daily_summary'nin okuduğu json'lara YAZ (atomik).
 
@@ -320,7 +306,8 @@ def publish_side_reports(rows: list[dict] | None = None) -> dict[str, bool]:
     damga = datetime.now().isoformat(timespec="seconds")
     yazildi: dict[str, bool] = {}
     for ad, hesapla, yol in (
-        ("gate_sim", lambda: pt.gate_sim([r for r in rows if r.get("hit") in ("0", "1")]),
+        ("gate_sim", lambda: {**pt.gate_sim([r for r in rows if r.get("hit") in ("0", "1")]),
+                              "kaynak_son_satir": _son_dolu_gun(rows, "pwin")},
          GATE_SIM_JSON),
         ("coverage", lambda: pt.coverage(rows), COVERAGE_JSON),
         # Geç import: `shadow_promote` numpy'ı ve pt'yi çeker; yan-rapor yolu dışında
@@ -367,12 +354,25 @@ def _print_report(ev: dict) -> None:
         n_res = int(ev.get("resolved") or 0)
         if n_res >= 30:
             from research.deflated import binom_p_value, wilson_ci
-            k = int(round(hr * n_res))
-            lo, hi = wilson_ci(k, n_res)
-            p = binom_p_value(k, n_res)
+            # Tur-141 (BULGU-141-4): bu satır ham n'yi ve beraberliği ıska sayan oranı kullanıyordu; aynı ekrandaki
+            # hüküm (`_verdict`) beraberlik-hariç oranı seans-kümeli etkin n ile kıyaslar (Tur-136/138). Aynı gün
+            # içindeki satırlar bağımsız değildir → ham n p'yi kat kat küçültüp "anlamlı" basıyordu.
+            hr_t = ev.get("hit_rate_excl_ties")
+            hr_t = float(hr_t) if hr_t is not None else float(hr)
+            n_t = int(round(n_res * (1.0 - float(ev.get("tie_share") or 0.0))))
+            n_et = ev.get("n_etkin_hukum")
+            n_k = n_t
+            etiket = ""
+            if n_et is not None and 0.0 < float(n_et) < n_t:
+                n_k = max(1, int(round(float(n_et))))
+                etiket = f", seans-kümeli etkin n≈{n_k:,}/{n_t:,}"
+            k = min(n_k, max(0, int(round(hr_t * n_k))))
+            lo, hi = wilson_ci(k, n_k)
+            p = binom_p_value(k, n_k)
             p_s = "nan" if p != p else f"{p:.2g}"
             karar = "şanstan ayırt edilemez" if (p != p or p >= 0.05) else "%50'den sapma anlamlı"
-            print(f"İsabet %95 CI : [{lo*100:.1f}%, {hi*100:.1f}%] | binom p(H0=%50)={p_s} → {karar}")
+            print(f"İsabet %95 CI (beraberlik hariç{etiket}) : [{lo*100:.1f}%, {hi*100:.1f}%] | "
+                  f"binom p(H0=%50)={p_s} → {karar}")
     if ev["auc"]:
         print("-" * 64)
         print("Model kalitesi (olasılık vs gerçekleşen isabet):")
@@ -381,12 +381,14 @@ def _print_report(ev: dict) -> None:
                 a = ev["auc"].get(name, "—")
                 b = ev["brier"].get(name, "—")
                 e = ev["ece"].get(name, "—")
-                print(f"  {name:9}: AUC={a}  Brier={b}  ECE={e}")
+                son = f"  (son satır {ev['pwin_son_satir']})" if name == "pwin" and ev.get("pwin_son_satir") else ""
+                print(f"  {name:9}: AUC={a}  Brier={b}  ECE={e}{son}")
         print("  (AUC 0.5=öngörü yok; Brier<0.25 iyi; ECE 0=mükemmel kalibre)")
     gs = ev.get("meta_gate")
     if gs:
         print("-" * 64)
-        print(f"META-KAPI canlı simülasyonu (eşik {gs['threshold']}, aday n={gs['n_candidates']}) "
+        son = f", son pwin satırı {ev['pwin_son_satir']}" if ev.get("pwin_son_satir") else ""
+        print(f"META-KAPI canlı simülasyonu (eşik {gs['threshold']}, aday n={gs['n_candidates']}{son}) "
               f"— AUC değil KAPI karar verir:")
         if gs["label"] != "INSUFFICIENT":
             k, c = gs["kept"], gs["cut"]
@@ -438,7 +440,7 @@ def main() -> None:
             if not state["saved"]:
                 raise OSError("öğrenme durumu diske yazılamadı")
             print(f"[harness] öğrenme → n={state['strategies'].get('GLOBAL', {}).get('n', 0)}"
-                  f" drift={state['retrain_candidate']}")
+                  f" seans={state.get('seans_n')} drift={state['retrain_candidate']}")
         except Exception as e:  # noqa: BLE001 — öğrenme hatası diğer ölçümleri durdurmaz
             print(f"[harness] ÖĞRENME GÜNCELLENEMEDİ: {e}")
         snapshot(ev)

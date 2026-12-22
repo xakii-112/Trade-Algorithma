@@ -66,18 +66,49 @@ def _as_of(metin: str) -> str | None:
         return None
 
 
+_XLSX_MAX_BAYT = 50 * 1024 * 1024
+_XLSX_MAX_SUTUN = 64          # SSGA sepeti ~8 sütun; daha büyük indeks bozuk/kötücül dosyadır
+_ETF_AD = re.compile(r"^[A-Za-z0-9.\-]{1,10}$")
+_HUCRE_REF = re.compile(r"^([A-Z]{1,3})[0-9]+$")
+
+
+def _sutun_indeksi(ref: str | None) -> int | None:
+    """'D2' → 3 (0 tabanlı). Öznitelik yoksa/bozuksa None (konumsal eklemeye düşülür).
+
+    Gemini ikinci incelemesi: `isalpha()` ASCII-dışı harfleri ('İ') geçiriyor ve `r="ZZZZZZ1"` 321 milyonluk indeks
+    üretip satırı None ile doldururken belleği tüketiyordu → yalnız A1 biçimi (1–3 büyük ASCII harf), indeks tavanlı."""
+    m = _HUCRE_REF.match(str(ref or ""))
+    if not m:
+        return None
+    n = 0
+    for ch in m.group(1):
+        n = n * 26 + (ord(ch) - ord("A") + 1)
+    return n - 1
+
+
+def _sinirli_oku(z: zipfile.ZipFile, ad: str) -> bytes:
+    """Üyeyi en çok `_XLSX_MAX_BAYT` açılmış baytla oku. Gemini ikinci incelemesi: başlıktaki `file_size`
+    güvenilmez (sahte küçük değerli deflate akışı `z.read` ile belleği tüketir) → akıştan sınırlı okuma."""
+    with z.open(ad) as f:
+        veri = f.read(_XLSX_MAX_BAYT + 1)
+    if len(veri) > _XLSX_MAX_BAYT:
+        raise ValueError("xlsx üyesi açılmış boyut sınırını aşıyor")
+    return veri
+
+
 def parse_xlsx(raw: bytes) -> pd.DataFrame | None:
     """SSGA sepet xlsx'ini çerçeveye çevir: [ticker, name, weight (ONDALIK), shares, cusip, sector].
 
     Başlık satırı ('Name', 'Ticker', …) içerikten bulunur (üstte 3-4 satırlık fon künyesi vardır);
     ağırlık dosyada YÜZDEdir → 100'e bölünür. Tarih `attrs['as_of']`da. Bozuk dosya → None."""
+    # Tur-130 (BULGU-130-52): ZipFile kapatılmıyordu ve açılmış boyut sınırsızdı (zip bombası) → bağlam + sınır.
     try:
-        z = zipfile.ZipFile(io.BytesIO(raw))
-        paylasilan: list[str] = []
-        if "xl/sharedStrings.xml" in z.namelist():
-            kok = ET.fromstring(z.read("xl/sharedStrings.xml"))
-            paylasilan = ["".join(t.text or "" for t in si.iter(_NS + "t")) for si in kok.findall(_NS + "si")]
-        sayfa = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            paylasilan: list[str] = []
+            if "xl/sharedStrings.xml" in z.namelist():
+                kok = ET.fromstring(_sinirli_oku(z, "xl/sharedStrings.xml"))
+                paylasilan = ["".join(t.text or "" for t in si.iter(_NS + "t")) for si in kok.findall(_NS + "si")]
+            sayfa = ET.fromstring(_sinirli_oku(z, "xl/worksheets/sheet1.xml"))
     except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError, ValueError):
         return None
     satirlar: list[list[str | None]] = []
@@ -88,13 +119,28 @@ def parse_xlsx(raw: bytes) -> pd.DataFrame | None:
             tip = c.get("t")
             if tip == "s" and v is not None and v.text is not None:
                 try:
-                    degerler.append(paylasilan[int(v.text)])
+                    deger: str | None = paylasilan[int(v.text)]
                 except (ValueError, IndexError):
-                    degerler.append(None)
+                    deger = None
             elif tip == "inlineStr":
-                degerler.append("".join(t.text or "" for t in c.iter(_NS + "t")))
+                deger = "".join(t.text or "" for t in c.iter(_NS + "t"))
             else:
-                degerler.append(v.text if v is not None else None)
+                deger = v.text if v is not None else None
+            # Tur-130 (BULGU-130-52, Gemini 3. denetim): OOXML boş hücreleri ATLAR; gerçek sütun `r` özniteliğindedir
+            # ("D2"). Konumsal ekleme, Weight'ten önce tek boş hücre (eksik CUSIP) olan satırda sağdaki her sütunu
+            # sola kaydırıyordu → `Shares Held` (120.000.000) ağırlık okunup 1.200.000 oldu. Sütun harfinden yerleştir.
+            sutun = _sutun_indeksi(c.get("r"))
+            if sutun is not None and sutun >= _XLSX_MAX_SUTUN:
+                continue                     # tavan dışı sütun: yok sayılır (bellek bombası korunması)
+            if sutun is None:
+                degerler.append(deger)
+            else:
+                while len(degerler) < sutun:
+                    degerler.append(None)
+                if len(degerler) == sutun:
+                    degerler.append(deger)
+                else:
+                    degerler[sutun] = deger
         satirlar.append(degerler)
     as_of = next((_as_of(str(s[1])) for s in satirlar[:10]
                   if len(s) > 1 and s[0] and str(s[0]).startswith("Holdings")), None)
@@ -132,6 +178,8 @@ def parse_xlsx(raw: bytes) -> pd.DataFrame | None:
 
 def _yollar(etf: str) -> tuple[Path, Path]:
     e = etf.strip().upper()
+    if not _ETF_AD.match(e):          # Tur-130 (BULGU-130-52): yol/URL geçişi ("../x") — ETF sembolü doğrulanır
+        raise ValueError(f"geçersiz ETF adı: {etf!r}")
     return CACHE_DIR / f"{e}.csv", CACHE_DIR / f"{e}.meta.json"
 
 
@@ -142,7 +190,11 @@ def holdings(etf: str = "SPY", *, fetch: bool = False, max_age_days: int = MAX_A
     `fetch=False` → önbellek-yalnız (bayat da olsa döner, bayatlığı `bayat_gun` taşır); önbellek
     yoksa BOŞ çerçeve. `fetch=True` → önbellek `max_age_days`ten tazeyse ağa çıkmaz; indirme
     başarısızsa bayat önbelleğe düşer (veri > veri yok) ve bunu `kaynak`ta söyler."""
-    csv_yol, meta_yol = _yollar(etf)
+    try:
+        csv_yol, meta_yol = _yollar(etf)
+    except ValueError as e:              # Tur-130: geçersiz ad → fail-soft boş çerçeve (dosya/ağ YOK)
+        logger.warning(f"[etf_holdings] {e}")
+        return _bos()
 
     def oku(kaynak: str) -> pd.DataFrame | None:
         if not csv_yol.exists():
@@ -184,7 +236,7 @@ def holdings(etf: str = "SPY", *, fetch: bool = False, max_age_days: int = MAX_A
         return bayat if bayat is not None else _bos()
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     as_of = d.attrs.get("as_of")
-    atomic_write_text(csv_yol, d.to_csv(index=False))
+    atomic_write_text(csv_yol, d.to_csv(index=False), newline="")
     atomic_write_text(meta_yol, json.dumps({"as_of": as_of, "indirildi": datetime.now().isoformat(timespec="seconds"),
                                             "satir": int(len(d))}, ensure_ascii=False))
     d.attrs.update({"as_of": as_of, "kaynak": "indirildi", "bayat_gun": 0, "etf": etf.upper()})

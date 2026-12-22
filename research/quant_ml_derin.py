@@ -123,8 +123,12 @@ def bilgi_ekle(P: pd.DataFrame, vix: pd.Series, vix3m: pd.Series) -> pd.DataFram
 # ---------------------------------------------------------------------------------------------------
 # Eğitim tarifleri
 # ---------------------------------------------------------------------------------------------------
-def sinir_maskesi(tarih: pd.DatetimeIndex, bas: pd.Timestamp, etiket_gun: int) -> np.ndarray:
-    """`quant_ml.egitim_maskesi` formülü, herhangi bir dönem başı için (yıl başında birebir aynı)."""
+def sinir_maskesi(tarih: pd.DatetimeIndex, bas: pd.Timestamp, etiket_gun: int,
+                  gruplar: np.ndarray | None = None) -> np.ndarray:
+    """`quant_ml.egitim_maskesi` formülü, herhangi bir dönem başı için (Tur-134 K8: seri içinde bar sayarak)."""
+    if gruplar is not None:
+        son = QM.etiket_sonu(tarih, np.asarray(gruplar), etiket_gun)
+        return np.asarray(~pd.isna(son) & (son < np.datetime64(pd.Timestamp(bas))))
     return np.asarray(tarih < bas - pd.Timedelta(days=int(etiket_gun * 7 / 5) + 3))
 
 
@@ -146,7 +150,10 @@ def es_bolme(tarih: pd.DatetimeIndex) -> tuple[np.ndarray, np.ndarray]:
     """Zamansal doğrulama bölmesi: son `dogrulama_gun` doğrulama; eğitim ondan `arinma_gun` önce biter (örtüşen
     21 günlük hedef doğrulama dönemine taşmaz)."""
     vb = tarih.max() - pd.Timedelta(days=ES["dogrulama_gun"])
-    return np.asarray(tarih < vb - pd.Timedelta(days=ES["arinma_gun"])), np.asarray(tarih >= vb)
+    # Tur-134 (BULGU-134-K8): `arinma_gun = 31` takvim günü tatilsiz dönemde bile en çok 21–22 iş günüdür, tek tatilde
+    # 19–20 → 21 barlık `rv21` doğrulamadan eğitime sızıyordu. Takvim tamponu 21 bar × 7/5 + 15 gün.
+    return np.asarray(tarih < vb - pd.Timedelta(days=max(ES["arinma_gun"], int(21 * 7 / 5) + 15))), \
+        np.asarray(tarih >= vb)
 
 
 def zaman_es(X: np.ndarray, rv: np.ndarray, tarih: pd.DatetimeIndex, tarif: str) -> tuple[int, list[float]]:
@@ -211,7 +218,7 @@ def yuruyen(P: pd.DataFrame, havuz: np.ndarray, oz: list[str], tarif: str, donem
     f = np.full(len(P), np.nan)
     bilgi: dict = {}
     for bas, son in donemler(donem):
-        tr = egit_m & sinir_maskesi(P.index, bas, ILERI + 1)
+        tr = egit_m & sinir_maskesi(P.index, bas, ILERI + 1, QM.grup_anahtari(P))
         if geriye_yil:
             tr &= np.asarray(P.index >= bas - pd.DateOffset(years=geriye_yil))
         te = ok & np.asarray((P.index >= bas) & (P.index < son))
@@ -446,8 +453,11 @@ def hukum(karne: dict) -> dict:
         sonuc = "öngörü iyileşti, karar değeri kanıtlanmadı"
     else:
         sonuc = "tarif değişmez"
-    adapt = {ad: all(karne["ongoru"][pen][f"{ad}_ml21"]["gecti"] for pen in QK.SIGMA_PENCERE
-                     if f"{ad}_ml21" in karne["ongoru"][pen]) for ad in ADAPTASYON}
+    # Tur-134 (BULGU-134-Y10, Gemini 6. denetim): kapsaması < %50 olan kol karneye hiç girmez; üreteç boş kalınca
+    # `all([]) == True` ve HİÇ ÖLÇÜLEMEYEN kollar "adaptasyon_gecen" listesine giriyordu. Kol ancak HER pencerede
+    # ölçülüp geçerse geçmiş sayılır.
+    adapt = {ad: all(f"{ad}_ml21" in karne["ongoru"][pen] and karne["ongoru"][pen][f"{ad}_ml21"]["gecti"]
+                     for pen in QK.SIGMA_PENCERE) for ad in ADAPTASYON}
     return {"G1": g1, "G2": g2, "sonuc": sonuc, "adaptasyon_gecen": [k for k, v in adapt.items() if v]}
 
 

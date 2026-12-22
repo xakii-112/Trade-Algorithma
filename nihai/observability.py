@@ -28,10 +28,13 @@ TASARIM KARARLARI
 """
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
 from dataclasses import dataclass, field
+
+from loguru import logger
 
 try:                                              # opsiyonel — yoksa süreç metrikleri None
     import psutil
@@ -44,10 +47,13 @@ _T0 = time.monotonic()
 
 
 def _envf(name: str, default: float) -> float:
+    """Tur-130 (BULGU-130-66): `nan`/`inf` geçiyordu → `throttle_sleep` `min(nan, cycle)` = NaN döndürüp
+    `time.sleep(nan)` ValueError ile CANLI döngüyü düşürüyordu. Sonlu olmayan değer varsayılana düşer."""
     try:
-        return float(os.getenv(name, default))
+        v = float(os.getenv(name, default))
     except (TypeError, ValueError):
         return default
+    return v if math.isfinite(v) else default
 
 
 # ---------------------------------------------------------------------------
@@ -76,10 +82,13 @@ class RateBudget:
             return {"total": 0}
 
     def observe(self) -> float | None:
-        """Pencereyi ilerlet, ölçülen çağrı/dk'yı döndür (ilk çağrıda None)."""
-        total = int(self._counts().get("total", 0))
-        now = time.monotonic()
+        """Pencereyi ilerlet, ölçülen çağrı/dk'yı döndür (ilk çağrıda None).
+
+        Tur-130 (BULGU-130-66): sayaç ve saat kilit DIŞINDA okunuyordu → iki eşzamanlı çağrıda geç okuyan `_last_mono`'yu
+        GERİYE yazabiliyor (sonraki dt negatif / çift sayım). Okuma da kilit içinde."""
         with self._lock:
+            total = int(self._counts().get("total", 0))
+            now = time.monotonic()
             prev_total, prev_mono = self._last_total, self._last_mono
             self._last_total, self._last_mono = total, now
             if prev_total is None:
@@ -106,8 +115,10 @@ class RateBudget:
         FREN'dir, durdurma değil (tarama tamamen durursa stop/target yönetimi de durur).
         """
         rate = self._rate
-        if rate is None or self.limit_per_min <= 0 or cycle_sec <= 0:
-            return 0.0
+        if (rate is None or not math.isfinite(rate) or not math.isfinite(self.limit_per_min)
+                or not math.isfinite(self.soft_pct) or not math.isfinite(cycle_sec)
+                or self.limit_per_min <= 0 or cycle_sec <= 0):
+            return 0.0        # Tur-130 (BULGU-130-66): NaN parametre fren HESAPLAYAMAZ → kısma yok (sleep(nan) değil)
         soft = self.limit_per_min * max(self.soft_pct, 0.0) / 100.0
         if soft <= 0 or rate <= soft:
             return 0.0
@@ -147,10 +158,72 @@ def stream_health() -> dict | None:
         return None
 
 
-def record_loop(name: str, seconds: float) -> None:
-    """Bir döngü turunun süresini kaydet (son değer; histogram TUTULMAZ — YAGNI)."""
+# Tur-198 (R11): tarama, pano (129 uç), tahmin servisi ve torch TEK süreçte; ağır bir pano isteği tur süresini uzatırsa 1 dk
+# stop yönetimi gecikir. Ölçülmüş zarar yok ama ölçen de yoktu (son değer tek gauge). Eşiği aşan tur SAYILIR, en uzunu
+# tutulur ve saatte en çok bir WARNING yazılır → risk gerçekleşirse `/metrics`te ve system.log'da görünür.
+TARAMA_GECIKME_UYARI_SN = _envf("TARAMA_GECIKME_UYARI_SN", 30.0)
+_GECIKME: dict[str, int] = {}
+_LOOP_MAX: dict[str, float] = {}
+_GECIKME_UYARI_SON: dict[str, float] = {}
+
+
+def record_loop(name: str, seconds: float, *, esik: float | None = None) -> bool:
+    """Bir döngü turunun süresini kaydet (son değer + süreç ömrü en uzun). `esik` verilip aşıldıysa gecikme sayılır ve
+    saatte en çok bir kez WARNING yazılır. Döner: eşik aşıldı mı."""
+    if isinstance(seconds, bool):
+        return False
+    try:
+        s = float(seconds)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(s) or s < 0.0:
+        return False
     with _LOOP_LOCK:
-        _LOOP[name] = float(seconds)
+        _LOOP[name] = s
+        if s > _LOOP_MAX.get(name, float("-inf")):
+            _LOOP_MAX[name] = s
+        asti = (esik is not None and not isinstance(esik, bool)
+                and math.isfinite(esik) and esik > 0.0 and s > esik)
+        if not asti:
+            return False
+        n = _GECIKME.get(name, 0) + 1
+        _GECIKME[name] = n
+        simdi = time.monotonic()
+        uyar = simdi - _GECIKME_UYARI_SON.get(name, float("-inf")) >= 3600.0
+        if uyar:
+            _GECIKME_UYARI_SON[name] = simdi
+    if uyar:
+        logger.warning(f"[gecikme] {name} turu {s:.1f} sn sürdü (eşik {esik:g} sn; bu süreçte {n}. kez) — "
+                       "tek süreç: ağır pano isteği/torch tarama döngüsünü geciktiriyor olabilir (R11)")
+    return True
+
+
+# Tur-198 (R14): fail-soft yolda YUTULAN hatalar. Yutma bilinçli bir tasarım (pano/gölge/bildirim tarama döngüsünü
+# düşürmemeli), ama yutulan hata sessiz davranış değişikliğidir ve 1 Ekim'den bu yana `system.log`da yalnız 2 ERROR
+# vardı (N23). Sayaç `/metrics`e `nihai_yutulan_hata_toplam{yer=…}` olarak çıkar; her YERİN ilk olayı WARNING'dir
+# (bir kez görünür, sel olmaz), sonrakiler DEBUG. Kayıp anlamına gelen yerler (defter yazımı) `uyar=True` ile her seferinde.
+_YUTULAN: dict[str, int] = {}
+_YUTULAN_LOCK = threading.Lock()
+
+
+def yutulan_hata(yer: str, exc: BaseException, *, ayrinti: str = "", uyar: bool = False, logla: bool = True) -> int:
+    """Yutulan bir hatayı say (+ logla). Döner: bu süreçte o yerin kaçıncı olayı. Asla istisna fırlatmaz."""
+    with _YUTULAN_LOCK:
+        n = _YUTULAN.get(yer, 0) + 1
+        _YUTULAN[yer] = n
+    if logla:
+        try:
+            ek = f" {ayrinti}" if ayrinti else ""
+            mesaj = f"[yutulan] {yer}{ek}: {type(exc).__name__}: {exc} (bu süreçte {n}. kez)"
+            (logger.warning if (uyar or n == 1) else logger.debug)(mesaj)
+        except Exception:                          # noqa: BLE001 — sayaç günlükten bağımsız çalışır
+            pass
+    return n
+
+
+def yutulan_sayaclari() -> dict[str, int]:
+    with _YUTULAN_LOCK:
+        return dict(_YUTULAN)
 
 
 # Saat kayması ÖNBELLEĞİ (Madde 242). `clock_drift()` bir UDP turu ödeyen ağ
@@ -194,9 +267,12 @@ def snapshot() -> dict:
             pass
     with _LOOP_LOCK:
         loops = dict(_LOOP)
+        gecikme = dict(_GECIKME)
+        en_uzun = dict(_LOOP_MAX)
     return {"uptime_sec": time.monotonic() - _T0, "rss_bytes": rss, "cpu_pct": cpu,
             "loop_seconds": loops, "rate": BUDGET.usage(), "stream": stream_health(),
-            "clock": clock_drift_cached()}
+            "clock": clock_drift_cached(), "yutulan": yutulan_sayaclari(),
+            "loop_gecikme": gecikme, "loop_max_seconds": en_uzun}
 
 
 def _line(out: list[str], name: str, help_: str, typ: str, value, labels: str = "") -> None:
@@ -208,7 +284,16 @@ def _line(out: list[str], name: str, help_: str, typ: str, value, labels: str = 
     if f"# TYPE {name} {typ}" not in out:
         out.append(f"# HELP {name} {help_}")
         out.append(f"# TYPE {name} {typ}")
-    out.append(f"{name}{labels} {float(value):g}")
+    # Tur-130 (BULGU-130-66): metin biçimi özel değerleri `NaN` / `+Inf` / `-Inf` yazar (Python `nan`/`inf` ayrıştırma
+    # hatası verir).
+    f = float(value)
+    deger = "NaN" if math.isnan(f) else ("+Inf" if f == math.inf else ("-Inf" if f == -math.inf else f"{f:g}"))
+    out.append(f"{name}{labels} {deger}")
+
+
+def _etiket(v) -> str:
+    """Prometheus etiket DEĞERİ kaçışı: ters bölü, çift tırnak, satır sonu (Tur-130, BULGU-130-66)."""
+    return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
 
 
 def prometheus_text() -> str:
@@ -226,10 +311,19 @@ def prometheus_text() -> str:
         if k == "total":          # toplam `sum()` ile alınır; etiket olarak eklenirse aile toplamı iki katı çıkar
             continue
         _line(out, "nihai_api_calls_total", "kümülatif REST çağrısı", "counter", v,
-              labels=f'{{method="{k}"}}')
+              labels=f'{{method="{_etiket(k)}"}}')
     for k, v in s["loop_seconds"].items():
         _line(out, "nihai_loop_seconds", "son döngü turu süresi", "gauge", v,
-              labels=f'{{loop="{k}"}}')
+              labels=f'{{loop="{_etiket(k)}"}}')
+    for k, v in sorted((s.get("loop_max_seconds") or {}).items()):
+        _line(out, "nihai_loop_max_seconds", "süreç ömrünün en uzun döngü turu", "gauge", v,
+              labels=f'{{loop="{_etiket(k)}"}}')
+    for k, v in sorted((s.get("loop_gecikme") or {}).items()):
+        _line(out, "nihai_loop_gecikme_toplam", "eşiği aşan döngü turu sayısı (R11)", "counter", v,
+              labels=f'{{loop="{_etiket(k)}"}}')
+    for k, v in sorted((s.get("yutulan") or {}).items()):
+        _line(out, "nihai_yutulan_hata_toplam", "fail-soft yolda yutulan hata (süreç ömrü)", "counter", v,
+              labels=f'{{yer="{_etiket(k)}"}}')
     st = s["stream"]
     if st is not None:
         # Akış YOKSA bu satırlar hiç basılmaz: "0 bağlı" ile "akış sağlayıcısı yok"

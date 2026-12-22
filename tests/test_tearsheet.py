@@ -51,11 +51,13 @@ def test_nlv_yolu_gun_sonu_isaretleri_ve_prior_equity():
         ("2026-06-03 11:00", +200.0, 25250.0),
     ])
     r = ts.build_daily_returns(df)
-    assert len(r) == 2                                   # işlemsiz 2 Haziran seride YOK
-    assert list(r.index) == [pd.Timestamp("2026-06-01"), pd.Timestamp("2026-06-03")]
+    # Tur-128 (BULGU-128-71): işlemsiz İŞ GÜNÜ sıfır getiridir — seride OLMAZSA quantstats onu ardışık gün sanıp √252 ile
+    # oynaklığı şişiriyordu. 2 Haziran artık 0,0 olarak var.
+    assert list(r.index) == [pd.Timestamp("2026-06-01"), pd.Timestamp("2026-06-02"), pd.Timestamp("2026-06-03")]
     prior = 25100.0 - 100.0                              # marks[0] − pnl[0] = 25000
     assert r.iloc[0] == pytest.approx(25050.0 / prior - 1.0)
-    assert r.iloc[1] == pytest.approx(25250.0 / 25050.0 - 1.0)
+    assert r.iloc[1] == 0.0
+    assert r.iloc[2] == pytest.approx(25250.0 / 25050.0 - 1.0)
 
 
 def test_nlv_eksikse_tum_seri_cumsum_fallback():
@@ -68,6 +70,7 @@ def test_nlv_eksikse_tum_seri_cumsum_fallback():
     r = ts.build_daily_returns(df)
     base = ts.INITIAL_EQUITY
     marks = [base + 100.0, base + 60.0, base + 120.0]
+    r = r[r != 0.0] if (r == 0.0).sum() == 1 else r      # Tur-128: işlemsiz 3 Haziran sıfır getiri olarak serideydi
     assert len(r) == 3
     assert r.iloc[0] == pytest.approx(marks[0] / base - 1.0)
     assert r.iloc[1] == pytest.approx(marks[1] / marks[0] - 1.0)
@@ -83,8 +86,9 @@ def test_sirasiz_ve_bozuk_satirlar_temizlenir():
     # Kolon sırası _df ile aynı: exit_time, symbol, realized_pnl, nlv_after, exit_trigger
     df.loc[3] = ["2026-06-02 10:00", "TST", "sayı-değil", 25000.0, "stop"]  # pnl bozuk → elenir
     r = ts.build_daily_returns(df)
-    assert len(r) == 2                                   # yalnız 06-01 ve 06-05 kaldı
-    assert list(r.index) == [pd.Timestamp("2026-06-01"), pd.Timestamp("2026-06-05")]
+    # yalnız 06-01 ve 06-05 İŞLEMLERİ kaldı; aradaki iş günleri (Tur-128) sıfır getiri
+    assert list(r.index) == list(pd.bdate_range("2026-06-01", "2026-06-05"))
+    assert (r.iloc[1:4] == 0.0).all() and r.iloc[0] != 0.0 and r.iloc[4] != 0.0
 
 
 def test_bos_ve_eksik_dosya_bos_seri(tmp_path):

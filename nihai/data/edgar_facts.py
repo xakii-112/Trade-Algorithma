@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -110,7 +109,11 @@ CONCEPTS: dict[str, tuple[str, ...]] = {
         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
     ),
-    "faiz_gideri": ("InterestExpense", "InterestExpenseDebt", "InterestIncomeExpenseNet"),
+    "faiz_gideri": ("InterestExpense", "InterestExpenseDebt"),
+    # Tur-158 (BULGU-158-1): `InterestIncomeExpenseNet` NET faiz GELİRİDİR (pozitif = gelir, negatif = net gider);
+    # `faiz_gideri` zincirinin üçüncü halkasıyken gider gibi FVÖK'e EKLENİYORDU → işaret ters (ölçüldü: HOOD FVÖK
+    # 3.622 M$ ↔ doğrusu 594 M$; BKR 2.655 ↔ 3.099 M$). Bir zincirin halkaları aynı İŞARET anlamını taşımalıdır.
+    "net_faiz_geliri": ("InterestIncomeExpenseNet",),
     "arge": ("ResearchAndDevelopmentExpense",),
     "reklam": ("AdvertisingExpense", "AdvertisingAndPromotionExpense"),
     "sga": ("SellingGeneralAndAdministrativeExpense", "GeneralAndAdministrativeExpense"),
@@ -203,9 +206,14 @@ def facts(symbol: str, *, refresh: bool = False, max_age_days: int = MAX_AGE_DAY
     kullanmalıdır (BULGU-59-8: okuma yolu ağ çağrısı ödememeli). Önbellek yoksa
     boş çerçeve döner; "veri yok" ile "ölçmedim" ayrımı `attrs["kaynak"]`tadır.
     """
-    if not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]{0,14}", symbol):
+    if not isinstance(symbol, str):
         return _bos()
-    dest = CACHE_DIR / f"{symbol.upper()}.csv"
+    from nihai.data.yol_guvenligi import guvenli_sembol
+    try:
+        sym = guvenli_sembol(symbol)
+    except ValueError:
+        return _bos()
+    dest = CACHE_DIR / f"{sym}.csv"
     taze = False
     if dest.exists():
         yas = (pd.Timestamp.now("UTC").tz_localize(None)
@@ -232,7 +240,7 @@ def facts(symbol: str, *, refresh: bool = False, max_age_days: int = MAX_AGE_DAY
         return _oku(dest) if dest.exists() else _bos()
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(dest, d.to_csv(index=False))
+        atomic_write_text(dest, d.to_csv(index=False), newline="")
     except OSError as e:                                  # pragma: no cover - disk hatası
         logger.warning(f"[edgar] {symbol} önbelleğe yazılamadı: {e}")
     d.attrs["kaynak"] = "ag"
@@ -290,8 +298,13 @@ def median_snapshot(*, as_of: str | None = None) -> dict | None:
         for path in sorted(CACHE_DIR.glob("_medians_????-??-??.json"), reverse=True):
             if path.stem.removeprefix("_medians_") > cutoff:
                 continue
-            result = json.loads(path.read_text("utf-8"))
-            if isinstance(result, dict) and result.get("as_of", "9999") <= cutoff:
+            try:
+                result = json.loads(path.read_text("utf-8"))
+            except (OSError, ValueError, TypeError):
+                # Tur-161 (11O-10): bozuk tek dosya önceki geçerli medyan önbelleğine düşer
+                continue
+            as_of_val = result.get("as_of", "9999") if isinstance(result, dict) else None
+            if isinstance(as_of_val, str) and as_of_val <= cutoff:
                 return result
     except (OSError, ValueError, TypeError):
         pass
@@ -310,11 +323,18 @@ def _oku(dest: Path) -> pd.DataFrame:
 
 def bilinen(d: pd.DataFrame, *, as_of: str | pd.Timestamp | None = None) -> pd.DataFrame:
     """`as_of` gününde BİLİNEN satırlar (`filed <= as_of`). PIT kapısı burasıdır."""
-    if d.empty:
+    if not d.empty:
+        pass
+    else:
         return d
-    sinir = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.now("UTC").tz_localize(None)
+    sinir = (pd.Timestamp(as_of) if as_of is not None
+             else pd.Timestamp.now("America/New_York").tz_localize(None))
     if sinir.tzinfo is not None:
-        sinir = sinir.tz_localize(None)
+        # Tur-131 (BULGU-131-Y10, düzeltilmiş okuma): `filed` EDGAR'ın ET iş günüdür → tz-farkında sınır ET duvar
+        # saatine ÇEVRİLİR. ET girdisi aynen kalır (Gemini'nin önerdiği UTC'ye çevirme, 15 Kas 22:00 ET'de 16 Kas
+        # dosyalamasını "bilinen" sayıp İLERİ-BAKIŞ eklerdi); UTC girdisi (16 Kas 03:00Z = 15 Kas 22:00 ET) eskiden
+        # 16 Kas dosyalamasını içeri alıyordu, artık almaz.
+        sinir = sinir.tz_convert("America/New_York").tz_localize(None)
     return d[pd.DatetimeIndex(d["filed"]) <= sinir]
 
 
@@ -342,6 +362,9 @@ def annual_frame(symbol_or_facts: str | pd.DataFrame, *,
         out = pd.DataFrame()
         out.attrs["etiket"] = {}
         return out
+    # Tur-158: kanonik kalem damıtma anında etiketten yazılır; bir etiket kalem değiştirince (BULGU-158-1) ESKİ
+    # önbellek satırları eski kaleme akmasın diye kalem okuma anında GÜNCEL zincirden yeniden türetilir.
+    d = d.assign(kalem=d["etiket"].map(_ETIKET_TERS).fillna(d["kalem"]))
 
     kolonlar: dict[str, pd.Series] = {}
     etiketler: dict[str, dict[str, int]] = {}

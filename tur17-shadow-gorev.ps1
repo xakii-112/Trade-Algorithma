@@ -16,13 +16,13 @@ ONEMLI - BU SCRIPT'I YONETICI (Administrator) PowerShell'de CALISTIR:
   interactive-user hem OneDrive'a hem .venv'e sorunsuz erisir.
 
 Kullanim (Administrator PowerShell, repo kokunde):
-    .\tur17-shadow-gorev.ps1                          # ABD seansindan turetilen saat+sure, Pzt-Cum, saatte 1
+    .\tur17-shadow-gorev.ps1                          # yaz+kis seansini kapsayan saat+sure, Pzt-Cum, saatte 1
     .\tur17-shadow-gorev.ps1 -At "09:30" -DurationHours 7
     .\tur17-shadow-gorev.ps1 -Unregister              # gorevi kaldir
 #>
 param(
-    [string]$At = "",            # bos = ABD seansindan TURETILIR (Tur-58, Madde 43)
-    [double]$DurationHours = 0,  # 0 = seans uzunlugundan TURETILIR
+    [string]$At = "",            # bos = yaz+kis seansini kapsayan pencereden TURETILIR (Tur-58/109)
+    [double]$DurationHours = 0,  # 0 = ayni pencerenin uzunlugu
     [switch]$Unregister
 )
 $ErrorActionPreference = "Stop"
@@ -31,13 +31,27 @@ Set-Location -LiteralPath $PSScriptRoot
 $taskName = "NihaiAlgo-ShadowRunner-Hourly"
 
 if ($Unregister) {
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Host "GOREV KALDIRILDI: $taskName"
+    # Tur-134 (BULGU-134-Y32, Gemini 7. denetim): SilentlyContinue + kosulsuz "KALDIRILDI" basiliyordu; yetki hatasinda
+    # (0x80070005) gorev yerinde kalirken operator "kaldirildi" okuyordu (register-watchdog-system.ps1 BULGU 2026-07-26).
+    if (-not (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
+        Write-Host "GOREV ZATEN YOK: $taskName"
+        return
+    }
+    try {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+        Write-Host "GOREV KALDIRILDI: $taskName"
+    } catch {
+        Write-Host "GOREV KALDIRILAMADI: $taskName - $($_.Exception.Message)"
+        exit 1
+    }
     return
 }
 
-$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $python)) { throw "python.exe bulunamadi (venv kurulu mu?): $python" }
+# Tur-203: pythonw = konsol penceresi yok (pencere kapatilinca kosu yarida oluyordu); kayit defterlere yazilir.
+$python = Join-Path $PSScriptRoot ".venv\Scripts\pythonw.exe"
+if (-not (Test-Path $python)) { throw "pythonw.exe bulunamadi (venv kurulu mu?): $python" }
+# Tur-204: pythonw'nin standart ciktisi yoktur; pencere olcumu onunla hep bos donup kayit "olculemedi" diye duruyordu.
+$olcenPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -50,7 +64,7 @@ if (-not $isAdmin) {
 # main gorev icerigi: repo kokunde "python -m nihai.ai.shadow_runner --once" (sonsuz dongu
 # YOK - her tetikte YENI/temiz bir Python sureci; shadow_runner.py docstring'inin gerekcesi).
 $action = New-ScheduledTaskAction -Execute $python `
-    -Argument "-m nihai.ai.shadow_runner --once" `
+    -Argument "-m nihai.ai.shadow_runner --once --yalniz-seans" `
     -WorkingDirectory $PSScriptRoot
 
 # Gunluk tetik + saatlik tekrar (piyasa saatleri penceresi).
@@ -62,20 +76,23 @@ $action = New-ScheduledTaskAction -Execute $python `
 # kosuyordu. Ayrica ABD ve TR yaz saatine farkli tarihlerde gectigi icin sabit bir
 # saat yilda iki kez ayrica 1 saat kayar (raporun G maddesi).
 #
-# Cozum tahmin degil OLCUM: tetik saati ve pencere uzunlugu, borsanin O GUNKU
-# takviminden turetilir (`market_calendar.local_session_window`). Kullanici yine
-# -At/-DurationHours ile elle ezebilir.
-if (-not $At) {
-    $At = & $python -m nihai.data.market_calendar --at 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $At) {
-        throw "Seans penceresi olculemedi (bugun piyasa kapali olabilir). Hafta ici bir gunde calistir ya da -At ver."
+# Cozum tahmin degil OLCUM: tetik saati ve pencere uzunlugu borsanin takviminden
+# turetilir. Tur-109 (BULGU-109-2): yalniz BUGUNUN penceresi (eski `--at`/`--duration`) bir
+# sonraki DST gecisinde yine 1 saat kayiyordu (1 Kas 2026: ilk kosu acilistan once, son iki
+# seans saati pencere disinda). Artik yaz+kis pencerelerinin BIRLESIMI kurulur (TR: 16:30,
+# 7,5 sa) ve kosucu `--yalniz-seans` ile seans disi tetikte hicbir sey yazmadan cikar ->
+# DST gecisinde yeniden kayit GEREKMEZ. -At/-DurationHours ile elle ezilebilir.
+if (-not $At -or $DurationHours -le 0) {
+    $kap = & $olcenPython -m nihai.data.market_calendar --dst-kapsayan 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $kap) {
+        throw "Yaz+kis saatini kapsayan pencere olculemedi; -At ve -DurationHours ver."
     }
-    $At = $At.Trim()
-    Write-Host "Tetik saati ABD seansindan turetildi: $At (yerel)" -ForegroundColor Cyan
-}
-if ($DurationHours -le 0) {
-    $d = & $python -m nihai.data.market_calendar --duration 2>$null
-    $DurationHours = if ($LASTEXITCODE -eq 0 -and $d) { [double]$d.Trim() } else { 6.5 }
+    $parca = $kap.Trim().Split(" ")
+    if (-not $At) { $At = $parca[0] }
+    if ($DurationHours -le 0) {
+        $DurationHours = [double]::Parse($parca[1], [Globalization.CultureInfo]::InvariantCulture)
+    }
+    Write-Host "Tetik yaz+kis saatini kapsayan pencereden turetildi: $At, $DurationHours saat (yerel)" -ForegroundColor Cyan
 }
 # Tur-106 (BULGU-106-22): -Daily hafta sonu da kosuyordu; tur20'nin B-6 dersi (Cumartesi turlari kapali
 # piyasada ayni gunluk bari yeniden yazar) bu betige hic tasinmamisti -> Pzt-Cum.

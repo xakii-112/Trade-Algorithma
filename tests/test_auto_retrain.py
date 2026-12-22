@@ -99,3 +99,21 @@ def test_mixed_dates_are_all_sorted_in_time_order():
     assert tm._chrono_key(df.entry_time).notna().all()
     tr, te = tm.split_time(df, 2 / 3)
     assert tr.id.tolist() == [0, 1] and te.id.tolist() == [2]
+
+
+def test_buda_eski_veri_setlerini_siler_raporlari_ve_adaylari_korur(tmp_path, monkeypatch):
+    """2026-12-16: koşu başına ~7 MB `dataset.csv` OneDrive'da birikiyordu. Rapor sayısı `sinav_no`yu
+    (çoklu-test sayacı) belirlediği için klasör/rapor SİLİNMEZ; en yeni `keep` koşu ve aday modelli koşu kalır."""
+    monkeypatch.setattr(auto, "RUNS", tmp_path)
+    for i in range(6):
+        k = tmp_path / f"{i:064x}"
+        k.mkdir()
+        (k / "dataset.csv").write_text("x", encoding="utf-8")
+        aday = str(k / "meta_model.json") if i == 0 else None
+        (k / "report.json").write_text(json.dumps({"finished_at": f"2026-12-0{i + 1}T00:00:00+00:00",
+                                                   "candidate_path": aday}), encoding="utf-8")
+    silinen = auto.buda(keep=3)
+    assert sorted(silinen) == [f"{i:064x}" for i in (1, 2)]
+    kalan = {p.parent.name for p in tmp_path.glob("*/dataset.csv")}
+    assert kalan == {f"{i:064x}" for i in (0, 3, 4, 5)}
+    assert len(list(tmp_path.glob("*/report.json"))) == 6      # sinav_no sayacı geriye sarmaz

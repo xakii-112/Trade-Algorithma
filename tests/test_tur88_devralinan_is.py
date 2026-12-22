@@ -129,8 +129,10 @@ def test_deadman_gunluk_ogrenme_hafizasi_bayatsa_seans_kapaliyken_de_alarm(monke
     assert res["verdict"] == "BAYAT" and res["stale"] == ["ai_learning_state"]
     monkeypatch.setattr(DM, "_market_open", lambda: None)  # takvim okunamasa da günlük ölçüm geçerli
     assert DM.check(data_dir=tmp_path)["verdict"] == "BAYAT"
+    # Tur-112 (BULGU-112-1): gece görevi `project.stopped`'a bakmaz → proje kapalıyken de günlük bayatlık ALARMDIR
+    # (eskiden burada "PROJE_KAPALI" bekleniyordu; 2-5 Kas'taki 4 günlük gece görevi ölümü böyle sustu).
     monkeypatch.setattr(DM, "_proje_kapali", lambda log_dir=None: True)
-    assert DM.check(data_dir=tmp_path)["verdict"] == "PROJE_KAPALI"
+    assert DM.check(data_dir=tmp_path)["verdict"] == "BAYAT"
 
 
 def test_belge_sabit_tabana_kiyaslanmamis_kalibrasyon_kazanci_iddia_etmez():

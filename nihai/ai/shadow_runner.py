@@ -48,6 +48,7 @@ Kullanım:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -122,7 +123,10 @@ class _NullSignal:
     minimal duck-type yer-tutucu. Gerçek `strategy.Signal` üretmek (generate_signal
     çağırmak) bu koşucu için gereksiz ağırlık/karmaşıklık katar — koşucu SİNYAL üretmez,
     yalnız fiyat-türevli teknik özellikleri okur; rr_ratio/quality_score/confluence/
-    is_long bu bağlamda anlamsız olduğundan nötr değerde bırakılır."""
+    bu bağlamda anlamsız olduğundan nötr değerde bırakılır.
+
+    Tur-204 (BULGU-204-19): `action=None` nötr DEĞİLDİ — `is_long` 0, yani SHORT demektir; model "short kazanır mı"yı
+    yanıtlarken karar motoru onu yukarı yön olasılığı diye okuyordu. Sorulan yön LONG'dur: p = P(yukarı)."""
 
     reasons: list[str] = []
     rr_ratio: float = 0.0
@@ -210,7 +214,9 @@ def _cheap_features(df: pd.DataFrame) -> dict[str, float] | None:
         from nihai.signals import strategy as strategy_mod
         if not getattr(strategy_mod, "_VIX_LOADED", False):
             return None   # ağ tetiklemeyecek şekilde yalnız önbellek sıcakken kullan
-        return meta_features.extract_features(df, _NullSignal())
+        yer_tutucu = _NullSignal()
+        yer_tutucu.action = strategy_mod.SignalAction.LONG
+        return meta_features.extract_features(df, yer_tutucu)
     except Exception as e:  # noqa: BLE001 — özellik çıkarımı koşuyu asla düşürmemeli
         logger.debug(f"[ai.shadow_runner] ucuz özellik çıkarımı atlandı: {e}")
         return None
@@ -451,19 +457,22 @@ def repeat_report(days: int = 14) -> dict:
 
     Salt-okunur; hiçbir dosyaya yazmaz. `days<=0` → tüm geçmiş."""
     from nihai.ai import decision as _decision
+    from nihai.defter_arsivi import arsiv_aylari, satirlar
 
     path = _decision.DECISIONS_FILE
-    if not path.exists():
+    aylar = arsiv_aylari(path)
+    if not path.exists() and not aylar:
         return {"n": 0, "fazlalik": 0, "oran": None, "gun": days,
                 "not": f"karar günlüğü yok: {path.name}"}
+    esik_dt = (datetime.now(UTC) - timedelta(days=int(days))) if days > 0 else None
+    arsiv_oku = (days <= 0) or (bool(aylar) and esik_dt is not None and esik_dt.strftime("%Y-%m") <= max(aylar))
     try:
-        raw = path.read_text(encoding="utf-8").splitlines()
+        # Tur-200 (17O-2b): >60 günlük pencereler ve canlı dosyanın olmadığı arşiv-yalnız durum da okunur.
+        raw = list(satirlar(path, arsiv=arsiv_oku))
     except OSError as e:
         return {"n": 0, "fazlalik": 0, "oran": None, "gun": days, "not": f"okunamadı: {e}"}
 
-    esik = None
-    if days > 0:
-        esik = (datetime.now(UTC) - timedelta(days=int(days))).isoformat()
+    esik = esik_dt.isoformat() if esik_dt is not None else None
 
     gorulen: dict[tuple[str, str, float], int] = {}
     n = 0
@@ -476,8 +485,14 @@ def repeat_report(days: int = 14) -> dict:
             ts = str(row["ts"])
             if esik is not None and ts < esik:
                 continue
-            key = (ts[:10], str(row["symbol"]), round(float(row["posterior"]), 4))
-        except (ValueError, KeyError, TypeError):
+            post_raw = row["posterior"]
+            if isinstance(post_raw, bool):
+                continue
+            post_f = float(post_raw)
+            if not math.isfinite(post_f):
+                continue
+            key = (ts[:10], str(row["symbol"]), round(post_f, 4))
+        except (ValueError, KeyError, TypeError, OverflowError):
             continue   # bozuk satır sayıma girmez (savunmacı okuma — modül geneli desen)
         n += 1
         gorulen[key] = gorulen.get(key, 0) + 1
@@ -496,6 +511,11 @@ def repeat_report(days: int = 14) -> dict:
                           "büyük kısmı aynı girdiyi yeniden puanlıyor (tetik penceresi "
                           "piyasa seansıyla hizalı mı?).")
     return out
+
+
+def _seans_acik() -> bool:
+    from nihai.data.market_calendar import is_market_open
+    return is_market_open()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -522,6 +542,8 @@ def main(argv: list[str] | None = None) -> int:
                          "salt-okunur, tur çalıştırmaz)")
     ap.add_argument("--days", type=int, default=14, metavar="N",
                     help="--repeat-report penceresi (gün; 0 = tüm geçmiş)")
+    ap.add_argument("--yalniz-seans", action="store_true",
+                    help="ABD seansı kapalıysa hiçbir şey yazmadan çık (zamanlanmış görev geçer; Tur-109)")
     args = ap.parse_args(argv)
 
     if args.repeat_report:
@@ -530,6 +552,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.once:
         ap.print_help()
+        return 0
+
+    # Tur-109 (BULGU-109-2): görev tetiği yerel duvar saatidir ve ABD yaz saati TR'den farklı tarihte değişir →
+    # sabit tetik yılda iki kez seans dışına kayar (Tem-Eyl 163 koşunun 124'ü seans dışıydı; 1 Kas'tan beri ilk koşu
+    # açılıştan önce). Seans dışı tur bir önceki günün barlarını yeniden puanlar (B-6 tekrar oranı) → kapı burada.
+    if args.yalniz_seans and not _seans_acik():
+        print(json.dumps({"ts": datetime.now(UTC).isoformat(), "atlandi": "SEANS_KAPALI"}, ensure_ascii=False))
         return 0
 
     override = None

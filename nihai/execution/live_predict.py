@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import math
 import os
 import sys
 import time
@@ -76,10 +77,22 @@ def _row(symbol: str, provider, gate, interval: str) -> dict:
 _ORDER = {"LONG": 0, "SHORT": 1, "WAIT": 2, "NODATA": 3}
 
 
+def _pwin_sirasi(p: object) -> float:
+    """Sıralama anahtarı: sonlu pwin; None/NaN/inf en sona (−1). Tur-132 (BULGU-132-M15, Gemini 5. denetim): NaN pwin
+    Timsort'un zayıf-sıra aksiyomunu kırıp %20'lik sinyali %90'ın önüne ve "en güçlü" satırına çıkarıyordu."""
+    try:
+        v = float(p)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return -1.0
+    return v if math.isfinite(v) else -1.0
+
+
 def _print_table(rows: list[dict], interval: str, src: str) -> None:
     ts = datetime.now().strftime("%H:%M:%S")
-    rows = sorted(rows, key=lambda r: (_ORDER.get(r["action"], 9),
-                                       -(r["pwin"] if r["pwin"] is not None else -1)))
+    for r in rows:                                   # Tur-132 (M15): NaN pwin ölçülmemiştir → gösterimde "—"
+        if r.get("pwin") is not None and _pwin_sirasi(r["pwin"]) < 0:
+            r["pwin"] = None
+    rows = sorted(rows, key=lambda r: (_ORDER.get(r["action"], 9), -_pwin_sirasi(r["pwin"])))
     print(f"\n{'='*78}")
     print(f" CANLI ÖNGÖRÜ  {ts}  | interval={interval} | kaynak={src} | SİNYAL-ONLY (emir yok)")
     print(f"{'='*78}")
@@ -96,6 +109,15 @@ def _print_table(rows: list[dict], interval: str, src: str) -> None:
     print(f" {len(actionable)} aksiyon sinyali / {len(rows)} sembol"
           + (f"  → en güçlü: {actionable[0]['symbol']} "
              f"P(win)={actionable[0]['pwin']*100:.0f}%" if actionable and actionable[0]['pwin'] is not None else ""))
+
+
+def _guvenli_satir(symbol: str, provider, gate, interval: str) -> dict:
+    """Tur-132 (BULGU-132-M15): sembol başına try yoktu → tek semboldeki hata tüm sürekli monitörü düşürüyordu."""
+    try:
+        return _row(symbol, provider, gate, interval)
+    except Exception as e:  # noqa: BLE001 — monitör tek sembol yüzünden durmamalı
+        return {"symbol": symbol, "action": "NODATA", "price": 0.0, "stop": 0.0, "target": 0.0, "rr": 0.0,
+                "q": 0.0, "pwin": None, "why": f"hata: {type(e).__name__}: {e}"[:60]}
 
 
 def main():
@@ -118,7 +140,7 @@ def main():
 
     try:
         while True:
-            rows = [_row(s, provider, gate, args.interval) for s in symbols]
+            rows = [_guvenli_satir(s, provider, gate, args.interval) for s in symbols]
             _print_table(rows, args.interval, src)
             # Tur-44: açılış satırı "AKTİF (logistic)" der ama bu yalnız MODEL YÜKLENDİ
             # demektir. Kapı her soruda hata veriyorsa P(win) sütunu boş kalır ve

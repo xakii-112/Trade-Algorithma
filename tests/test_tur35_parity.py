@@ -93,7 +93,11 @@ def test_auc_np_bit_denk(n, kind):
 
     NaN dalı özellikle önemli: özgün döngü `sorted_p[j+1] == sorted_p[i]` diyordu ve
     NaN != NaN olduğu için her NaN KENDİ grubunu kuruyordu. Yeni gövde grup sınırını
-    komşu karşılaştırmasıyla bulur; aynı NaN semantiğini korumak zorundadır."""
+    komşu karşılaştırmasıyla bulur; aynı NaN semantiğini korumak zorundadır.
+
+    Tur-160: Tur-159 (10K-7) sonlu olmayan (y, p) çiftlerini sıralamadan DIŞLAR (NaN dev sıraya oturup AUC=1,0
+    uyduruyordu). Bit-denklik artık referansın AYNI maskeyle süzülmüş girdisine karşı ölçülür — vektörleştirmenin
+    birebirliği sınanmaya devam eder, eski NaN/inf semantiği (bilerek terk edilen) sınanmaz."""
     rs = np.random.RandomState(1000 + n + hash(kind) % 997)
     p = rs.rand(n)
     if kind == "cok_bagli":
@@ -107,7 +111,9 @@ def test_auc_np_bit_denk(n, kind):
     elif kind == "inf" and n >= 4:
         p[0], p[1] = np.inf, -np.inf
     y = (rs.rand(n) > 0.5).astype(float)
-    ref, new = _auc_ref(y, p), neural._auc_np(y, p)
+    ok = np.isfinite(y) & np.isfinite(p)
+    ref = _auc_ref(y[ok], p[ok]) if ok.sum() >= 2 else None
+    new = neural._auc_np(y, p)
     if ref is None or new is None:
         assert ref is None and new is None
         return
@@ -234,10 +240,12 @@ def _uo_ref(df, s=7, m=14, lng=28):
     prev_close = df["close"].shift()
     bp = df["close"] - pd.concat([df["low"], prev_close], axis=1).min(axis=1)
     tr = (pd.concat([df["high"], prev_close], axis=1).max(axis=1)
-          - pd.concat([df["low"], prev_close], axis=1).min(axis=1)).replace(0, np.nan)
-    a1 = bp.rolling(s).sum() / tr.rolling(s).sum()
-    a2 = bp.rolling(m).sum() / tr.rolling(m).sum()
-    a3 = bp.rolling(lng).sum() / tr.rolling(lng).sum()
+          - pd.concat([df["low"], prev_close], axis=1).min(axis=1))
+    # Tur-128 (BULGU-128-18): sıfır TR yalnız PENCERE TOPLAMI sıfırsa tanımsızdır (eskiden bar düzeyinde NaN'a çevrilip
+    # tek düz bar 28 barı siliyordu). Başvuru da yeni tanımla; fmax/fmin paritesi (bu testin amacı) aynen sınanır.
+    a1 = bp.rolling(s).sum() / tr.rolling(s).sum().replace(0, np.nan)
+    a2 = bp.rolling(m).sum() / tr.rolling(m).sum().replace(0, np.nan)
+    a3 = bp.rolling(lng).sum() / tr.rolling(lng).sum().replace(0, np.nan)
     return 100 * (4 * a1 + 2 * a2 + a3) / 7.0
 
 

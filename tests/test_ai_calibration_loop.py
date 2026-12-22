@@ -29,18 +29,24 @@ _BASE = datetime(2026, 1, 1, 0, 0, 0)
 def _tmp_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(calibration_loop, "PRED_LOG", tmp_path / "predictions_log.csv")
     monkeypatch.setattr(calibration_loop, "CALIBRATORS_FILE", tmp_path / "ai_calibrators.json")
+    monkeypatch.setenv("AI_LEARNING_SEANS", "0")          # sentetik defter ~1 yıla yayılır: seans penceresi ayrı sınanır
     return tmp_path
 
 
+# Tur-131 (BULGU-131-Y3): kapının taban t'si artık GÜN-kümelidir → satırlar 4 sa arayla ~170 güne yayılır
+# (eskiden 1 dk arayla tek güne sığıyordu; tek günlük OOS'tan anlamlılık iddia edilemez).
+_ADIM_DK = 240
+
+
 def _ts(i: int) -> str:
-    return (_BASE + timedelta(minutes=i)).isoformat()
+    return (_BASE + timedelta(minutes=_ADIM_DK * i)).isoformat()
 
 
 def _row(i: int, *, direction="LONG", pwin="", pwin_side="", fwd="",
          neural_pwin="", neural_pwin_side="", resolved_at="AUTO") -> dict:
     bar_ts = _ts(i)
     if resolved_at == "AUTO":
-        resolved_at = (_BASE + timedelta(minutes=i, hours=2)).isoformat()
+        resolved_at = (_BASE + timedelta(minutes=_ADIM_DK * i, hours=2)).isoformat()
     return {"logged_at": bar_ts, "symbol": "TST", "interval": "1h", "bar_ts": bar_ts,
             "direction": direction, "action": direction, "resolved_at": resolved_at,
             "pwin": pwin, "pwin_side": pwin_side, "fwd_ret_pct": fwd,

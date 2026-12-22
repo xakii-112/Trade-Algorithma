@@ -137,6 +137,12 @@ class SimulatedClock:
             def utcnow(cls):
                 return clock.now.astimezone(UTC).replace(tzinfo=None)
 
+            @classmethod
+            def today(cls):
+                # Tur-132 (BULGU-132-M17, Gemini 5. denetim): `now`/`utcnow` ezilip `today` atlanmıştı → `datetime.today()`
+                # simüle 2025 yerine GERÇEK duvar saatini sızdırıyordu. `datetime.today()` = yerel naive `now()`.
+                return clock.now.replace(tzinfo=None)
+
         with ExitStack() as stack:
             stack.enter_context(patch.object(market_calendar, "now_et", lambda: clock.now))
             for name in DATE_MODULES:
@@ -233,7 +239,9 @@ def load_history(symbols, start, end, intervals, *, fetch: bool = False) -> tupl
     result: dict = {}
     missing: list[dict] = []
     for symbol in sorted({_symbol(s) for s in symbols}):
-        for interval in dict.fromkeys(intervals):
+        # Tur-132 (BULGU-132-M17): gün-içi HTF barı yalnız (sembol, "1m") önceden yüklüyse RTH dakikalarından kurulur;
+        # `intervals=("1h", "1m")` sırasında 1h önce gelip uzatılmış seanslı HAM önbellek çekiliyordu → 1m hep önce.
+        for interval in sorted(dict.fromkeys(intervals), key=lambda iv: iv != "1m"):
             if interval not in DURATIONS:
                 raise ValueError(f"Desteklenmeyen aralık: {interval}")
             days = 550 if interval == "1d" else 60
@@ -443,7 +451,7 @@ def _run_local(provider, symbols, sessions, *, out: Path, scan_every: int, input
             portfolio.last_session_date = clock.now.date() - timedelta(days=1)
             portfolio.day_trades_window_start = clock.now.date()
             risk_mgr = live.RiskManager(portfolio)
-            pmgr = live.PositionManager(portfolio, live.SlippageModel())
+            pmgr = live.PositionManager(portfolio, live.SlippageModel(), record_logs=True)   # izole çıktı dizinine
             breaker = live.CircuitBreaker()
 
             def on_close(ce):

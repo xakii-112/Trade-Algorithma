@@ -1624,8 +1624,8 @@ DAHA DÜŞÜK olmasını bekler. Fark 3,7 bp ve yine gürültü mertebesinde.
 ### Tekrar üretmek için (§30)
 
 ```bash
-DOLT_CACHE_DIR='C:\Users\Kagan\dolt_cache' python -c "from nihai.data import dolt_options as D; D.bulk_csv('option_chain')"
-python -m research.edge_lab.build_optskew_dataset --chain-csv 'C:\Users\Kagan\dolt_cache\option_chain__master.csv' --kapi
+DOLT_CACHE_DIR='C:\Users\<kullanici>\dolt_cache' python -c "from nihai.data import dolt_options as D; D.bulk_csv('option_chain')"
+python -m research.edge_lab.build_optskew_dataset --chain-csv 'C:\Users\<kullanici>\dolt_cache\option_chain__master.csv' --kapi
 python -m research.edge_lab          # defter: 7 ayrık aile → sıradaki n_trials = 8×4 = 32
 ```
 

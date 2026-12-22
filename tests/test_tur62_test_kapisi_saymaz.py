@@ -185,7 +185,7 @@ def test_esik_ALTINDA_butce_dolunca_OPSIYON_girisi_de_REDDEDILIR(monkeypatch):
 
 
 def test_esik_USTUNDE_fren_ATILDIR_canli_hesap_BIT_DENK(monkeypatch):
-    """Canlı hesabın ölçülen NLV aralığı 294.296$–645.264$ (eşiğin 11,8 katı).
+    """Canlı hesabın ölçülen NLV aralığı [gizli]–[gizli] (eşiğin 11,8 katı).
 
     Bağlantı bu yüzden BİT-DENKtir: sayaç dolu olsa bile fren düşmez. Bu testin
     kırılması, canlı davranışın sessizce değiştiği anlamına gelir."""
@@ -234,7 +234,7 @@ def test_pdt_penceresi_kaynakta_TAKVIM_gunu_oldugunu_soyluyor():
     """Dürüstlük kapısı: kaynak, pencerenin NE saydığını doğru söylemelidir.
 
     Tur-62'de pencere `timedelta(days=...)` ile TAKVİM günü sayıyordu ve kapı bunun yazılı
-    olmasını istiyordu. Tur-90 (BULGU-90-4): hesap eşiğin altına indi (19,5 k$) ve ponytail
+    olmasını istiyordu. Tur-90 (BULGU-90-4): hesap eşiğin altına indi ([gizli]) ve ponytail
     notunun koşulu doldu → pencere artık YÜRÜYEN son N NYSE seansıdır (`pdt_sessions`). Kapının
     sözleşmesi aynı kaldı (kaynak davranışı söyler); söylenen şey değişti."""
     kaynak = _RISK_MGR.read_text(encoding="utf-8")

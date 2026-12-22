@@ -51,6 +51,7 @@ başına her sembol için değil. `AI_OBS_HMM_REFIT_BARS` (60) yeniden-fit sıkl
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -159,6 +160,13 @@ def _observatory(df, symbol: str) -> dict[str, Any]:
     return keep
 
 
+class _FiyatGorunumu:
+    """`_chase_drift_bps` için sinyalin fiyatını (yalnız okunur) değiştiren ince görünüm."""
+
+    def __init__(self, sig, price: float):
+        self.action, self.price = sig.action, price
+
+
 def _chase_drift_bps(sig, live_price: float | None) -> float | None:
     """Girişin sinyal fiyatından İŞLEM YÖNÜNDE sapması (bps). Ölçülemezse None.
 
@@ -172,7 +180,9 @@ def _chase_drift_bps(sig, live_price: float | None) -> float | None:
         px = float(live_price or 0.0)
     except (TypeError, ValueError):
         return None
-    if base <= 0 or px <= 0:
+    # Tur-132 (BULGU-132-M13, Gemini 5. denetim): `nan or 0.0` → nan ve NaN/inf `<= 0` kıyasını geçiyordu → nan, inf ve
+    # (sinyal fiyatı inf iken) sahte −10.000 bps drift. Sonlu olmayan fiyat ölçülemedi.
+    if not (math.isfinite(base) and math.isfinite(px)) or base <= 0 or px <= 0:
         return None
     sgn = 1.0 if sig.action == SignalAction.LONG else -1.0
     return round((px / base - 1.0) * 1e4 * sgn, 2)
@@ -232,7 +242,8 @@ def _enforce_hukmu(marks: dict[str, Any]) -> tuple[bool, float, list[str]]:
     raise AssertionError(f"terfi defteri PROMOTE taşıyor ama uygulaması yok: {PROMOTED}")
 
 
-def evaluate(symbol: str, df, sig, *, live_price: float | None = None) -> ShadowVerdict | None:
+def evaluate(symbol: str, df, sig, *, live_price: float | None = None,
+             signal_price: float | None = None) -> ShadowVerdict | None:
     """Aday sinyal için gölge ölçüleri üret (+ terfi etmişse hüküm). Kip `off` → None.
 
     YALNIZ yeni GİRİŞ adaylarında çalışır: LONG/SHORT dışı sinyalde None döner
@@ -248,7 +259,9 @@ def evaluate(symbol: str, df, sig, *, live_price: float | None = None) -> Shadow
     marks: dict[str, Any] = {}
     try:
         marks.update(_observatory(df, symbol))
-        drift = _chase_drift_bps(sig, live_price)
+        # Tur-128 (BULGU-128-63, Gemini 3. tur): sapma ÇAPADAN ÖNCEKİ sinyal fiyatına göre ölçülür. `main` köprüyü
+        # çapalanmış sinyalle çağırıyordu (sig.price = canlı fiyat) → canlıdaki her adayda drift tam 0,0 (ölçü ölüydü).
+        drift = _chase_drift_bps(sig if signal_price is None else _FiyatGorunumu(sig, signal_price), live_price)
         if drift is not None:
             marks["chase_drift_bps"] = drift
         marks.update(_neural_pwin(df, sig, symbol))

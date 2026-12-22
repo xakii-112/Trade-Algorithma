@@ -12,6 +12,7 @@ PDF Referansları:
 from __future__ import annotations
 
 import importlib.util
+import math
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal
@@ -125,10 +126,20 @@ def _greeks_without_vollib(
     g = bs_greeks(S, K, T, r, sigma, option_type)
     if g is None:
         return None
-    return GreekSet(delta=g["delta"], gamma=g["gamma"],
-                    theta=g["theta"] / 365.0,     # yıllık → günlük (vollib sözleşmesi)
-                    vega=g["vega"] / 100.0,       # 1,0 vol birimi → %1 (vollib sözleşmesi)
-                    iv=float(sigma))
+    return _sonlu_greek(GreekSet(delta=g["delta"], gamma=g["gamma"],
+                                 theta=g["theta"] / 365.0,     # yıllık → günlük (vollib sözleşmesi)
+                                 vega=g["vega"] / 100.0,       # 1,0 vol birimi → %1 (vollib sözleşmesi)
+                                 iv=float(sigma)))
+
+
+def _sonlu_greek(g: GreekSet) -> GreekSet | None:
+    """Tur-131 (BULGU-131-4): sonlu olmayan tek bir Greek → None. NaN theta/vega Madde 27 portföy toplamını
+    NaN'a çevirip `within_caps`'ı sessizce geçiriyordu; ölçülemeyen Greek uydurulmaz, kontrat seçilmez."""
+    try:
+        degerler = [float(x) for x in (g.delta, g.gamma, g.theta, g.vega, g.iv)]
+    except (TypeError, ValueError):
+        return None
+    return g if all(math.isfinite(x) for x in degerler) else None
 
 
 def compute_greeks(
@@ -139,7 +150,17 @@ def compute_greeks(
     Black-Scholes Greekler. T = yıl cinsinden vadeye kalan süre.
     market_price verilirse implied vol çözülür; aksi halde sigma gerekir.
     """
+    # Tur-131 (BULGU-131-4, Gemini 4. denetim): `inf` S/K/T/r eskiden geçiyordu → vollib theta/vega NaN dönüyordu.
+    try:
+        if not all(math.isfinite(float(v)) for v in (S, K, T, r)):
+            return None
+    except (TypeError, ValueError):
+        return None
     if T <= 0 or S <= 0 or K <= 0:
+        return None
+    if sigma is not None and not (math.isfinite(sigma) and sigma > 0):
+        # Tur-128 (BULGU-128-24): negatif/sıfır/NaN σ fiziksel değildir; vollib dalı onu çözüp NEGATİF gamma ve
+        # pozitif theta döndürüyordu (Madde 27 portföy Greek toplamına girer). Ölçülemeyen → None (uydurma yok).
         return None
 
     fns = _vollib_fns()
@@ -158,7 +179,7 @@ def compute_greeks(
         g = gamma(option_type, S, K, T, r, sigma)
         th = theta(option_type, S, K, T, r, sigma)  # vollib günlük döner
         v = vega(option_type, S, K, T, r, sigma)
-        return GreekSet(delta=d, gamma=g, theta=th, vega=v, iv=sigma)
+        return _sonlu_greek(GreekSet(delta=d, gamma=g, theta=th, vega=v, iv=sigma))
     except Exception as e:
         logger.debug(f"[greeks] çözümlenemedi: {e}")
         return None
@@ -169,7 +190,11 @@ def compute_greeks(
 # ---------------------------------------------------------------------------
 def iv_rank(current_iv: float, iv_history: pd.Series) -> float:
     """IVR = (current - min) / (max - min) * 100. iv_history son 52 haftalık ATM IV."""
-    if iv_history.empty:
+    # Tur-128 (BULGU-128-24): tümü NaN geçmişte `hi - lo < 1e-9` NaN için False → NaN dönüyordu. Ölçülemeyen
+    # sıra nötr 50 (mevcut "geçmiş yok" sözleşmesiyle aynı).
+    iv_history = pd.to_numeric(iv_history, errors="coerce")
+    iv_history = iv_history[np.isfinite(iv_history.to_numpy(dtype=float))]
+    if iv_history.empty or current_iv is None or not math.isfinite(float(current_iv)):
         return 50.0
     lo, hi = iv_history.min(), iv_history.max()
     if hi - lo < 1e-9:
@@ -178,32 +203,136 @@ def iv_rank(current_iv: float, iv_history: pd.Series) -> float:
 
 
 def estimate_atm_iv(calls_df: pd.DataFrame, underlying: float, dte: int,
-                    r: float = 0.05) -> float | None:
+                    r: float | None = None) -> float | None:
     """
     Madde 16 — Zincirden ATM'ye en yakın call ile implied vol tahmini.
 
     Canlı sinyal yolunda IV Rank beslemek için kullanılır (önceden iv_rank
     yalnızca opsiyon seçim yolunda hesaplanıyordu; hisse sinyaline None gidiyordu).
     """
-    if calls_df is None or calls_df.empty or underlying <= 0 or dte <= 0:
+    if isinstance(underlying, bool) or isinstance(dte, bool):
         return None
+    try:
+        und = float(underlying)
+        dte_f = float(dte)
+    except (TypeError, ValueError):
+        return None
+    if calls_df is None or calls_df.empty or not (math.isfinite(und) and und > 0) or not (math.isfinite(dte_f) and dte_f > 0):
+        return None
+    if r is None:
+        # Tur-136 (BULGU-136-O8): faiz 0,05 olarak İKİNCİ kez sabitlenmişti; tek kaynak `CONFIG.backtest.risk_free_rate`
+        # (bugün aynı değer → bit-denk). Temettü verimi (q) ve Amerikan erken kullanım primi HÂLÂ modellenmez: temettü
+        # ödeyen dayanakta call'dan çıkarılan IV aşağı yanlıdır (rapor §5).
+        from nihai.config import CONFIG
+        r = CONFIG.backtest.risk_free_rate
     df = calls_df.copy()
     if "strike" not in df.columns:
         return None
-    df["atm_dist"] = (df["strike"].astype(float) - underlying).abs()
+    df["_strike_num"] = pd.to_numeric(df["strike"], errors="coerce")
+    df = df[np.isfinite(df["_strike_num"].to_numpy(dtype=float)) & (df["_strike_num"] > 0)]
+    if df.empty:
+        return None
+    df["atm_dist"] = (df["_strike_num"] - und).abs()
     df = df.sort_values("atm_dist")
-    T = dte / 365.0
+    T = dte_f / 365.0
     for _, row in df.head(5).iterrows():
-        bid = float(row.get("bid") or 0)
-        ask = float(row.get("ask") or 0)
-        mid = (bid + ask) / 2 if (bid > 0 and ask > 0) else float(row.get("lastPrice") or 0)
-        if mid <= 0:
+        try:
+            bid = float(row.get("bid") if row.get("bid") is not None else 0.0)
+        except (TypeError, ValueError):
+            bid = 0.0
+        try:
+            ask = float(row.get("ask") if row.get("ask") is not None else 0.0)
+        except (TypeError, ValueError):
+            ask = 0.0
+        try:
+            last_p = float(row.get("lastPrice") if row.get("lastPrice") is not None else 0.0)
+        except (TypeError, ValueError):
+            last_p = 0.0
+        bid = bid if math.isfinite(bid) else 0.0
+        ask = ask if math.isfinite(ask) else 0.0
+        last_p = last_p if math.isfinite(last_p) else 0.0
+        mid = (bid + ask) / 2 if (bid > 0 and ask >= bid) else (last_p if last_p > 0 else 0.0)
+        if not (math.isfinite(mid) and mid > 0):
             continue
-        g = compute_greeks(option_type="c", S=underlying, K=float(row["strike"]),
+        g = compute_greeks(option_type="c", S=und, K=float(row["_strike_num"]),
                            T=T, r=r, market_price=mid)
         if g and 0 < g.iv < 5.0:
             return g.iv
     return None
+
+
+def _iki_tarafli_mid(df: pd.DataFrame | None) -> pd.Series:
+    """strike → iki taraflı kotasyon ortası (bid > 0, ask ≥ bid, sonlu). Yinelenen strike'ın ortalaması."""
+    if df is None or df.empty or not {"strike", "bid", "ask"} <= set(df.columns):
+        return pd.Series(dtype=float)
+    d = df[["strike", "bid", "ask"]].apply(pd.to_numeric, errors="coerce")
+    d = d[np.isfinite(d.to_numpy(dtype=float)).all(axis=1)]
+    d = d[(d["bid"] > 0) & (d["ask"] >= d["bid"]) & (d["strike"] > 0)]
+    if d.empty:
+        return pd.Series(dtype=float)
+    return ((d["bid"] + d["ask"]) / 2).groupby(d["strike"]).mean()
+
+
+def estimate_atm_iv_forward(calls_df: pd.DataFrame | None, puts_df: pd.DataFrame | None, underlying: float, dte: int,
+                            r: float | None = None) -> float | None:
+    """Madde 16 — parite-forward ATM IV (Tur-176, BULGU-176-1; şimdilik GÖLGE: karar loguna `ATM_IV_F` olarak yazılır).
+
+    `estimate_atm_iv` spot'a en yakın TEK call'dan Avrupa BS + q = 0 ile IV çıkarır. Üç sistematik kusur (sentetik zincirde
+    referansa karşı ölçüldü, `tests/test_tur176_*`): (1) temettü ödeyen dayanakta q = 0 call IV'sini AŞAĞI çeker; (2) spot iki
+    strike'ın ortasını geçince seçilen strike değişir ve IV gülümsemenin eğimi kadar SIÇRAR; (3) tek kotasyonun gürültüsü
+    doğrudan IV'ye geçer, iki taraflı kotasyon yoksa bayat `lastPrice` kullanılır. Canlı karar logunda ardışık 15 dk gözlem
+    arası |Δlog IV| ortancası 0,0328 — Dolt serisinin bir İŞ GÜNLÜK değişimiyle (0,0311) aynı.
+
+    Burada: aynı vadeden call + put; spot'a en yakın 3 strike'ta parite forward'ı F = K + e^{rT}(C − P) (ortanca) — temettü
+    F'nin içindedir, q varsayılmaz; F'yi çevreleyen iki strike'ta call ve put IV'leri Black-76 ile (BS, s = F·e^{−rT}) çözülüp
+    ortalanır ve F'ye doğrusal ara değerlenir. Yalnız iki taraflı kotasyon; çözülemezse None (lastPrice'a DÜŞÜLMEZ)."""
+    if isinstance(underlying, bool) or isinstance(dte, bool) or dte is None:
+        return None
+    try:
+        und = float(underlying)
+        dte_f = float(dte)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(und) and und > 0) or not (math.isfinite(dte_f) and dte_f > 0):
+        return None
+    if r is None:
+        from nihai.config import CONFIG
+        r = CONFIG.backtest.risk_free_rate
+    if isinstance(r, bool):
+        return None
+    try:
+        r = float(r)
+    except (TypeError, ValueError):
+        return None
+    T = dte_f / 365.0
+    if not math.isfinite(r) or abs(r * T) >= 500.0:
+        return None
+    from nihai.ai.options_math import implied_vol
+    c, p = _iki_tarafli_mid(calls_df), _iki_tarafli_mid(puts_df)
+    ortak = sorted(set(c.index) & set(p.index))
+    if not ortak:
+        return None
+    disk = math.exp(r * T)
+    yakin = sorted(ortak, key=lambda k: abs(k - und))[:3]
+    F = float(np.median([k + disk * (c[k] - p[k]) for k in yakin]))
+    if not (math.isfinite(F) and F > 0):
+        return None
+    s_fwd = F / disk
+
+    def _iv(k: float) -> float | None:
+        vs = [implied_vol(float(c[k]), s_fwd, float(k), T, r, "c"), implied_vol(float(p[k]), s_fwd, float(k), T, r, "p")]
+        ok = [float(v) for v in vs if v is not None and 0 < v < 5.0]
+        return float(np.mean(ok)) if ok else None
+
+    alt = [k for k in ortak if k <= F]
+    ust = [k for k in ortak if k > F]
+    k_lo, k_hi = (max(alt) if alt else None), (min(ust) if ust else None)
+    iv_lo = _iv(k_lo) if k_lo is not None else None
+    iv_hi = _iv(k_hi) if k_hi is not None else None
+    if iv_lo is not None and iv_hi is not None and k_lo is not None and k_hi is not None and k_hi > k_lo:
+        w = (F - k_lo) / (k_hi - k_lo)
+        return iv_lo + w * (iv_hi - iv_lo)
+    return iv_lo if iv_lo is not None else iv_hi
 
 
 # ---------------------------------------------------------------------------
@@ -228,20 +357,30 @@ def filter_liquid_chain(
         return ChainHealthResult(chain, 0, {})
 
     df = chain.copy()
-    df["mid"] = (df["bid"] + df["ask"]) / 2
-    df["spread"] = (df["ask"] - df["bid"]).clip(lower=0)
+    # Tur-161 (11O-9): metin/bozuk bid/ask aritmetik öncesi sayısala çevrilir
+    bid_f = pd.to_numeric(df["bid"], errors="coerce")
+    ask_f = pd.to_numeric(df["ask"], errors="coerce")
+    oi_f = pd.to_numeric(df["openInterest"], errors="coerce").fillna(0)
+    vol_f = pd.to_numeric(df["volume"], errors="coerce").fillna(0)
+    df["mid"] = (bid_f + ask_f) / 2
+    # Tur-127 (BULGU-127-5): `.clip(lower=0)` ask=0 ya da ask<bid (çapraz/bozuk) kotasyonu %0 spread'e
+    # çeviriyordu → en LİKİT kontrat diye 1. sıraya oturuyordu (bid=5, ask=0 → mid 2,5, spread %0).
+    # Bozuk kotasyon gizlenmez, ayrı sebeple elenir; geçerli satırlarda spread zaten ≥ 0.
+    mask_quote = (np.isfinite(bid_f) & np.isfinite(ask_f) & (ask_f > 0) & (ask_f >= bid_f)).astype(bool)
+    df["spread"] = (ask_f - bid_f).clip(lower=0)
     df["spread_pct"] = np.where(df["mid"] > 0, df["spread"] / df["mid"], np.inf)
 
     reasons: dict[str, int] = {}
-    mask_oi = df["openInterest"].fillna(0) >= min_oi
-    mask_vol = df["volume"].fillna(0) >= min_volume
-    mask_spread = df["spread_pct"] <= max_spread_pct
-    mask_pos = df["bid"] > 0
+    mask_oi = oi_f >= min_oi
+    mask_vol = vol_f >= min_volume
+    mask_spread = (df["spread_pct"] <= max_spread_pct) & mask_quote
+    mask_pos = bid_f > 0
 
     reasons["LOW_OI"] = int((~mask_oi).sum())
     reasons["LOW_VOL"] = int((~mask_vol).sum())
     reasons["WIDE_SPREAD"] = int((~mask_spread).sum())
     reasons["NO_BID"] = int((~mask_pos).sum())
+    reasons["INVALID_QUOTE"] = int((~mask_quote).sum())
 
     keep = mask_oi & mask_vol & mask_spread & mask_pos
     return ChainHealthResult(df[keep], int((~keep).sum()), reasons)
@@ -250,8 +389,14 @@ def filter_liquid_chain(
 # ---------------------------------------------------------------------------
 # Vade / DTE / Pin riski — Madde 28
 # ---------------------------------------------------------------------------
-def days_to_expiry(expiry: str) -> int:
-    return (datetime.strptime(expiry, "%Y-%m-%d").date() - date.today()).days
+def days_to_expiry(expiry: str, *, as_of: date | None = None) -> int:
+    """Vadeye kalan TAKVİM günü. `as_of` karar anının tarihidir (replay/backtest barı); verilmezse BUGÜNÜN
+    **ET** tarihi. Tur-127 (BULGU-127-3): eskiden `date.today()` = makinenin yerel (TR) tarihi — ABD
+    seansının son 7 saatinde bir gün ileri, ve tarihsel barda bugünün tarihi (vadesi 'geçmiş' sayılırdı)."""
+    if as_of is None:
+        from nihai.data.market_calendar import now_et_naive
+        as_of = now_et_naive().date()
+    return (datetime.strptime(expiry, "%Y-%m-%d").date() - as_of).days
 
 
 def is_pin_risk(strike: float, underlying: float, dte: int) -> bool:
@@ -319,8 +464,14 @@ def early_exercise_risk(
     if days_to_ex_div is None:
         out["reason"] = "EX_DIV_DATE_UNKNOWN"
         return out
-    if not (0 <= days_to_ex_div <= window_days):
+    if not (1 <= days_to_ex_div <= window_days):
+        # Tur-128 (BULGU-128-25): ex-günün KENDİSİ (0) pencere dışıdır — o gün hisse temettü kadar düşük açılmıştır,
+        # kullanım temettüyü artık yakalamaz, yalnız zaman değerini yok eder.
         out["reason"] = f"EX_DIV_IN_{days_to_ex_div}_DAYS"
+        return out
+    if not (math.isfinite(underlying) and math.isfinite(strike)):
+        out["measured"] = False                    # Tur-202 (BULGU-202-10): NaN dayanak "temettüyü karşılıyor" okunuyordu
+        out["reason"] = "UNDERLYING_UNMEASURED"
         return out
     if underlying <= 0 or strike <= 0 or underlying <= strike:
         out["reason"] = "OTM_NO_EARLY_EXERCISE"     # ITM olmayan call kullanılmaz
@@ -330,7 +481,16 @@ def early_exercise_risk(
     if option_mid is not None and option_mid > 0:
         out["extrinsic"] = max(option_mid - intrinsic, 0.0)
     if out["measured"] and out["extrinsic"] is not None:
-        out["risk"] = out["extrinsic"] < float(dividend or 0.0)
+        # Tur-128 (BULGU-128-25, Gemini 3. tur): ex-günden önceki piyasa ortası temettü düşüşünü ZATEN fiyatlar:
+        # mid = max(S−K, C_tut), C_tut ≈ P + (S−D) − K·e^(−rT). Dolayısıyla `mid − (S−K)` = [P + K(1−e^(−rT))] − D;
+        # bunu D ile kıyaslamak D'yi İKİNCİ kez düşmekti (gerçek test P + faiz < 2D oluyordu) ve tutmanın daha
+        # değerli olduğu kontratı (S=105, K=100, D=2, mid 5,50 > kullanım 5,00) işaretliyordu. Doğru eşik: tutmanın
+        # (sonrası) zaman değeri D'yi karşılamıyor ⟺ mid ≈ içsel. Kotasyon gürültüsü için tolerans: max(1¢, D'nin %5'i).
+        # Tolerans SABİT bir tik (1¢): D ile ölçeklenen tolerans büyük temettüde, tutmanın açıkça daha değerli olduğu
+        # kontratı işaretliyordu (D = 5 → 0,25; Gemini ikinci inceleme). Ekstrinsik 0 iken tutma değeri yalnız üst sınırdır.
+        tol = 0.01
+        out["tutma_zaman_degeri"] = (out["extrinsic"] + float(dividend or 0.0)) if out["extrinsic"] > 0 else None
+        out["risk"] = out["extrinsic"] <= tol
         out["reason"] = ("EXDIV_EXTRINSIC_BELOW_DIV" if out["risk"]
                          else "EXDIV_EXTRINSIC_COVERS_DIV")
         return out
@@ -365,6 +525,13 @@ class PortfolioGreeks:
 
     def within_caps(self, caps) -> tuple[bool, list[str]]:
         breaches = []
+        # Tur-131 (BULGU-131-4): NaN toplam her karşılaştırmada False döner → 4 tavanı da aşan portföy
+        # `(True, [])` alıyordu. Ölçülemeyen toplam bir İHLALDİR (kapı kapalı yönde başarısız olur).
+        for ad in ("delta", "gamma", "theta", "vega"):
+            if not math.isfinite(getattr(self, ad)):
+                breaches.append(f"NET_{ad.upper()}_OLCULEMEDI")
+        if breaches:
+            return (False, breaches)
         if abs(self.delta) > caps.max_net_delta:
             breaches.append(f"NET_DELTA {self.delta:.0f} > {caps.max_net_delta}")
         if self.theta < caps.max_net_theta:

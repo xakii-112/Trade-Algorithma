@@ -38,9 +38,10 @@ def _year_windows(df, warmup_bars: int = 60):
     işlemde öldü) → örnekleme kayıp-rejimi-sansürlü olur. Her yıl taze kasa = her yıl
     örneklenir; pencere içi risk gerçekçiliği korunur. Yield: (yıl, sub_df)."""
     years = sorted(df.index.year.unique())
+    tz = getattr(df.index, "tz", None)
     for y in years:
-        end_i = df.index.searchsorted(pd.Timestamp(f"{y + 1}-01-01"))
-        start_i = df.index.searchsorted(pd.Timestamp(f"{y}-01-01"))
+        end_i = df.index.searchsorted(pd.Timestamp(f"{y + 1}-01-01", tz=tz))
+        start_i = df.index.searchsorted(pd.Timestamp(f"{y}-01-01", tz=tz))
         sub = df.iloc[max(start_i - warmup_bars, 0):end_i]
         if len(sub) >= 80:
             yield y, sub

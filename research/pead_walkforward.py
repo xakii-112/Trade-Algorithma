@@ -91,7 +91,8 @@ def main():
             print(f"  {'':>8} {'':>9} {'':>7} {'':>8}   rm→ {rm_line}")
         print(f"\n  ÖZET {model_kind.upper()}: kapı genelde kazandığı yıl {wins}/{n_eval} | "
               f"removed-since'te kazandığı yıl {rm_wins}/{n_eval}")
-        durable = n_eval > 0 and wins >= n_eval - 1 and rm_wins >= n_eval - 1
+        durable = (n_eval >= 1 and wins >= max(1, n_eval - 1)
+                   and rm_wins >= max(1, n_eval - 1))
         print(f"  → {'DAYANIKLI (çoğu yıl + removed-since)' if durable else 'kenar YOK / dayanıklı değil (yıllar arası tutarsız)'}\n")
 
 

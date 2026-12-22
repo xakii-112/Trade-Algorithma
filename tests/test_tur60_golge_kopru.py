@@ -200,8 +200,13 @@ def test_kopru_determinist_guardlardan_SONRA():
     """AI köprüsüyle aynı duruş: gölge, kuralların YERİNE değil ARDINA konur.
 
     Çapa (`reanchor_to_live`) ve kill-switch/seans guard'ları köprüden ÖNCE olmalı;
-    sinyal-only uyarı (`notify_signal`) köprüden SONRA — veto uyarıyı da susturabilsin."""
-    src = _scan_kaynagi()
+    sinyal-only uyarı (`notify_signal`) köprüden SONRA — veto uyarıyı da susturabilsin.
+    Tur-198 (K3): sıra `scan_symbol`ın KENDİ kaynağında ölçülür (dosyada önce tanımlanan yardımcılar — ör. opsiyon bacağının
+    `notify_signal`ı — dosya geneli `index`i yanıltıyordu)."""
+    import inspect
+
+    import nihai.execution.main as M
+    src = inspect.getsource(M.scan_symbol)
     i_capa = src.index("reanchor_to_live(")
     i_kopru = src.index("shadow_bridge.evaluate(")
     i_uyari = src.index("telegram_bot.notify_signal(")
@@ -210,7 +215,11 @@ def test_kopru_determinist_guardlardan_SONRA():
 
 def test_carpan_boyutlamaya_giriyor():
     """`size_mult` okunmadan taşınırsa terfi eden ilk kural sessizce etkisiz kalırdı."""
-    assert "conf_mult *= sh_v.size_mult" in _scan_kaynagi()
+    import inspect
+
+    import nihai.execution.main as M
+    assert "conf_mult *= sh_v.size_mult" in inspect.getsource(M._boyut_carpani)                 # Tur-198 K3
+    assert "_boyut_carpani(symbol, sig, df_htf, ai_adv, sh_v)" in inspect.getsource(M.scan_symbol)
 
 
 def test_olculer_metadataya_ve_gerekceye_dusuyor():

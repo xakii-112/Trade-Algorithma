@@ -129,6 +129,7 @@ def evaluate(model, tr: pd.DataFrame, te: pd.DataFrame, *, features: list[str],
     Xtr, ytr = tr[features].to_numpy(float), tr["label"].to_numpy(float)
     Xte, yte = te[features].to_numpy(float), te["label"].to_numpy(float)
     pnlte = te["pnl"].to_numpy(float)
+    pnltr = tr["pnl"].to_numpy(float)
     ptr, pte = model.predict_proba(Xtr), model.predict_proba(Xte)
 
     print(f"\n{'='*72}\n  MODEL={model.kind.upper()}  BÖLME={label}  "
@@ -138,8 +139,17 @@ def evaluate(model, tr: pd.DataFrame, te: pd.DataFrame, *, features: list[str],
     base_pf, base_e, base_wr = _pf_exp(pnlte)
     print(f"  {'eşik':>6} {'al':>6} {'%al':>5} {'WR%':>6} {'PF':>7} {'E':>10}")
     print(f"  {'BASE':>6} {len(pnlte):>6} {'100':>5} {base_wr:>6.1f} {base_pf:>7.2f} {base_e:>10.1f}")
-    best = None
+    # Tur-134 (BULGU-134-Y3, Gemini 6. denetim): "en iyi" eşik TEST kümesinde (5 işlemle) seçiliyor ve survivorship
+    # kapısı o sızıntılı eşikle değerlendiriliyordu (`train_meta` KALEM 1 bu sızıntıyı aylar önce kapatmıştı). Eşik
+    # TRAIN'de seçilir; test tablosu yalnız RAPORDUR (seçim yapmaz).
+    base_tr_pf, base_tr_e, _ = _pf_exp(pnltr)
+    best_tr: tuple[float, float, float, float, int] | None = None
     for t in (0.45, 0.50, 0.55, 0.60):
+        kept_tr = pnltr[ptr >= t]
+        if len(kept_tr) >= 5:
+            pf_tr, e_tr, wr_tr = _pf_exp(kept_tr)
+            if e_tr > base_tr_e and pf_tr > 1.0 and (best_tr is None or e_tr > best_tr[2]):
+                best_tr = (t, pf_tr, e_tr, wr_tr, len(kept_tr))
         kept = pnlte[pte >= t]
         if len(kept) < 5:
             continue
@@ -147,11 +157,20 @@ def evaluate(model, tr: pd.DataFrame, te: pd.DataFrame, *, features: list[str],
         flag = "  ←" if (e > base_e and pf > base_pf and pf > 1.0) else ""
         print(f"  {t:>6.2f} {len(kept):>6} {100*len(kept)/len(pnlte):>4.0f}% "
               f"{wr:>6.1f} {pf:>7.2f} {e:>10.1f}{flag}")
-        if e > base_e and pf > 1.0 and (best is None or e > best[2]):
-            best = (t, pf, e, wr, len(kept))
 
+    # Tur-135 (BULGU-135-8K6, Gemini 8. denetim): Y3 eşiği TRAIN'de seçerken `best_gate`e TRAIN'in PF/E/WR'sini yazdı;
+    # ÖZET tablosu bunu OOS-AUC'nin yanına basıyordu (OOS AUC 0,004 olan ters modelde "PF ∞, WR %100"; aynı eşikte
+    # gerçek OOS PF 0,13, WR %6). Eşik TRAIN'de seçilir, raporlanan metrik o eşiğin TEST (OOS) metriğidir.
+    best: tuple[float, float | None, float | None, float | None, int] | None = None
+    if best_tr is not None:
+        kept_oos = pnlte[pte >= best_tr[0]]
+        if len(kept_oos) >= 5:
+            pf_o, e_o, wr_o = _pf_exp(kept_oos)
+            best = (best_tr[0], pf_o, e_o, wr_o, len(kept_oos))
+        else:
+            best = (best_tr[0], None, None, None, len(kept_oos))
     # --- SURVIVORSHIP BÖLMESİ (§13.5 kapısı) ---
-    use_thr = best[0] if best else thr
+    use_thr = best[0] if best else thr        # TRAIN'de seçilen eşik (yoksa varsayılan)
     rm = te["removed_since"].to_numpy(int) if "removed_since" in te.columns else np.zeros(len(te), int)
     print(f"  --- survivorship (kapı eşik {use_thr:.2f}) ---")
     print(f"    removed-since : {_subset_gate(pnlte[rm == 1], pte[rm == 1], use_thr)}")
@@ -166,7 +185,7 @@ def evaluate(model, tr: pd.DataFrame, te: pd.DataFrame, *, features: list[str],
             _, rme, _ = _pf_exp(rm_pnl)
             _, gke, _ = _pf_exp(rk)
             rm_ok = gke > rme and gke > 0
-    return {"oos_auc": _auc(yte, pte), "best_gate": best, "removed_gate_ok": rm_ok}
+    return {"oos_auc": _auc(yte, pte), "best_gate": best, "best_gate_egitim": best_tr, "removed_gate_ok": rm_ok}
 
 
 def run_purged(df: pd.DataFrame, kind: str, *, features: list[str], folds: int,
@@ -238,8 +257,14 @@ def run_purged(df: pd.DataFrame, kind: str, *, features: list[str], folds: int,
               f"kapı kazandığı fold {pos}/{len(ge)} | tutma %{100*kept_tot/base_tot:.0f}")
         print(f"  SURVIVORSHIP: removed-since'te kapı pozitif fold {rm_pos}/{len(rm_flags)} "
               f"(kenar gerçekse burada da kazanmalı)")
-        durable = (a.mean() > 0.53 and ge.mean() > gb.mean() and pos >= len(ge) - 1
-                   and ge.mean() > 0 and rm_pos >= len(rm_flags) - 1)
+        # Tur-134 (BULGU-134-Y3): `live_retrain`de kapatılan (BULGU-132-Y22) kusur burada duruyordu — < 5 işlemli fold'lar
+        # `gate_pairs`e girmiyor, kural yalnız aktif fold sayısına bakıyordu; tek fold değerlendirilince
+        # `rm_pos ≥ len − 1 = 0` ile removed-since kapısı 0/1 (SIFIR başarı) iken DAYANIKLI veriliyordu. Değerlendirilen
+        # fold'ların en fazla biri boş/kaybeden olabilir, en az 3 aktif fold ve removed-since'te en az bir başarı şart.
+        n_deg = len(aucs)
+        durable = (a.mean() > 0.53 and ge.mean() > gb.mean() and len(ge) >= max(3, n_deg - 1)
+                   and pos >= n_deg - 1 and ge.mean() > 0
+                   and rm_pos >= len(rm_flags) - 1)       # len(ge) ≥ 3 → en az iki removed-since başarısı
     print(f"  → VERDİKT: {'DAYANIKLI (yine de forward/paper ile doğrula)' if durable else 'kenar YOK / dayanıklı değil → META_GATE kapalı kalmalı'}")
     ranked = sorted(((np.mean(v) if v else 0.0, f) for f, v in imp.items()), reverse=True)
     print("  En etkili özellikler (OOS-AUC düşüşü):  " + "  ".join(f"{f}={d:+.3f}" for d, f in ranked[:8]))
@@ -292,7 +317,8 @@ def main():
     print(f"        + removed-since'te de kapı pozitif. Aksi = ship etme (§16).\n{'='*72}")
     for (mk, sp), r in results.items():
         g = r["best_gate"]
-        gate = (f"eşik {g[0]:.2f}→PF {g[1]:.2f} E{g[2]:+.0f} (al {g[4]})" if g else "kenar YOK")
+        gate = ("kenar YOK" if not g else f"eşik {g[0]:.2f} (TRAIN) → OOS az işlem (al {g[4]})" if g[1] is None
+                else f"eşik {g[0]:.2f} (TRAIN) → OOS PF {g[1]:.2f} E{g[2]:+.0f} (al {g[4]})")
         rmok = "removed✓" if r["removed_gate_ok"] else "removed✗"
         print(f"  {mk:<9} {sp:<7} OOS-AUC {r['oos_auc']:.3f} | {gate} | {rmok}")
 

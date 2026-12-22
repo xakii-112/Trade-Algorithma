@@ -14,12 +14,15 @@ yazarız → `get_iv_rank` tek satır değişmeden gerçek 252-gün penceresiyle
 (Mevcut koda dokunmamak bilinçli: çalışan bir okuyucuyu yeniden yazmak yerine
 beslemek en kısa ve en az riskli yol.)
 
-KAYNAK KARIŞTIRMA UYARISI: canlı biriken seri yfinance ATM straddle IV'sidir, Dolt
+KAYNAK KARIŞTIRMA UYARISI: canlı biriken seri yfinance ATM call IV'sidir (Tur-170: "straddle" yanlıştı), Dolt
 serisi başka bir sağlayıcının `iv_current`'ıdır. İkisini aynı CSV'de karıştırmak
 `alpaca_history.py`'nin ham/düzeltilmiş barlar için uyardığı sessiz bozulmanın
 aynısıdır (min/max aynı pencerede iki farklı ölçekten gelirse rank anlamsızlaşır).
 Bu yüzden VARSAYILAN davranış: eski dosyayı `.yedek-<zaman>` olarak sakla, yerine
 TEK KAYNAKLI Dolt serisi yaz. Karıştırmak isteyen `--merge` demek zorunda.
+Tur-170 (BULGU-170-1): bu koruma TEK BAŞINA yetmiyordu — canlı süreç (`append_iv_today`) backfill'den
+SONRA her gün yfinance satırı ekleyerek tek kaynaklı dosyayı yeniden karıştırıyordu. Satırlar artık
+`kaynak` sütunu taşır (`dolt` | `yf_atm`) ve `get_iv_rank` pencerenin karışıklığını raporlar.
 
 Kullanım:
     python -m research.backfill_iv_history --symbols AAPL,MSFT,SPY
@@ -31,13 +34,15 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 from datetime import datetime
 
 import pandas as pd
 from loguru import logger
 
+from nihai.atomic_io import atomic_write_text
 from nihai.data import dolt_options
-from nihai.data.iv_history import IV_HIST_DIR, _path, get_iv_rank, history_stats
+from nihai.data.iv_history import IV_HIST_DIR, KAYNAK_DOLT, _path, get_iv_rank, history_stats
 
 
 def _symbols_from_env() -> list[str]:
@@ -61,6 +66,17 @@ def already_backfilled(symbol: str, *, min_rows: int = 200) -> bool:
         return False
 
 
+def _oku_guvenli(p) -> pd.DataFrame | None:
+    """Eski IV dosyası: yok / 0 bayt / ayrıştırılamaz / `date`,`iv` sütunu yok → None (Tur-171)."""
+    if not p.exists() or p.stat().st_size == 0:
+        return None
+    try:
+        df = pd.read_csv(p)
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError):
+        return None
+    return df if {"date", "iv"} <= set(df.columns) else None
+
+
 def backfill_symbol(symbol: str, *, start: str | None = None, as_of: str | None = None,
                     merge: bool = False, dry_run: bool = False,
                     df: pd.DataFrame | None = None) -> dict:
@@ -81,21 +97,33 @@ def backfill_symbol(symbol: str, *, start: str | None = None, as_of: str | None 
            .dropna())
     new["date"] = pd.to_datetime(new["date"]).dt.strftime("%Y-%m-%d")
     new = new[(new["iv"] > 0) & (new["iv"] <= 5.0)]      # iv_history ile aynı elek
+    # Tur-170 (BULGU-170-1): satır kaynağı etiketlenir — canlı yfinance ATM IV'si ile Dolt `iv_current`
+    # aynı ölçüm değildir (oran p10/p90 0,86/1,353); birleştirmede eski satırlar KENDİ etiketini korur.
+    new = new.assign(kaynak=KAYNAK_DOLT)
     if new.empty:
         return {"symbol": symbol, "durum": "GECERLI_SATIR_YOK", "satir": 0}
 
     p = _path(symbol)
-    onceki = len(pd.read_csv(p)) if p.exists() else 0
+    # Tur-171 (BULGU-171-1): 0 baytlık/bozuk dosyada `pd.read_csv` patlıyordu → onu GERİ YÜKLEYECEK komut da çöküyordu
+    # (`XOM.csv` 2026-09-17'den beri 0 bayt). Okunamayan eski dosya "eski yok" sayılır ve üzerine yazmadan önce yedeklenir.
+    eski = _oku_guvenli(p)
+    onceki = len(eski) if eski is not None else 0
 
-    if merge and p.exists():
-        eski = pd.read_csv(p)
+    if merge and eski is not None and not eski.empty and {"date", "iv"} <= set(eski.columns):
+        eski_t = eski.copy()
+        d_s = pd.to_datetime(eski_t["date"], format="%Y-%m-%d", errors="coerce")
+        iv_s = pd.to_numeric(eski_t["iv"], errors="coerce")
+        gecerli = d_s.notna() & iv_s.notna() & (iv_s > 0.0) & (iv_s <= 5.0)
+        eski_t = eski_t.loc[gecerli].copy()
+        eski_t["date"] = d_s.loc[gecerli].dt.strftime("%Y-%m-%d")
+        eski_t["iv"] = iv_s.loc[gecerli].astype(float)
         # Dolt satırları taban; canlı satırlar YALNIZ Dolt'ta olmayan tarihlerde eklenir
-        eksik = eski[~eski["date"].isin(set(new["date"]))]
+        eksik = eski_t[~eski_t["date"].isin(set(new["date"]))]
         out = pd.concat([new, eksik], ignore_index=True)
         kaynak = f"KARISIK(dolt={len(new)}, canli={len(eksik)})"
     else:
         out = new
-        kaynak = "DOLT_TEK_KAYNAK"
+        kaynak = "DOLT_TEK_KAYNAK" if (eski is not None or not p.exists()) else "DOLT_TEK_KAYNAK(eski okunamadi)"
 
     out = out.sort_values("date").drop_duplicates("date", keep="first")
 
@@ -103,12 +131,15 @@ def backfill_symbol(symbol: str, *, start: str | None = None, as_of: str | None 
         return {"symbol": symbol, "durum": "DRY_RUN", "satir": len(out),
                 "onceki": onceki, "kaynak": kaynak}
 
-    IV_HIST_DIR.mkdir(parents=True, exist_ok=True)
-    if p.exists() and not merge:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists() and (not merge or eski is None):
         yedek = p.with_suffix(f".csv.yedek-{datetime.now():%Y%m%d-%H%M%S}")
-        p.replace(yedek)
+        # Tur-170 (BULGU-170-2): eskiden `p.replace(yedek)` + düz `to_csv` → yazım bitene dek dosya YOKTU (canlı
+        # `get_iv_rank` o arada NO_HISTORY dönerdi) ve yarıda kesilen yazım 52 haftalık geçmişi yarım bırakırdı.
+        # Yedek KOPYAYLA alınır, yeni içerik atomik yazılır (`append_iv_today` ile aynı yol).
+        shutil.copy2(p, yedek)
         logger.info(f"[backfill] {symbol}: eski dosya → {yedek.name}")
-    out.to_csv(p, index=False)
+    atomic_write_text(p, out.to_csv(index=False), newline="")
     return {"symbol": symbol, "durum": "YAZILDI", "satir": len(out),
             "onceki": onceki, "kaynak": kaynak}
 

@@ -60,7 +60,11 @@ def test_gex_flip_dogrusal_kok_spota_en_yakin_ve_dejenere_girdi():
     assert O.gex_flip(x, y, 4.2) == pytest.approx(4.5) and O.gex_flip(x, y, 1.4) == pytest.approx(0.5)
     assert O.gex_flip([0, 1, 2], [1, 2, 3], 1.0) is None
     assert O.gex_flip([0, 1, 2], [0.0, -0.0, 0.0], 1.0) is None                     # ±0: bölme yok, kök yok
-    assert O.gex_flip([5, 6], [0.0, -1.0], 5.0) == 5.0
+    # Tur-128 (BULGU-128-85): sınırda 0'dan başlayıp tek tarafa giden eğri işaret DEĞİŞTİRMİYOR (pozitif taraf gözlenmedi) →
+    # flip yok; sıfıra değip aynı tarafa dönen eğri de flip değil. Gerçek geçişte tam sıfır noktası kök kalır.
+    assert O.gex_flip([5, 6], [0.0, -1.0], 5.0) is None
+    assert O.gex_flip([90.0, 100.0, 110.0], [-100.0, 0.0, -50.0], 100.0) is None
+    assert O.gex_flip([4, 5, 6], [1.0, 0.0, -1.0], 5.0) == 5.0
 
 
 def test_gex_toplu_vade_basina_dealer_gex_toplamidir():
@@ -287,6 +291,10 @@ def test_en_az_emir_akisindan_baloncuga_iki_piyasada_ulasir(monkeypatch):
 
     class Kaydedici:
         hazir, baslangic_ms, aralik_sn, hata, isitma_dk = threading.Event(), int(t[0]), 3, None, 60
+        genisliyor = False                                              # Tur-125 arayüzü
+
+        def genislet(self, dakika):
+            return False
 
         def islemler(self):
             return t, p, q, s

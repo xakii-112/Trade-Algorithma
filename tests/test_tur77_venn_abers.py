@@ -37,15 +37,16 @@ _BASE = datetime(2026, 1, 1, 0, 0, 0)
 def _tmp_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(calibration_loop, "PRED_LOG", tmp_path / "predictions_log.csv")
     monkeypatch.setattr(ac, "ARTIFACT_FILE", tmp_path / "ai_adaptive_calibration.json")
+    monkeypatch.setenv("AI_LEARNING_SEANS", "0")          # sentetik defter ~1 yıla yayılır: seans penceresi ayrı sınanır
     return tmp_path
 
 
 def _row(i: int, *, pwin: str, fwd: str) -> dict:
-    bar_ts = (_BASE + timedelta(minutes=i)).isoformat()
+    bar_ts = (_BASE + timedelta(hours=4 * i)).isoformat()
     return {"logged_at": bar_ts, "symbol": "TST", "interval": "1m", "bar_ts": bar_ts,
             "direction": "LONG", "action": "LONG", "pwin": pwin, "pwin_side": "LONG",
             "fwd_ret_pct": fwd,
-            "resolved_at": (_BASE + timedelta(minutes=i, hours=2)).isoformat()}
+            "resolved_at": (_BASE + timedelta(hours=4 * i + 2)).isoformat()}
 
 
 def _write_log(rows: list[dict]) -> None:

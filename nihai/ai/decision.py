@@ -81,6 +81,7 @@ konuşturamaz.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from dataclasses import asdict, dataclass
@@ -164,12 +165,47 @@ def _clip(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, x))
 
 
+def _sonlu(x) -> bool:
+    """Sonlu sayı mı (NaN/±inf/sayı-dışı/bool → False). Tur-128: kaynaklar `_clip`'ten ÖNCE süzülür."""
+    if isinstance(x, bool):
+        return False
+    try:
+        return math.isfinite(float(x))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+_KIP_YEREL = threading.local()
+
+
+class gecici_kip:  # noqa: N801 — bağlam yöneticisi
+    """YALNIZ çağıran thread için kip geçersiz kılma (Tur-130, BULGU-130-26). `selfcheck.exam_replay` ve
+    `brain._demo` eskiden süreç-GENEL `os.environ["AI_DECISION_MODE"] = "off"` yapıyordu: aynı süreçteki canlı tarama
+    thread'leri sınav süresince "off" görüp gölge kayıtlarını düşürüyor; iki eşzamanlı sınavda ikincisi `prev = off`
+    okuyup env'i KALICI "off" bırakıyordu (`_demo` hiç geri yüklemiyordu). Thread-yerel kip bunların hiçbirini
+    etkilemez; iç içe kullanım önceki değeri geri yükler."""
+
+    def __init__(self, kip: str) -> None:
+        self.kip = kip
+        self._onceki: str | None = None
+
+    def __enter__(self) -> gecici_kip:
+        self._onceki = getattr(_KIP_YEREL, "kip", None)
+        _KIP_YEREL.kip = self.kip
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        _KIP_YEREL.kip = self._onceki
+
+
 def resolve_mode() -> str:
     """AI_DECISION_MODE env'ini kipe çevir: yalnızca TAM OLARAK 'shadow' (büyük/küçük harf
     duyarsız, kırpılmış) → 'shadow'; her şey (boş, 'off', yanlış yazım, 'enforce' dahil)
     → 'off'. Çağrı-anında okunur (import-anında DEĞİL) → testler monkeypatch.setenv ile
-    güvenle değiştirebilir (env değişikliği sonraki decide() çağrısında hemen etkili olur)."""
-    v = (os.getenv("AI_DECISION_MODE") or "").strip().lower()
+    güvenle değiştirebilir (env değişikliği sonraki decide() çağrısında hemen etkili olur).
+    Thread-yerel `gecici_kip` geçersiz kılması varsa o kazanır (Tur-130)."""
+    yerel = getattr(_KIP_YEREL, "kip", None)
+    v = (yerel if yerel is not None else (os.getenv("AI_DECISION_MODE") or "")).strip().lower()
     return "shadow" if v == "shadow" else "off"
 
 
@@ -294,6 +330,11 @@ def _prior_from_state(strategy: str, side: str | None = None
             mean, lo, hi = float(entry["post_mean"]), float(entry["lo95"]), float(entry["hi95"])
         except (TypeError, ValueError):
             continue
+        # Tur-166 (12Y-8): bozuk öncül (NaN/inf, [0,1] dışı ya da lo > hi) kapı-a'yı yanıltabilir (ör. lo95=inf
+        # → `lo > 0.5` geçer) → bu kaynağı atla, sonraki/nötre düş.
+        if not (math.isfinite(mean) and math.isfinite(lo) and math.isfinite(hi)
+                and 0.0 <= lo <= hi <= 1.0 and 0.0 <= mean <= 1.0):
+            continue
         decay_meta = (
             {"half_life_days": entry.get("half_life_days"),
              "drift_shrink_uygulandi": bool(entry.get("drift_shrink_uygulandi"))}
@@ -337,7 +378,9 @@ def _source_weight(sources: dict | None, key: str, fallback: float) -> tuple[flo
                 b = float(raw_brier)
             except (TypeError, ValueError):
                 b = None
-            if b is not None and b == b:   # sonluluk (NaN != NaN) kontrolü
+            # Tur-131 (BULGU-131-K4, Gemini 4. denetim): `b == b` yalnız NaN'ı eliyordu; −inf Brier +inf ağırlık →
+            # `decide()` içinde inf/inf = NaN → kırpmayla posterior 1,0. Brier ∈ [0, 1] dışı değer ölçüm değildir.
+            if b is not None and math.isfinite(b) and 0.0 <= b <= 1.0:
                 return max(_BRIER_WEIGHT_FLOOR, _BRIER_WEIGHT_NEUTRAL - b), b
     return fallback, None
 
@@ -346,7 +389,10 @@ def _neural_std_confidence(std: float) -> float:
     """MC-dropout std'sinden [0,1] güven çarpanı: std=0→1.0 (tam katkı), std arttıkça
     monoton azalır (kare-ters formül; belgeli sabit `_NEURAL_STD_REF`). Negatif std
     (geçersiz girdi) 0.0'a kırpılır — savunmacı."""
-    s = max(0.0, float(std))
+    s = float(std)
+    if not math.isfinite(s):
+        return 0.0      # Tur-128 (BULGU-128-48): ölçülemeyen belirsizlik TAM güven değildir (eskiden NaN → 1,0)
+    s = max(0.0, s)
     return 1.0 / (1.0 + (s / _NEURAL_STD_REF) ** 2)
 
 
@@ -411,7 +457,8 @@ def _resolve_utility_lambda() -> float:
         v = float(raw)
     except (TypeError, ValueError):
         return _UTILITY_LAMBDA_DEFAULT
-    return v if v == v else _UTILITY_LAMBDA_DEFAULT   # NaN guard
+    # Tur-131/Tur-200 (17O-2a): negatif/NaN/Inf ve aşırı büyük (>1e6) λ değerleri utility taşmasına yol açar.
+    return v if (math.isfinite(v) and 0.0 <= v <= 1e6) else _UTILITY_LAMBDA_DEFAULT
 
 
 def _returns_from_closes(closes: ArrayLike | None) -> np.ndarray | None:
@@ -462,7 +509,13 @@ def _cvar_penalty(rets: np.ndarray | None) -> float:
     except Exception as e:  # noqa: BLE001 — CVaR hesabı fayda katmanını düşürmemeli
         logger.debug(f"[ai.decision] cvar_historical hata: {e}")
         return 0.0
-    return float(cv) if cv is not None and cv == cv else 0.0
+    if cv is None or isinstance(cv, bool):
+        return 0.0
+    try:
+        cv_f = float(cv)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return cv_f if math.isfinite(cv_f) else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -479,19 +532,22 @@ def _direction_sign(side_hint: str | float | None, features: dict[str, float]) -
             return 1
         if s in ("SHORT", "SHORT_BIAS", "SELL", "DOWN"):
             return -1
-    elif side_hint is not None:
+    elif side_hint is not None and not isinstance(side_hint, bool):
         try:
             v = float(side_hint)
-            if v != 0:
+            if math.isfinite(v) and v != 0:     # Tur-128 (BULGU-128-48): NaN eskiden −1 (SHORT) dönüyordu
                 return 1 if v > 0 else -1
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     for key in _MOMENTUM_FEATURE_KEYS:
-        try:
-            fv = float(features.get(key, 0.0))
-        except (TypeError, ValueError):
+        raw_fv = features.get(key, 0.0)
+        if isinstance(raw_fv, bool):
             continue
-        if fv != 0:
+        try:
+            fv = float(raw_fv)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(fv) and fv != 0:
             return 1 if fv > 0 else -1
     return 0
 
@@ -499,12 +555,33 @@ def _direction_sign(side_hint: str | float | None, features: dict[str, float]) -
 # ---------------------------------------------------------------------------
 # Kalıcılık (yalnız mode == "shadow")
 # ---------------------------------------------------------------------------
+_KILIT_BEKLE = 10.0
+
+
+def _json_sonlu_temizle(obj: object) -> object:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_sonlu_temizle(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_sonlu_temizle(v) for v in obj]
+    return obj
+
+
 def _append_decision_file(decision: ShadowDecision) -> None:
-    """DECISIONS_FILE'a tek satır JSONL ekle (thread-safe append; memory.py kilit deseni)."""
-    line = json.dumps(asdict(decision), ensure_ascii=False)
+    """DECISIONS_FILE'a tek satır JSONL ekle (thread-safe append; memory.py kilit deseni).
+
+    Tur-198 (R19): ekleme SÜREÇLER ARASI kilidin altında yapılır — `nihai.defter_arsivi` eski ayları taşırken aynı kilidi
+    tutar; kilitsiz bir ekleme taşıma sırasında kaybolurdu. Kilit `_KILIT_BEKLE` sn'de alınamazsa OSError (çağıran loglar)."""
+    from nihai.atomic_io import dosya_kilidi
+    payload = asdict(decision)
+    try:
+        line = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        line = json.dumps(_json_sonlu_temizle(payload), ensure_ascii=False, allow_nan=False)
     with _LOCK:
         DECISIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with DECISIONS_FILE.open("a", encoding="utf-8") as f:
+        with dosya_kilidi(DECISIONS_FILE, bekle=_KILIT_BEKLE), DECISIONS_FILE.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
 
 
@@ -598,6 +675,11 @@ def decide(
     prior_w, prior_brier = _source_weight(sources_state, "prior", _PRIOR_WEIGHT)
     contributions.append(("prior", prior_w, prior_mean, prior_brier))
 
+    if p_win is not None and not _sonlu(p_win):
+        # Tur-128 (BULGU-128-48, Gemini 3. tur): `_clip(nan)` = `max(lo, min(hi, nan))` → hi (0,99) — NaN p_win azami
+        # kazanma olasılığı olarak kaynağa giriyordu (tümü NaN girdide SHORT_BIAS, posterior 0,78). Kaynak atlanır.
+        evidence.append("p_win sonlu değil — kaynak atlandı.")
+        p_win = None
     if p_win is not None:
         p_clipped = _clip(float(p_win), _PWIN_CLIP_LO, _PWIN_CLIP_HI)
         pwin_w, pwin_brier = _source_weight(sources_state, "pwin", _PWIN_WEIGHT)
@@ -607,6 +689,8 @@ def decide(
     neural_std_conf: float | None = None
     if neural_pwin is not None:
         try:
+            if not (_sonlu(neural_pwin[0]) and _sonlu(neural_pwin[1])):
+                raise ValueError("neural_pwin sonlu değil (Tur-128)")
             n_point = _clip(float(neural_pwin[0]), _PWIN_CLIP_LO, _PWIN_CLIP_HI)
             n_std = float(neural_pwin[1])
         except (TypeError, ValueError, IndexError) as e:
@@ -667,11 +751,13 @@ def decide(
     # p_win o işlemin) → kenar İŞARETLİDİR. `|2p−1|` post=0,398'i (LMT, 23 Eyl) +0,20 "kenar" sayıyordu:
     # kapı-b geçseydi aleyhte kanıtla LONG_BIAS (conviction 0,20) çıkacaktı. Mutlak değer yalnız
     # taraf BİLİNMEZKEN doğrudur (yön orada posterior işaretinden seçilir).
-    tarafli = _direction_sign(side_hint, features) != 0
-    edge = ((2 * post - 1) if tarafli else abs(2 * post - 1)) - 2 * cost_bps / 1e4
+    yon_isareti = _direction_sign(side_hint, features)
+    tarafli = yon_isareti != 0
+    cost_bps_eff = float(cost_bps) if (_sonlu(cost_bps) and float(cost_bps) >= 0.0) else 5.0
+    edge = ((2 * post - 1) if tarafli else abs(2 * post - 1)) - 2 * cost_bps_eff / 1e4
     kenar_txt = f"(2*{post:.3f}-1)" if tarafli else f"|2*{post:.3f}-1|"
     evidence.append(
-        f"Kapı-a maliyet-düzeltmeli kenar: {kenar_txt} - 2*{cost_bps:.1f}bps/1e4 = {edge:.4f}."
+        f"Kapı-a maliyet-düzeltmeli kenar: {kenar_txt} - 2*{cost_bps_eff:.1f}bps/1e4 = {edge:.4f}."
     )
     gate_a = ci_supports_side and edge > 0
 
@@ -681,15 +767,23 @@ def decide(
     # ek sıkılaştırma getirebilir — v3'ün amaçlanan davranışı). Kuyruk cezası yalnız KAYBEDEN
     # dalda: koşulsuz düşülünce kapı post=1'de bile geçilemiyordu (Tur-92, BULGU-92-2).
     rets = _returns_from_closes(closes)
+    # Tur-112 (BULGU-112-4): fayda İZLENEN TARAFIN getirisiyle kurulur. Kazanç/kayıp ve CVaR95 dayanağın HAM getirisinden
+    # (LONG yönü) okunuyordu: SHORT adayda "kazanç" yükseliş barlarının ortalaması, kuyruk cezası da SOL kuyruk (short'un
+    # KAZANDIĞI düşüşler) oluyordu — 36.263 kararlık defterde E>0 çıkan 199 kararın 197'si SHORT'tu. Short'un getirisi
+    # −r'dir; taraf bilinmiyorsa (posterior işaretiyle seçilir) ham getiri kalır (eski davranış).
+    if rets is not None and yon_isareti < 0:
+        rets = -rets
+        evidence.append("Kapı-b: SHORT taraf — getiriler ters işaretle okunur (kazanç = düşüş, kuyruk = yükseliş).")
     gain, loss = _estimate_gain_loss(rets)
     cvar_pen = _cvar_penalty(rets)
     util_lambda = _resolve_utility_lambda()
     utility = post * gain - (1.0 - post) * (loss + util_lambda * abs(cvar_pen))
+    utility_ok = math.isfinite(utility)
     evidence.append(
         f"Kapı-b fayda: E = {post:.3f}*{gain:.4f} - {1 - post:.3f}*({loss:.4f} "
         f"+ {util_lambda:.2f}*{abs(cvar_pen):.4f}) = {utility:.4f}."
     )
-    gate_b = utility > 0
+    gate_b = utility_ok and utility > 0
 
     # Kapı-c (YENİ, v3): conformal_interval verilmemişse PASİF (her zaman geçer — Dalga-2
     # WP-X bağlayana dek nötr). Verilmişse 0.5'i kapsaması ABSTAIN'i tetikler.
@@ -703,7 +797,11 @@ def decide(
             logger.debug(f"[ai.decision] conformal_interval bozuk, kapı-c pasif: {e}")
             conformal_active = False
         else:
-            gate_c = not (c_lo <= 0.5 <= c_hi)
+            # Tur-128 (BULGU-128-48): NaN aralıkta `nan <= 0.5 <= nan` False → kapı sessizce GEÇİYORDU. Ölçülemeyen
+            # aralık 0,5'i dışladığını kanıtlamaz → ABSTAIN (temkinli yön).
+            # Tur-166 (12Y-8): TERS aralık (lo > hi, ör. (0.8, 0.2)) `lo <= 0.5 <= hi` testini False yapıp kapıyı
+            # geçiriyordu; geçersiz bir aralık 0,5'i dışladığını kanıtlamaz → ABSTAIN.
+            gate_c = (math.isfinite(c_lo) and math.isfinite(c_hi) and c_lo <= c_hi) and not (c_lo <= 0.5 <= c_hi)
             evidence.append(
                 f"Kapı-c conformal aralık [{c_lo:.3f}, {c_hi:.3f}]: "
                 + ("0.5'i kapsamıyor, geçti." if gate_c else "0.5'i kapsıyor, ABSTAIN tetiklendi.")
@@ -753,7 +851,7 @@ def decide(
         regime=regime,
         lesson_warnings=lesson_warnings,
         mode=mode,
-        utility=float(utility),
+        utility=(float(utility) if utility_ok else None),
     )
 
     # 7) kalıcılık — YALNIZ shadow (off → hiçbir dosyaya dokunulmaz). `persist=False`: pano
@@ -768,28 +866,28 @@ def decide(
 # ---------------------------------------------------------------------------
 # Rapor
 # ---------------------------------------------------------------------------
-def _iter_decisions() -> list[dict]:
-    """DECISIONS_FILE'daki geçerli kayıtlar. Bozuk/yarım JSON satırlar SESSİZCE ATLANMAZ:
-    atlanır AMA sayısı logger.warning'e yazılır (memory.py ile aynı desen)."""
-    if not DECISIONS_FILE.exists():
+def _iter_decisions(*, arsiv: bool = False) -> list[dict]:
+    """DECISIONS_FILE (ve istenirse aylık arşiv) içindeki geçerli kayıtlar. Bozuk/yarım JSON satırlar
+    SESSİZCE ATLANMAZ: atlanır AMA sayısı logger.warning'e yazılır (memory.py ile aynı desen)."""
+    from nihai.defter_arsivi import arsiv_aylari, satirlar
+    if not DECISIONS_FILE.exists() and not (arsiv and arsiv_aylari(DECISIONS_FILE)):
         return []
     records: list[dict] = []
     corrupt = 0
     try:
-        with DECISIONS_FILE.open(encoding="utf-8") as f:
-            for raw in f:
-                s = raw.strip()
-                if not s:
-                    continue
-                try:
-                    obj = json.loads(s)
-                except ValueError:
-                    corrupt += 1
-                    continue
-                if isinstance(obj, dict):
-                    records.append(obj)
-                else:
-                    corrupt += 1
+        for raw in satirlar(DECISIONS_FILE, arsiv=arsiv):
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                corrupt += 1
+                continue
+            if isinstance(obj, dict):
+                records.append(obj)
+            else:
+                corrupt += 1
     except OSError as e:
         logger.warning(f"[ai.decision] okunamadı ({DECISIONS_FILE.name}): {e}")
         return records
@@ -813,11 +911,14 @@ def decision_report(days: int = 7) -> str:
     """Son `days` gündeki GÖLGE kararların Türkçe özeti: n, abstain oranı, ortalama
     conviction, ders-uyarılı karar sayısı. KARAR-DIŞI: bu rapor bir kenar/performans iddiası
     içermez — yalnızca gölge-karar hacmini/dağılımını gözlemler (ACI DERS #3/#4 disiplini)."""
-    cutoff = datetime.now(UTC) - timedelta(days=days)
+    from nihai.defter_arsivi import arsiv_aylari
+    cutoff = datetime.now(UTC) - timedelta(days=days) if days > 0 else None
+    aylar = arsiv_aylari(DECISIONS_FILE)
+    arsiv_gerekli = (days <= 0) or (bool(aylar) and cutoff is not None and cutoff.strftime("%Y-%m") <= max(aylar))
     recs: list[dict] = []
-    for rec in _iter_decisions():
+    for rec in _iter_decisions(arsiv=arsiv_gerekli):
         ts = _parse_ts(rec.get("ts"))
-        if ts is not None and ts < cutoff:
+        if cutoff is not None and ts is not None and ts < cutoff:
             continue
         recs.append(rec)
 
@@ -828,10 +929,11 @@ def decision_report(days: int = 7) -> str:
     n_abstain = sum(1 for r in recs if r.get("action") == "ABSTAIN")
     convictions: list[float] = []
     for r in recs:
-        try:
-            convictions.append(float(r.get("conviction", 0.0) or 0.0))
-        except (TypeError, ValueError):
-            continue
+        val = r.get("conviction", 0.0)
+        if val is None:
+            val = 0.0
+        if _sonlu(val):
+            convictions.append(float(val))
     avg_conv = sum(convictions) / len(convictions) if convictions else 0.0
     n_warn = sum(1 for r in recs if r.get("lesson_warnings"))
     abstain_pct = 100.0 * n_abstain / n

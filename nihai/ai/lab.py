@@ -72,7 +72,6 @@ sözleşmesiyle BİREBİR aynı desen).
 from __future__ import annotations
 
 import builtins as _builtins_mod
-import contextlib
 import io
 import json
 import math
@@ -167,11 +166,20 @@ _SAFE_BUILTINS["__import__"] = _safe_import
 # globals/locals/vars/dir/__build_class__ — modül docstring'i güvenlik kapsamı notuna bakınız.
 
 
-def _sandbox_globals(inputs: dict[str, Any] | None) -> dict[str, Any]:
+def _sandbox_globals(inputs: dict[str, Any] | None, cikti: io.StringIO | None = None) -> dict[str, Any]:
     """Sandbox `exec` globals'ı: kısıtlı builtins + önceden-yüklenmiş modüller (kod bunları
     `import` YAZMADAN da kullanabilir — `np`/`pd`/`math`/`scipy`/`quant_math`) + `inputs`
     sözlüğünün BİREBİR kopyası (çağıranın verdiği veri, örn. `{'closes': arr}`)."""
-    g: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS}
+    # Tur-132 (BULGU-132-M10, Gemini 5. denetim): stdout eskiden süreç-GENELİ `contextlib.redirect_stdout` ile
+    # yakalanıyordu; zaman aşımında (iş parçacığı sürerken) fonksiyon dönünce `sys.stdout` hâlâ sandbox'ın StringIO'sunu
+    # gösteriyordu (eşzamanlı çağrıda kalıcı kaçırma). Artık yalnız sandbox'ın KENDİ `print`i tampona yazar.
+    yerlesik = dict(_SAFE_BUILTINS)
+    if cikti is not None:
+        def _print(*args: Any, **kwargs: Any) -> None:
+            kwargs["file"] = cikti
+            print(*args, **kwargs)
+        yerlesik["print"] = _print
+    g: dict[str, Any] = {"__builtins__": yerlesik}
     g["math"] = math
     g["np"] = np
     g["numpy"] = np
@@ -227,9 +235,8 @@ def run_sandbox(code_str: str, inputs: dict[str, Any] | None = None,
 
     def _target() -> None:
         try:
-            g = _sandbox_globals(inputs)
-            with contextlib.redirect_stdout(stdout_buf):
-                exec(compile(code_str, "<nihai_ai_lab>", "exec"), g)  # noqa: S102 — kısıtlı beyaz-liste namespace
+            g = _sandbox_globals(inputs, stdout_buf)
+            exec(compile(code_str, "<nihai_ai_lab>", "exec"), g)  # noqa: S102 — kısıtlı beyaz-liste namespace
             outcome["result"] = g.get("result")
         except BaseException as e:  # noqa: BLE001 — sandbox hatası çağırana METİN olarak dönmeli
             outcome["exc"] = e
@@ -277,7 +284,9 @@ def _run_vol_model_karsilastirma(closes: Any, opens: Any = None, highs: Any = No
         "ewma": quant_math.ewma_vol(logret),
     }
     win = min(int(window), logret.size)
-    estimates["rolling_realized"] = float(np.std(logret[-win:], ddof=1)) if win > 1 else None
+    rr = float(np.std(logret[-win:], ddof=1)) if win > 1 else float("nan")
+    # Tur-132 (BULGU-132-M10): negatif/NaN kapanışta diğer üç tahminci None dönerken bu NaN dönüyordu.
+    estimates["rolling_realized"] = rr if math.isfinite(rr) else None
     garch = quant_math.garch11_fit(logret)
     estimates["garch11"] = quant_math.garch11_forecast(garch, horizon=1) if garch is not None else None
 
@@ -388,7 +397,8 @@ def _run_olay_etudu(closes: Any, event_indices: Any, pre: int = 10, post: int = 
             continue
         window_ret = logret[lo:hi + 1]
         baseline = float(np.mean(logret[lo - pre:lo]))
-        if not math.isfinite(baseline):
+        # Tur-132 (BULGU-132-M10): pencere getirisi denetlenmiyordu → tek NaN tüm temiz olayların car_mean'ini NaN yapıyordu.
+        if not math.isfinite(baseline) or not bool(np.all(np.isfinite(window_ret))):
             continue
         profiles.append(window_ret - baseline)
         used_events.append(ev)

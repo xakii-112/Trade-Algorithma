@@ -38,6 +38,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import stats as sps
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 
@@ -148,7 +149,10 @@ def _load_dataset(dataset_csv: str | Path, feature_cols: list[str], label_col: s
     if missing:
         return None, f"eksik kolon(lar): {missing}"
     if ts_col in df.columns:
-        df = (df.assign(_ord=pd.to_datetime(df[ts_col], errors="coerce", utc=True))
+        _ord = pd.to_datetime(df[ts_col], errors="coerce", utc=True, format="mixed")
+        # Tur-131 (BULGU-131-Y4, Gemini 4. denetim): ayrıştırılamayan tarih (NaT) sıralamanın SONUNA, yani doğrudan
+        # OOS test dilimine düşüyordu. Zamanı bilinmeyen satır kronolojik bölmeye yerleştirilemez → atılır.
+        df = (df.assign(_ord=_ord)[_ord.notna().to_numpy()]
                 .sort_values("_ord", kind="stable").drop(columns="_ord").reset_index(drop=True))
     return df, None
 
@@ -162,10 +166,16 @@ def _pnl_array(df: pd.DataFrame, label_col: str, pnl_col: str | None) -> np.ndar
     return np.where(y >= 0.5, 1.0, -1.0)
 
 
-def _auc(y: np.ndarray, p: np.ndarray) -> float:
-    if len(np.unique(y)) < 2:
-        return 0.5
-    return float(roc_auc_score(y, p))
+def _auc(y: np.ndarray, p: np.ndarray) -> float | None:
+    ya = np.asarray(y, dtype=float)
+    pa = np.asarray(p, dtype=float)
+    ok = np.isfinite(ya) & np.isfinite(pa) & ((ya == 0.0) | (ya == 1.0))
+    ya, pa = ya[ok], pa[ok]
+    if ya.size == 0 or len(np.unique(ya)) < 2:
+        # Tur-161 (11K-3): tek-sınıflı test katı 0.5 uydurulup ortalamaya katılmaz
+        return None
+    val = float(roc_auc_score(ya, pa))
+    return val if math.isfinite(val) else None
 
 
 def _min_kept_required(n_test: int) -> int:
@@ -192,6 +202,48 @@ def _welch_t(kept: np.ndarray, dropped: np.ndarray) -> float | None:
         return None
     diff = float(np.mean(kept)) - float(np.mean(dropped))
     return float(diff / se) if math.isfinite(diff) else None
+
+
+def _gunler(df: pd.DataFrame, ts_col: str) -> np.ndarray | None:
+    """Satırların takvim günü kümeleri (UTC); zaman kolonu yoksa None."""
+    if ts_col not in df.columns:
+        return None
+    return pd.to_datetime(df[ts_col], errors="coerce", utc=True, format="mixed").dt.floor("D").astype("int64").to_numpy()
+
+
+def _kume_varyansi(etki: np.ndarray, gun: np.ndarray) -> tuple[float, int]:
+    """Σ_g (Σ_{i∈g} etki_i)² · G/(G−1) ve küme sayısı G."""
+    _, ters = np.unique(gun, return_inverse=True)
+    toplam = np.bincount(ters, weights=etki)
+    g = len(toplam)
+    return (float(np.sum(toplam ** 2) * g / (g - 1)) if g > 1 else math.nan), g
+
+
+def _gun_kumeli_t(pnl: np.ndarray, tutulan: np.ndarray, gun: np.ndarray) -> tuple[float, float] | None:
+    """(t, eşik): tutulan↔elenen ortalama farkı, GÜNE göre kümeli varyansla; eşik Student-t(G−1) %95 tek yön.
+
+    Tur-203 (BULGU-203-21): Welch aynı günün satırlarını bağımsız sayıyordu; ortak günlük şok varken bilgisiz kapı
+    %35-41 geçiyordu (nominal %5). Günler ARASI örtüşen etiket ufku hâlâ düzeltilmez (kapı o yönde iyimser kalabilir)."""
+    nk, nd = int(tutulan.sum()), int((~tutulan).sum())
+    if nk < 2 or nd < 2:
+        return None
+    mk, md = float(pnl[tutulan].mean()), float(pnl[~tutulan].mean())
+    etki = np.where(tutulan, (pnl - mk) / nk, -(pnl - md) / nd)
+    var, g = _kume_varyansi(etki, gun)
+    if not math.isfinite(var) or var <= 0.0:
+        return None
+    return (mk - md) / math.sqrt(var), float(sps.t.ppf(0.95, g - 1))
+
+
+def _etkin_n(seri: np.ndarray, gun: np.ndarray) -> float:
+    """Gün-içi bağımlılık sonrası bağımsız gözlem karşılığı: n · Var_bağımsız / Var_kümeli (en çok n)."""
+    n = len(seri)
+    if n < 2:
+        return float(n)
+    etki = (seri - seri.mean()) / n
+    var, _g = _kume_varyansi(etki, gun)
+    bagimsiz = float(np.sum(etki ** 2)) * n / (n - 1)
+    return float(min(n, n * bagimsiz / var)) if math.isfinite(var) and var > 0 else float(n)
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +294,14 @@ def _kesilme(ts_min: pd.Timestamp, ts_max: pd.Timestamp, expected_start: str | N
     son = pd.to_datetime(expected_end, errors="coerce")
     if pd.isna(bas) or pd.isna(son):
         return {"gecersiz": "istenen pencere çözümlenemedi"}
+
+    def _naive_utc(x: Any) -> pd.Timestamp:
+        # Tur-131 (BULGU-131-Y4): "2021-01-01T00:00:00Z" tz-farkında, ts_min/ts_max tz-naive → TypeError çöküşü.
+        t = pd.Timestamp(x)
+        return t.tz_convert("UTC").tz_localize(None) if t.tzinfo is not None else t
+
+    bas, son = _naive_utc(bas), _naive_utc(son)
+    ts_min, ts_max = _naive_utc(ts_min), _naive_utc(ts_max)
     etkin = bas + pd.Timedelta(days=max(int(warmup_days), 0))
     span = (son - etkin).days
     if span <= 0:
@@ -262,7 +322,7 @@ def _stage_coverage(df: pd.DataFrame, ts_col: str, *, expected_start: str | None
     (b) İSTENEN pencerenin uçları kesilmiş mi (Tur-63/BULGU-54-1)."""
     if ts_col not in df.columns:
         return GateResult("veri_kapsami", True, f"'{ts_col}' kolonu yok — kapsam ölçülemedi")
-    ts = pd.to_datetime(df[ts_col], errors="coerce", utc=True).dropna()
+    ts = pd.to_datetime(df[ts_col], errors="coerce", utc=True, format="mixed").dropna()
     if ts.empty:
         return GateResult("veri_kapsami", False, f"'{ts_col}' hiçbir satırda çözümlenemedi")
     ts = ts.dt.tz_localize(None)                      # Period tz taşımaz — sessiz uyarıyı kes
@@ -312,6 +372,10 @@ def _stage_purged_cv(df: pd.DataFrame, feature_cols: list[str], label_col: str,
         return GateResult("purged_cv", False, f"yetersiz veri (n={n} < gerekli {min_n})")
     X = df[feature_cols].to_numpy(dtype=float)
     y = df[label_col].to_numpy(dtype=float)
+    if not (np.isfinite(X).all() and np.isfinite(y).all()):
+        # Tur-131 (BULGU-131-Y4): tek NaN `LogisticRegression.fit`te yakalanmayan ValueError ile koşuyu düşürüyordu.
+        return GateResult("purged_cv", False,
+                          f"özellik/etikette sonlu olmayan değer ({int((~np.isfinite(X)).sum())} hücre) — ölçülmedi")
     embargo = max(1, int(round(n * embargo_frac)))
     aucs: list[float] = []
     for tr_idx, te_idx in _folds(n, n_folds, embargo):
@@ -323,7 +387,9 @@ def _stage_purged_cv(df: pd.DataFrame, feature_cols: list[str], label_col: str,
         clf = LogisticRegression(max_iter=1000)
         clf.fit(X[tr_idx], ytr)
         p = clf.predict_proba(X[te_idx])[:, 1]
-        aucs.append(_auc(y[te_idx], p))
+        auc = _auc(y[te_idx], p)
+        if auc is not None:
+            aucs.append(auc)
     if not aucs:
         return GateResult("purged_cv", False, "hiçbir fold değerlendirilemedi (tek sınıf/yetersiz veri)")
     mean_auc = float(np.mean(aucs))
@@ -335,7 +401,19 @@ def _stage_purged_cv(df: pd.DataFrame, feature_cols: list[str], label_col: str,
 # ---------------------------------------------------------------------------
 # 2) time + symbol çift-bölme kapı simülasyonu (train_meta.evaluate deseni)
 # ---------------------------------------------------------------------------
-def _time_split(df: pd.DataFrame, frac: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+def _time_split(df: pd.DataFrame, frac: float, ts_col: str = "ts") -> tuple[pd.DataFrame, pd.DataFrame]:
+    # Tur-161 (11K-3): çok-sembollü panelde aynı zaman damgası train ve test arasına bölünmez
+    # Tur-186 (14K-8): sözlüksel string sıralaması yerine UTC datetime ekseninde böl
+    if ts_col in df.columns and len(df):
+        ord_ts = pd.to_datetime(df[ts_col], errors="coerce", utc=True, format="mixed")
+        uniq = pd.DatetimeIndex(ord_ts.dropna().unique()).sort_values()
+        if len(uniq) < 2:
+            return df.iloc[:0].copy(), df.iloc[0:].copy()
+        cut_u = max(1, min(int(len(uniq) * (1.0 - frac)), len(uniq) - 1))
+        cutoff = uniq[cut_u]
+        mask_tr = ord_ts.notna() & (ord_ts < cutoff)
+        mask_te = ord_ts.notna() & (ord_ts >= cutoff)
+        return df.loc[mask_tr].reset_index(drop=True), df.loc[mask_te].reset_index(drop=True)
     n = len(df)
     cut = int(n * (1.0 - frac))
     return df.iloc[:cut].reset_index(drop=True), df.iloc[cut:].reset_index(drop=True)
@@ -355,10 +433,12 @@ def _symbol_split(df: pd.DataFrame, symbol_col: str, frac: float,
 def _fit_predict(train_df: pd.DataFrame, test_df: pd.DataFrame, feature_cols: list[str],
                  label_col: str) -> np.ndarray | None:
     ytr = train_df[label_col].to_numpy(dtype=float)
-    if len(np.unique(ytr)) < 2:
-        return None
     Xtr = train_df[feature_cols].to_numpy(dtype=float)
     Xte = test_df[feature_cols].to_numpy(dtype=float)
+    if not (np.isfinite(Xtr).all() and np.isfinite(Xte).all() and np.isfinite(ytr).all()):
+        return None
+    if len(np.unique(ytr)) < 2:
+        return None
     clf = LogisticRegression(max_iter=1000)
     clf.fit(Xtr, ytr)
     return clf.predict_proba(Xte)[:, 1]
@@ -366,14 +446,16 @@ def _fit_predict(train_df: pd.DataFrame, test_df: pd.DataFrame, feature_cols: li
 
 def _one_split_gate(train_df: pd.DataFrame, test_df: pd.DataFrame, feature_cols: list[str],
                     label_col: str, pnl_col: str | None, thr: float,
-                    split_name: str) -> GateResult:
+                    split_name: str, ts_col: str = "ts") -> GateResult:
     gate_name = f"gate_{split_name}"
     if len(train_df) < _MIN_TRAIN or len(test_df) < _MIN_TEST:
         return GateResult(gate_name, False, f"yetersiz veri ({split_name} bölmesi)")
     p = _fit_predict(train_df, test_df, feature_cols, label_col)
     if p is None:
-        return GateResult(gate_name, False, "eğitimde tek sınıf — model kurulamadı")
+        return GateResult(gate_name, False, "eğitim/test verisi tek sınıf veya sonlu değil — model kurulamadı")
     pnl_te = _pnl_array(test_df, label_col, pnl_col)
+    if not np.isfinite(pnl_te).all():
+        return GateResult(gate_name, False, "getiri dizisinde sonlu olmayan değer")
     n_test = len(pnl_te)
     base_e = float(np.mean(pnl_te))
     kept_mask = p >= thr
@@ -381,9 +463,17 @@ def _one_split_gate(train_df: pd.DataFrame, test_df: pd.DataFrame, feature_cols:
     min_kept = _min_kept_required(n_test)
     enough = n_kept >= min_kept
     gate_e = float(np.mean(pnl_te[kept_mask])) if enough else None
-    t_stat = _welch_t(pnl_te[kept_mask], pnl_te[~kept_mask]) if enough else None
+    gun = _gunler(test_df, ts_col)
+    t_ad, t_esik = "Welch t", _GATE_T_THRESHOLD
+    if not enough:
+        t_stat = None
+    elif gun is None:
+        t_stat = _welch_t(pnl_te[kept_mask], pnl_te[~kept_mask])     # zaman kolonu yok: kümeleme ölçülemez
+    else:
+        t_ad, kumeli = "gün-kümeli t", _gun_kumeli_t(pnl_te, kept_mask, gun)
+        t_stat, t_esik = kumeli if kumeli is not None else (None, t_esik)
     beats_base = gate_e is not None and gate_e > base_e
-    significant = t_stat is not None and t_stat > _GATE_T_THRESHOLD
+    significant = t_stat is not None and t_stat > t_esik
     passed = beats_base and significant
     metrics = {"base_e": round(base_e, 4),
               "gate_e": (round(gate_e, 4) if gate_e is not None else None),
@@ -399,7 +489,7 @@ def _one_split_gate(train_df: pd.DataFrame, test_df: pd.DataFrame, feature_cols:
         t_txt = f"{t_stat:.2f}" if t_stat is not None else "hesaplanamadı"
         detail = (f"base E={base_e:+.4f} | kapı(≥{thr}) E={gate_e:+.4f} "
                   f"(alınan={n_kept}/{n_test} = %{100 * n_kept / n_test:.3f}) | "
-                  f"tutulan↔elenen Welch t={t_txt} (eşik>{_GATE_T_THRESHOLD})")
+                  f"tutulan↔elenen {t_ad}={t_txt} (eşik>{t_esik:.3f})")
         if beats_base and not significant:
             detail += " → fark örneklem gürültüsünü AŞMIYOR (§26 dersi)"
     return GateResult(gate_name, passed, detail, metrics)
@@ -407,13 +497,13 @@ def _one_split_gate(train_df: pd.DataFrame, test_df: pd.DataFrame, feature_cols:
 
 def _stage_dual_gate(df: pd.DataFrame, feature_cols: list[str], label_col: str,
                      pnl_col: str | None, symbol_col: str, thr: float, time_frac: float,
-                     symbol_frac: float, seed: int) -> tuple[GateResult, GateResult]:
-    tr_t, te_t = _time_split(df, time_frac)
-    gate_time = _one_split_gate(tr_t, te_t, feature_cols, label_col, pnl_col, thr, "time")
+                     symbol_frac: float, seed: int, ts_col: str = "ts") -> tuple[GateResult, GateResult]:
+    tr_t, te_t = _time_split(df, time_frac, ts_col=ts_col)
+    gate_time = _one_split_gate(tr_t, te_t, feature_cols, label_col, pnl_col, thr, "time", ts_col)
 
     if symbol_col in df.columns:
         tr_s, te_s = _symbol_split(df, symbol_col, symbol_frac, seed)
-        gate_symbol = _one_split_gate(tr_s, te_s, feature_cols, label_col, pnl_col, thr, "symbol")
+        gate_symbol = _one_split_gate(tr_s, te_s, feature_cols, label_col, pnl_col, thr, "symbol", ts_col)
     else:
         gate_symbol = GateResult(
             "gate_symbol", False,
@@ -427,7 +517,14 @@ def _stage_dual_gate(df: pd.DataFrame, feature_cols: list[str], label_col: str,
 # ---------------------------------------------------------------------------
 def _kept_pnl_from_time_gate(df: pd.DataFrame, feature_cols: list[str], label_col: str,
                              pnl_col: str | None, thr: float,
-                             time_frac: float) -> tuple[np.ndarray, float] | None:
+                             time_frac: float, ts_col: str = "ts") -> tuple[np.ndarray, float] | None:
+    """(fazlalık serisi, taban) — ayrıntı `_kept_ayrinti`de."""
+    r = _kept_ayrinti(df, feature_cols, label_col, pnl_col, thr, time_frac, ts_col)
+    return None if r is None else r[:2]
+
+
+def _kept_ayrinti(df: pd.DataFrame, feature_cols: list[str], label_col: str, pnl_col: str | None, thr: float,
+                  time_frac: float, ts_col: str = "ts") -> tuple[np.ndarray, float, float] | None:
     """Kapı-sonrası **FAZLALIK** getiri serisi + çıkarılan taban (BULGU-25).
 
     Eskiden HAM PnL dönüyordu ve `_stage_dsr` Sharpe'ı SIFIRA karşı ölçüyordu. Yükselen
@@ -450,45 +547,57 @@ def _kept_pnl_from_time_gate(df: pd.DataFrame, feature_cols: list[str], label_co
     kapının zaten kullandığı `base_E`'nin ta kendisidir. Yan fayda: neredeyse her şeyi tutan
     bir kapının fazlalığı yapısı gereği 0'a gider → beceriye değil bolluğa PASS verilemez.
     """
-    tr_t, te_t = _time_split(df, time_frac)
+    tr_t, te_t = _time_split(df, time_frac, ts_col=ts_col)
     if len(tr_t) < _MIN_TRAIN or len(te_t) < _MIN_TEST:
         return None
     p = _fit_predict(tr_t, te_t, feature_cols, label_col)
     if p is None:
         return None
     pnl_te = _pnl_array(te_t, label_col, pnl_col)
+    if not np.isfinite(pnl_te).all():
+        return None
     kept = pnl_te[p >= thr]
     # Kapı simülasyonuyla AYNI yeterlilik tabanı — DSR'yi 29 gözlem üstünde hesaplayıp
     # "n yeterli" saymak §26'nın tam olarak elediği şeydir (Tur-24).
     if len(kept) < _min_kept_required(len(pnl_te)):
         return None
     taban = float(np.mean(pnl_te))          # = _stage_dual_gate'in base_E'si (aynı dilim)
-    return kept - taban, taban
+    gun = _gunler(te_t, ts_col)
+    fazla = kept - taban
+    return fazla, taban, (_etkin_n(fazla, gun[p >= thr]) if gun is not None else float(len(fazla)))
 
 
 def _stage_dsr(kept: tuple[np.ndarray, float] | None,
-               n_trials: int = _DSR_N_TRIALS) -> tuple[GateResult, float | None]:
+               n_trials: int = _DSR_N_TRIALS, n_etkin: float | None = None) -> tuple[GateResult, float | None]:
     if kept is None or len(kept[0]) < 5:
         return GateResult("dsr", False, "DSR için kapı-sonrası yeterli işlem yok (time bölmesi)"), None
     excess, taban = kept
     mom = sharpe_moments(np.asarray(excess, dtype=float))
     if mom["n"] < 5:
         return GateResult("dsr", False, "DSR için yeterli gözlem yok"), None
-    var_trials = sharpe_estimator_var(mom["sr"], mom["n"], skew=mom["skew"], kurt=mom["kurt"])
+    # Tur-128 (BULGU-128-58, Gemini 3. tur): E[max SR]'nin V'si H0 altında (tüm denemelerde gerçek SR = 0) Sharpe
+    # tahmincisinin varyansıdır → SR = 0'da değerlendirilir: 1/(n−1). Eskiden gözlenen ŜR'de değerlendiriliyordu:
+    # pozitif çarpıklıkta V küçülüp yanlış PASS (0,9996 ↔ H0 0,6179), negatifleşince deflasyon sessizce 0, kalın
+    # kuyrukta ŜR² terimi şişip yanlış FAIL (0,7090 ↔ 0,9672).
+    # Tur-203 (BULGU-203-21): aynı günün işlemleri bağımsız gözlem değildir → n, gün-kümeli etkin sayıya iner.
+    n_dsr = mom["n"] if n_etkin is None else min(int(mom["n"]), int(n_etkin))
+    if n_dsr < 5:
+        return GateResult("dsr", False, f"DSR için yeterli bağımsız gözlem yok (etkin n={n_dsr})"), None
+    var_trials = sharpe_estimator_var(0.0, n_dsr, skew=mom["skew"], kurt=mom["kurt"])
     var_trials = var_trials if math.isfinite(var_trials) else 0.0
     n_trials = max(1, int(n_trials))
-    value = dsr(mom["sr"], mom["n"], n_trials, var_trials, skew=mom["skew"], kurt=mom["kurt"])
+    value = dsr(mom["sr"], n_dsr, n_trials, var_trials, skew=mom["skew"], kurt=mom["kurt"])
     value_ok = math.isfinite(value)
     passed = value_ok and value > _DSR_THRESHOLD
     rounded = round(value, 4) if value_ok else None
     # Taban raporda GÖRÜNÜR: okuyucu kapının ne kadarının piyasa sürüklenmesi olduğunu
     # tek bakışta görebilmeli (BULGU-25'i teşhis etmek tam bir tur sürmüştü).
-    detail = (f"DSR={rounded} FAZLALIK serisinde (n={mom['n']}, kapısız taban={taban:+.4f}/işlem "
+    detail = (f"DSR={rounded} FAZLALIK serisinde (n={mom['n']}, gün-kümeli etkin n={n_dsr}, kapısız taban={taban:+.4f}/işlem "
               f"çıkarıldı, SR_fazlalık={mom['sr']:+.4f}, n_trials={n_trials} "
               f"(program-düzeyi çoklu-test), eşik>{_DSR_THRESHOLD})"
              if value_ok else "DSR hesaplanamadı (NaN — payda<=0)")
     return (GateResult("dsr", passed, detail,
-                       {"dsr": rounded, "n": mom["n"], "taban": round(taban, 6),
+                       {"dsr": rounded, "n": mom["n"], "n_etkin": n_dsr, "taban": round(taban, 6),
                         "sr_fazlalik": round(mom["sr"], 6), "n_trials": n_trials}),
             rounded)
 
@@ -522,14 +631,42 @@ def _shift_label_1bar(df: pd.DataFrame, label_col: str, symbol_col: str,
     return out.dropna(subset=shift_cols).reset_index(drop=True)
 
 
+_MIN_BITISIK_BAR = 0.90
+
+
+def _bitisik_bar_orani(df: pd.DataFrame, symbol_col: str, ts_col: str) -> float | None:
+    """Sembol-içi ardışık satırların, veri setinin zaman ızgarasında da KOMŞU olma oranı (ölçülemezse None)."""
+    if ts_col not in df.columns:
+        return None
+    ts = pd.to_datetime(df[ts_col], errors="coerce", utc=True, format="mixed")
+    sira = pd.Series(pd.factorize(ts, sort=True)[0], index=df.index)
+    grup = df[symbol_col] if symbol_col in df.columns else pd.Series(0, index=df.index)
+    fark = sira.groupby(grup, sort=False).diff().dropna()
+    return float((fark == 1).mean()) if len(fark) else None
+
+
 def _stage_exec_lag(df: pd.DataFrame, feature_cols: list[str], label_col: str,
                     pnl_col: str | None, symbol_col: str, thr: float, time_frac: float,
-                    gate_time: GateResult) -> GateResult:
-    shifted = _shift_label_1bar(df, label_col, symbol_col, pnl_col)
+                    gate_time: GateResult, ts_col: str = "ts") -> GateResult:
+    # Tur-203 (BULGU-203-21b): satır kaydırmak ancak sembolün ardışık satırları ardışık BAR ise 1 bar gecikmedir. Seyrek
+    # olay setinde (bilanço, rebalans) bir sonraki satır aylar sonraki BAŞKA olaydır: kapı gecikmeyi değil onu ölçüyordu.
+    # Kurucu gecikmeli sonucu `<etiket>_lag1` / `<pnl>_lag1` kolonuyla verir; vermezse ve satırlar bar değilse ölçüm YOKTUR.
+    gereken = [label_col] + ([pnl_col] if pnl_col and pnl_col in df.columns and pnl_col != label_col else [])
+    if all(f"{c}_lag1" in df.columns for c in gereken):
+        shifted = df.assign(**{c: df[f"{c}_lag1"] for c in gereken}).dropna(subset=gereken).reset_index(drop=True)
+    else:
+        bitisik = _bitisik_bar_orani(df, symbol_col, ts_col)
+        if bitisik is not None and bitisik < _MIN_BITISIK_BAR:
+            return GateResult("exec_lag_1", False,
+                              f"1-bar gecikme ölçülemedi: ardışık satırların yalnız %{100 * bitisik:.0f}'i ardışık bar "
+                              f"(gerekli %{100 * _MIN_BITISIK_BAR:.0f}) — kurucu "
+                              + "/".join(f"{c}_lag1" for c in gereken) + " kolonunu vermeli",
+                              {"bitisik_bar_orani": round(bitisik, 4)})
+        shifted = _shift_label_1bar(df, label_col, symbol_col, pnl_col)
     if len(shifted) < (_MIN_TRAIN + _MIN_TEST):
         return GateResult("exec_lag_1", False, "1-bar kaydırma sonrası yetersiz veri")
-    tr, te = _time_split(shifted, time_frac)
-    gate_lag = _one_split_gate(tr, te, feature_cols, label_col, pnl_col, thr, "exec_lag_1_inner")
+    tr, te = _time_split(shifted, time_frac, ts_col=ts_col)
+    gate_lag = _one_split_gate(tr, te, feature_cols, label_col, pnl_col, thr, "exec_lag_1_inner", ts_col)
 
     lag0_e = gate_time.metrics.get("gate_e")
     lag1_e = gate_lag.metrics.get("gate_e")
@@ -600,16 +737,17 @@ def run_candidate(name: str, dataset_csv: str | Path, feature_cols: list[str], l
                                _stage_purged_cv(df, feature_cols, label_col, n_folds, embargo_frac)]
 
     gate_time, gate_symbol = _stage_dual_gate(df, feature_cols, label_col, pnl_col, symbol_col,
-                                              thr, time_test_frac, symbol_test_frac, seed)
+                                              thr, time_test_frac, symbol_test_frac, seed, ts_col=ts_col)
     gates.extend([gate_time, gate_symbol])
 
-    kept_pnl = _kept_pnl_from_time_gate(df, feature_cols, label_col, pnl_col, thr, time_test_frac)
+    kept_pnl = _kept_ayrinti(df, feature_cols, label_col, pnl_col, thr, time_test_frac, ts_col=ts_col)
     n_trials = ledger.n_trials_for(name, len(_THR_CANDIDATES), ledger_path)
-    dsr_gate, dsr_value = _stage_dsr(kept_pnl, n_trials)
+    dsr_gate, dsr_value = _stage_dsr(kept_pnl[:2] if kept_pnl else None, n_trials,
+                                     kept_pnl[2] if kept_pnl else None)
     gates.append(dsr_gate)
 
     lag_gate = _stage_exec_lag(df, feature_cols, label_col, pnl_col, symbol_col, thr,
-                               time_test_frac, gate_time)
+                               time_test_frac, gate_time, ts_col=ts_col)
     gates.append(lag_gate)
 
     verdikt = _finalize(name, dataset_csv, n_rows, gates, generated_at, dsr_value=dsr_value,

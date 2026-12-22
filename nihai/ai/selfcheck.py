@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import random
 import threading
 from datetime import UTC, datetime, timedelta
@@ -411,10 +410,10 @@ def exam_replay(closes_panel: dict[str, np.ndarray] | None = None) -> dict[str, 
     if not panel:
         return {"n_senaryo": 0, "abstain_orani": None, "rejim_dogruluk": None, "detay": []}
 
-    prev_mode = os.environ.get("AI_DECISION_MODE")
-    os.environ["AI_DECISION_MODE"] = "off"
+    # Tur-130 (BULGU-130-26): süreç-genel env mutasyonu yerine thread-yerel kip (canlı thread'leri etkilemez).
+    from nihai.ai.decision import gecici_kip
     detay: list[dict[str, Any]] = []
-    try:
+    with gecici_kip("off"):
         for name in sorted(panel):
             closes = panel[name]
             arr = np.asarray(closes, dtype=float).reshape(-1)
@@ -435,11 +434,6 @@ def exam_replay(closes_panel: dict[str, np.ndarray] | None = None) -> dict[str, 
             trend_dogru = (got == expected) if expected is not None else None
             detay.append({"senaryo": name, "trend_tespit": got, "trend_dogru": trend_dogru,
                           "action": action, "abstain": action == "ABSTAIN"})
-    finally:
-        if prev_mode is None:
-            os.environ.pop("AI_DECISION_MODE", None)
-        else:
-            os.environ["AI_DECISION_MODE"] = prev_mode
 
     n = len(detay)
     abstain_n = sum(1 for d in detay if d["abstain"])
@@ -593,7 +587,11 @@ def exam_production(max_age_days: int = _PROD_MAX_AGE_DAYS, gun: int = 30) -> di
     art = DATA_DIR / PRODUCTION_KPI_FILE
     try:
         kpi = json.loads(art.read_text(encoding="utf-8"))
-        yas = (datetime.now(UTC) - datetime.fromisoformat(str(kpi["ts"]))).days
+        # Tur-130 (BULGU-130-39): saat dilimsiz `ts` aware−naive TypeError'a düşüyor, geçerli dosya "ölçülmemiş"
+        # raporlanıyordu. Sistem sözleşmesi: saat dilimsiz = UTC.
+        kpi_ts = datetime.fromisoformat(str(kpi["ts"]))
+        kpi_ts = kpi_ts if kpi_ts.tzinfo else kpi_ts.replace(tzinfo=UTC)
+        yas = (datetime.now(UTC) - kpi_ts).days
         par = kpi.get("parametre") or {}
         out["fazlalik"] = {
             "vs_hep_long": kpi.get("FAZLALIK_vs_hep_long"),

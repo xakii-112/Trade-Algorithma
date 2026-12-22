@@ -23,10 +23,11 @@ Reddit app credential (ücretsiz): https://www.reddit.com/prefs/apps → 'script
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 import sys
 from dataclasses import dataclass
-from datetime import date
 
 if sys.platform == "win32":
     try:
@@ -70,7 +71,9 @@ class SentimentSnapshot:
 
 
 def _path(symbol: str):
-    return SENT_DIR / f"{symbol.upper()}.csv"
+    """Tur-130 (BULGU-130-65) + Tur-186 (14Y-9): `guvenli_sembol` ile yol/aygıt doğrulaması."""
+    from nihai.data.yol_guvenligi import guvenli_sembol
+    return SENT_DIR / f"{guvenli_sembol(symbol)}.csv"
 
 
 def _get_reddit():
@@ -122,7 +125,9 @@ def fetch_sentiment(symbol: str, *, limit: int = 60,
         sub = reddit.subreddit("+".join(subs))
         for post in sub.search(query, sort="new", time_filter="week", limit=limit):
             text = f"{post.title or ''} {getattr(post, 'selftext', '') or ''}"
-            if sym not in text.upper():
+            # Tur-130 (BULGU-130-65): alt-dizge araması kısa ticker'larda ("A", "APP", "COST") her metinde eşleşiyordu
+            # → kelime SINIRLI (isteğe bağlı $ önekli) eşleşme.
+            if not re.search(rf"(?<![A-Z0-9])\$?{re.escape(sym)}(?![A-Z0-9])", text.upper()):
                 continue
             comp = analyzer.polarity_scores(text[:2000])["compound"]
             w = max(1.0, float(getattr(post, "score", 1) or 1))   # upvote ağırlığı (≥1)
@@ -147,7 +152,10 @@ def append_today(symbol: str, snap: SentimentSnapshot) -> None:
     if not snap.enabled or snap.n_posts <= 0:
         return
     p = _path(symbol)
-    today_iso = date.today().isoformat()
+    # Tur-130 (BULGU-130-65): `date.today()` makinenin YEREL (TR) günüydü — 17:00 ET sonrası ertesi güne yazıyordu;
+    # piyasa günü ET'dir. Yazım atomik (eskiden kilitsiz `to_csv`; çökme dosyayı yarım bırakırdı).
+    from nihai.data.market_calendar import now_et
+    today_iso = now_et().date().isoformat()
     row = {"date": today_iso, "score": snap.score, "n_posts": snap.n_posts}
     if p.exists():
         df = pd.read_csv(p)
@@ -159,7 +167,8 @@ def append_today(symbol: str, snap: SentimentSnapshot) -> None:
     else:
         df = pd.DataFrame([row])
     df.sort_values("date", inplace=True)
-    df.to_csv(p, index=False)
+    from nihai.atomic_io import atomic_write_text
+    atomic_write_text(p, df.to_csv(index=False), newline="")
     _history_cache.pop(symbol.upper(), None)
 
 
@@ -205,8 +214,15 @@ def sentiment_signal(history: pd.DataFrame | None, prev_date,
     row = history.loc[prev_date]
     if isinstance(row, pd.DataFrame):
         row = row.iloc[-1]
-    score = float(row.get("score", 0.0))
-    n = int(row.get("n_posts", 0))
+    # Tur-130 (BULGU-130-65): `int(nan)` ValueError ile sinyali çökertiyordu; sonlu olmayan değer = ölçüm yok.
+    try:
+        score = float(row.get("score", 0.0))
+        n_ham = float(row.get("n_posts", 0))
+    except (TypeError, ValueError):
+        return "WAIT", ["NO_SENTIMENT_DATA"]
+    if not (math.isfinite(score) and math.isfinite(n_ham)):
+        return "WAIT", ["NO_SENTIMENT_DATA"]
+    n = int(n_ham)
     if n < min_posts:
         return "WAIT", [f"SENTIMENT_LOW_VOLUME_{n}"]
     bullish = score >= score_min
