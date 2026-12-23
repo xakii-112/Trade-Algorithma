@@ -19,6 +19,26 @@ six sections). The Turkish part of this README has a table that maps each articl
 > comments, reports and most of the documentation are in Turkish (my native language). The web dashboard has an
 > English mode (**TR | EN** switch in the header, or `?lang=en`). AI models were used while building it.
 
+### What's new (November–December 2026)
+
+| Addition | Summary |
+|---|---|
+| **Options Desk** tab | Prices a contract with nine models (BSM with dividends, American CRR tree, Bachelier, Merton jumps, Heston, Monte Carlo and others), compares the market premium with six volatility forecasts ("is it worth it?"), scans the chain and draws multi-leg strategies from 13 templates. Read-only: it places no orders and is not a recommendation. |
+| **3D Models** tab | 26 quant and pricing models as rotatable 3D scenes (volatility surfaces, VaR backtest ribbons, DCC correlation, strategy P&L and more), with time animation and OBJ, PLY, GLB, STL, CSV and offline HTML export. No new math: each scene is tested against its 2D counterpart. |
+| Quant signal families | Seven families (TSMOM, EWMAC, breakout, combined trend, cross-sectional 12-1 momentum, short-term reversal, 52-week high) and a volatility-targeted portfolio **plan** over stocks and ETFs. None beat the default at the pre-registered gate, and the live `quant_trend` rule is unchanged. |
+| Risk models | A VaR/ES backtest engine: Gaussian and Student-t GARCH, filtered historical simulation, CAViaR, HAR-RV and Realized GARCH on intraday variance, conditional EVT tails, with Kupiec, Christoffersen, DQ and model-confidence-set tests. |
+| Native C core | Optional C kernels for the slowest sequential loops; the Python fallback gives the same results. |
+| Accounting fixes | Dividends and splits are now applied to open and shadow positions, and outage catch-up compares bars on the same price scale. |
+| Operations | A local Windows notification when Telegram is not configured, a written time-zone contract for every ledger and monthly compressed archiving of append-only logs. |
+| Large-model research | The sparse tiers were extended to 27 billion and 104.6 billion parameters (mostly frozen random weights). The distilled 27B model predicts **volatility** well (31% lower QLIKE than the classic method) but did not make money as a stock strategy. |
+| English dashboard | The translation now covers backend messages too, and a test fails if a new message has no English text. |
+
+### Project status
+
+The project is a work in progress. As of the last audit (`docs/TUR204_RAPORU_2026-12-23.md`) it was switched off by
+the operator, the recent fixes had not yet been exercised live, the risk brakes were disabled in the live `.env`, and
+there was **no evidence of profitability**. The author's own strict score was 44.4 out of 100.
+
 ### Design principles
 
 - **Signal-only.** The system decides, logs and alerts; a human places any real trade. "Orders" in the dashboard
@@ -35,35 +55,43 @@ six sections). The Turkish part of this README has a table that maps each articl
 
 ## Screenshots
 
-The images below come from the English mode of the dashboard (`?lang=en`). They were taken in a sandbox with no
-market-data access, so the prices are **synthetic**, and the six open positions were opened through the
-dashboard's manual-order endpoint. They predate the December 2026 update, so the tab
-bar and some then-untranslated Turkish text differ from the current version.
+All images are from the English mode of the dashboard (`?lang=en`). They were taken in a sandbox with no market-data
+access, so **every price, chain and result in them is synthetic**, and the open positions were opened through the
+dashboard's manual-order endpoint. A few backend strings (indicator comments, reason codes) are still Turkish.
 
 | | |
 |---|---|
 | ![Open positions](docs/screenshots/open-positions.png) | ![Live forecast](docs/screenshots/live-forecast.png) |
-| **Open Positions:** every virtual position with entry, last price, stop and target on one bar, plus edit and close controls. | **Live Forecast:** direction, confidence score, calibrated probability and the ~80% price range for each watchlist symbol, with the hit rate measured on resolved forecasts. |
+| **Open Positions:** entry, last price, stop and target of every virtual position, with edit and close controls. | **Live Forecast:** direction, confidence score, calibrated probability and the ~80% price range for each watchlist symbol. |
 
-**Stock Detail:** a single-symbol view with the current signal, stop/target and R:R, suggested order levels, a live
-candlestick chart (Ichimoku, TD Sequential, forecast band, MACD, RSI) and an indicator consensus table.
+**Options Desk:** contract form, model prices, the premium-versus-forecast verdict, the chain scanner, the strategy
+builder and scenario heat maps.
+
+![Options Desk](docs/screenshots/options-desk.png)
+
+**3D Models:** every scene can be rotated, sliced, animated and exported.
+
+| | |
+|---|---|
+| ![Implied volatility surface in 3D](docs/screenshots/3d-iv-surface.png) | ![VaR backtest in 3D](docs/screenshots/3d-var.png) |
+| Implied (SVI) and local (Dupire) volatility surface. | VaR backtest ribbons: one per risk model, with breaches marked. |
+
+**Stock Detail:** the current signal, stop, target and R:R, the seven quant families, suggested order levels and a live
+candlestick chart with an indicator consensus table.
 
 ![Stock detail](docs/screenshots/stock-detail.png)
 
-**Quant Models:** 21 model panels. Each one states the question it answers, explains how to read it and lists the
-source functions. Four examples:
+**Quant Models:** 21 panels. Each states the question it answers, explains how to read it and lists its source
+functions.
 
 | | |
 |---|---|
 | ![Volatility models](docs/screenshots/quant-volatility.png) | ![Regime and change points](docs/screenshots/quant-regime.png) |
-| **Volatility:** five estimators on the same data, volatility cone, GARCH(1,1) conditional volatility and a GJR/EGARCH news-impact (asymmetry) test. | **Regimes:** Gaussian HMM regime probabilities (causal filter), BOCPD change points, transition matrix and expected regime duration. |
+| **Volatility:** five estimators, volatility cone, GARCH and news-impact asymmetry. | **Regimes:** HMM probabilities, change points and transition matrix. |
 | ![Volatility smile](docs/screenshots/quant-vol-smile.png) | ![Option flow](docs/screenshots/quant-option-flow.png) |
-| **Volatility smile:** SVI fit, Durrleman butterfly-arbitrage check, risk-neutral density, ATM term structure and a Dupire local-volatility surface. | **Option flow:** dealer gamma exposure by strike, net GEX across spot, max pain and an hourly dealer-hedge scenario. |
-
-![Monte Carlo](docs/screenshots/quant-monte-carlo.png)
-
-**Monte Carlo:** a GBM fan chart and the end-of-horizon distribution, set beside a block bootstrap of actual
-returns. The gap between the two shows what the normality assumption costs.
+| **Volatility smile:** SVI fit, arbitrage check, risk-neutral density and local volatility. | **Option flow:** dealer gamma exposure, max pain and hedge scenario. |
+| ![Monte Carlo](docs/screenshots/quant-monte-carlo.png) | ![Trend portfolio](docs/screenshots/quant-trend-portfolio.png) |
+| **Monte Carlo:** GBM fan chart beside a block bootstrap. | **Trend portfolio:** today's volatility-targeted plan (not an order). |
 
 ## How it works
 
@@ -163,6 +191,9 @@ The project records its negative results:
   beat their baselines after costs.
 - `quant_trend` beat the earlier technical strategies in the same engine, including on data it had never seen, but
   it did **not** beat buy-and-hold.
+
+- Putting the quant signals into one volatility-targeted portfolio did better in Sharpe terms than the live engine,
+  but failed a drawdown condition on the untouched 1990–2000 window, so it remains a plan only.
 
 The reports do not claim a tradable edge. The lessons are collected in `CLAUDE.md` (section "ACI DERSLER") and
 `docs/EDGE_FINDINGS.md`. The dated round reports in `docs/` record each change with its measurements. The latest full audit, with a
