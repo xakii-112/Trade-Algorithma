@@ -399,7 +399,7 @@ _CATALOG: list[dict[str, Any]] = [
         "id": "smile", "title": "Volatilite Gülümsemesi (SVI) & Risk-Nötr Yoğunluk",
         "endpoint": "/api/quant/smile", "chart": "gülümseme + SVI uyumu + yoğunluk",
         "soru": "Piyasa hangi dağılımı fiyatlıyor?",
-        "anlatim": "Canlı zincirin OTM opsiyonlarından (K<F put, K≥F call) orta fiyattan implied vol "
+        "anlatim": "Canlı zincirin OTM opsiyonlarından (K < F put, K≥F call) orta fiyattan implied vol "
                    "çözülür, log-moneyness'a karşı çizilir ve SVI parametrik eğrisi uydurulur. "
                    "Durrleman g fonksiyonu NEGATİFE "
                    "düşerse kelebek arbitrajı vardır — uyum kabul edilemez. "
